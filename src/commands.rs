@@ -2289,6 +2289,7 @@ pub fn command_restart_handler(mut messages: MessageReader<Event>) {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[instrument(level = Level::DEBUG, skip_all)]
 fn print_internal_state_handler(
     mut messages: MessageReader<Event>,
@@ -2297,6 +2298,10 @@ fn print_internal_state_handler(
     apps: Query<&Application>,
     workspaces: StripsWithVisibility,
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
+    entities: &bevy::ecs::entity::Entities,
+    archetypes: &bevy::ecs::archetype::Archetypes,
+    #[cfg(feature = "lua")] lua_worker: Option<Res<crate::lua::LuaWorker>>,
+    mut last_snapshot: bevy::ecs::system::Local<Option<crate::mem::MemorySnapshot>>,
 ) {
     if !messages.read().any(|event| {
         matches!(
@@ -2308,6 +2313,11 @@ fn print_internal_state_handler(
     }) {
         return;
     }
+
+    let display_count = displays.iter().count();
+    let workspace_count = workspaces.iter().count();
+    let app_count = apps.iter().count();
+    let window_count = windows.iter().count();
 
     let focused = focused.single().ok();
     let print_window = |(window, entity, child, unmanaged): (
@@ -2379,6 +2389,59 @@ fn print_internal_state_handler(
     if let Some(pool) = bevy::tasks::ComputeTaskPool::try_get() {
         info!("Running with {} threads", pool.thread_num());
     }
+
+    let current_mem = crate::mem::MemorySnapshot::capture(entities.len());
+    let delta_summary = if let Some(prev) = *last_snapshot {
+        let phys_delta = current_mem.macos_phys_footprint_bytes.cast_signed()
+            - prev.macos_phys_footprint_bytes.cast_signed();
+        let rust_delta = i64::try_from(current_mem.rust_live_bytes).unwrap_or(0)
+            - i64::try_from(prev.rust_live_bytes).unwrap_or(0);
+        let churn_bytes = current_mem
+            .rust_total_allocated_bytes
+            .saturating_sub(prev.rust_total_allocated_bytes);
+        let churn_allocs = current_mem
+            .rust_total_allocations
+            .saturating_sub(prev.rust_total_allocations);
+        let ent_delta = i64::from(current_mem.ecs_entities) - i64::from(prev.ecs_entities);
+        format!(
+            " | delta since last printstate: phys {}, rust_live {}, churn +{} (+{} allocs), entities {:+}",
+            crate::mem::format_signed_bytes(phys_delta),
+            crate::mem::format_signed_bytes(rust_delta),
+            crate::mem::format_bytes(churn_bytes),
+            churn_allocs,
+            ent_delta,
+        )
+    } else {
+        String::new()
+    };
+    *last_snapshot = Some(current_mem);
+
+    #[cfg(feature = "lua")]
+    let lua_mem = lua_worker.map_or_else(
+        || "disabled".to_string(),
+        |w| crate::mem::format_bytes(w.used_memory() as u64),
+    );
+    #[cfg(not(feature = "lua"))]
+    let lua_mem = "disabled";
+
+    info!(
+        "Memory & ECS: phys_footprint {} (peak {}, rss {}), rust_heap {} (peak {}, cumulative_churn {} / {} allocs), lua_vm {}, ecs_entities {} (windows {}, apps {}, workspaces {}, displays {}), archetypes {}{}",
+        crate::mem::format_bytes(current_mem.macos_phys_footprint_bytes),
+        crate::mem::format_bytes(current_mem.macos_peak_footprint_bytes),
+        crate::mem::format_bytes(current_mem.macos_resident_bytes),
+        crate::mem::format_bytes(current_mem.rust_live_bytes as u64),
+        crate::mem::format_bytes(current_mem.rust_peak_bytes as u64),
+        crate::mem::format_bytes(current_mem.rust_total_allocated_bytes),
+        current_mem.rust_total_allocations,
+        lua_mem,
+        current_mem.ecs_entities,
+        window_count,
+        app_count,
+        workspace_count,
+        display_count,
+        archetypes.len(),
+        delta_summary,
+    );
 }
 
 #[cfg(test)]

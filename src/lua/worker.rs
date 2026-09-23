@@ -145,6 +145,9 @@ pub struct LuaWorker {
     /// load, reload, and callback completion, so the main thread's fast path
     /// filters unsubscribed events without waking the worker.
     subscribed_events: Arc<AtomicU64>,
+    /// Bytes currently allocated inside the Lua VM (`mlua::Lua::used_memory`),
+    /// refreshed after load, reload, and callback completion.
+    used_memory: Arc<std::sync::atomic::AtomicUsize>,
     /// The `Config` the loaded script declared through `paneru.setup{...}`,
     /// or `None` if it left configuration to the TOML file.
     built_config: Arc<Mutex<Option<Config>>>,
@@ -171,10 +174,12 @@ impl LuaWorker {
         let (store_tx, store_queries) = unbounded();
         let (ready_tx, ready) = bounded(1);
         let subscribed_events = Arc::new(AtomicU64::new(0));
+        let used_memory = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let built_config = Arc::new(Mutex::new(None));
 
         let thread = {
             let subscribed_events = Arc::clone(&subscribed_events);
+            let used_memory = Arc::clone(&used_memory);
             let built_config = Arc::clone(&built_config);
             std::thread::Builder::new()
                 .name("paneru-lua".to_string())
@@ -186,6 +191,7 @@ impl LuaWorker {
                         &world_tx,
                         &store_tx,
                         &subscribed_events,
+                        &used_memory,
                         &built_config,
                         &revision,
                         &ready_tx,
@@ -203,9 +209,15 @@ impl LuaWorker {
             world_queries,
             store_queries,
             subscribed_events,
+            used_memory,
             built_config,
             thread: Some(thread),
         }
+    }
+
+    /// Bytes currently allocated inside the Lua VM (`mlua::Lua::used_memory`).
+    pub fn used_memory(&self) -> usize {
+        self.used_memory.load(Ordering::Relaxed)
     }
 
     /// The `Config` the loaded script declared via `paneru.setup{...}`, or
@@ -375,6 +387,7 @@ fn run(
     world_queries: &Sender<WorldRequest>,
     store_queries: &Sender<StoreRequest>,
     subscribed_events: &AtomicU64,
+    used_memory: &std::sync::atomic::AtomicUsize,
     built_config: &Mutex<Option<Config>>,
     revision: &ScriptStateRevision,
     ready: &Sender<()>,
@@ -386,6 +399,7 @@ fn run(
     ));
     let loaded = load(source, &world);
     subscribed_events.store(loaded.subscribed_event_mask(), Ordering::Release);
+    used_memory.store(loaded.lua().used_memory(), Ordering::Relaxed);
     if let Some(config) = loaded.built_config() {
         publish_config(built_config, config);
     }
@@ -430,6 +444,7 @@ fn run(
                                 current: &current,
                                 to_main: to_main.clone(),
                                 subscribed_events,
+                                used_memory,
                             };
                             let (name, table, handler) =
                                 (name.to_owned(), table.clone(), entry.handler.clone());
@@ -450,6 +465,7 @@ fn run(
                             current: &current,
                             to_main: to_main.clone(),
                             subscribed_events,
+                            used_memory,
                         };
                         executor
                             .spawn(async move {
@@ -463,6 +479,7 @@ fn run(
                     if let Some(rebuilt) =
                         reload(&path, &world, to_main, built_config, subscribed_events)
                     {
+                        used_memory.store(rebuilt.lua().used_memory(), Ordering::Relaxed);
                         *current.borrow_mut() = Rc::new(rebuilt);
                     }
                 }
@@ -479,6 +496,7 @@ struct Task<'a> {
     current: &'a RefCell<Rc<LuaRuntime>>,
     to_main: Sender<FromLua>,
     subscribed_events: &'a AtomicU64,
+    used_memory: &'a std::sync::atomic::AtomicUsize,
 }
 
 impl Task<'_> {
@@ -496,6 +514,8 @@ impl Task<'_> {
         if Rc::ptr_eq(&self.runtime, &self.current.borrow()) {
             self.subscribed_events
                 .store(self.runtime.subscribed_event_mask(), Ordering::Release);
+            self.used_memory
+                .store(self.runtime.lua().used_memory(), Ordering::Relaxed);
         }
         let (commands, flashes) = self.runtime.drain_outbox();
         for command in commands {

@@ -20,6 +20,7 @@ mod events;
 #[cfg(feature = "lua")]
 mod lua;
 mod manager;
+mod mem;
 mod menubar;
 mod overlay;
 mod overview;

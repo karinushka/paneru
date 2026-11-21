@@ -1,6 +1,6 @@
 [package]
 name = "paneru"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.95.0"
 description = "A sliding, tiling window manager for MacOS."
@@ -87,7 +87,7 @@ mlua = { version = "0.12", default-features = false, optional = true, features =
   "serialize",
   "async",
 ] }
-notify = { version = "8.2", features = ["macos_fsevent"] }
+notify = { version = "8.0", features = ["macos_fsevent"] }
 num_enum = "0.7"
 block2 = "0.6"
 objc2 = { version = "0.6", features = ["catch-all", "exception"] }
@@ -139,7 +139,7 @@ scopeguard = "1.2"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 stdext = "0.3"
-toml = "1.1"
+toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ctrlc = { version = "3.5", features = ["termination"] }

@@ -191,7 +191,8 @@ paneru subscribe --json
 `subscribe` keeps its channel open and writes one JSON event per line. The stream
 is intended for integrations such as SketchyBar, so it emits changes that are
 useful for keeping a bar in sync: focus changes, native or virtual workspace
-changes, managed window-list changes, window title changes, and display changes.
+changes, managed window-list changes, window title changes, title-bar drags, and
+display changes.
 Paneru coalesces duplicate internal events from the same ECS tick and skips
 events whose relevant state has not changed since the last emitted event.
 Consumers should parse each line independently and then call
@@ -240,6 +241,20 @@ Emitted when a window title changes.
 Emitted when display configuration changes. `display_id` can be `null` when the
 event is a global display-change notification and Paneru cannot resolve an
 active display id.
+
+```json
+{"event":"window_dragged","window_id":321,"landing":{"x":400,"y":20,"width":400,"height":748}}
+{"event":"window_dragged","window_id":321,"landing":null}
+```
+
+Emitted while a tiled window is dragged by its title bar, each time the slot it
+would drop into changes, and once more with `landing` `null` when the drag ends,
+dropped or cancelled. `landing` is that slot in global display coordinates, with
+the other columns already moved aside. It leaves out the window's
+`horizontal_padding` and `vertical_padding`, which a window's `frame` in
+`query state` includes. While the strip scrolls at a display edge the slot moves
+with it, so an event can come every frame. If the slot reaches past the display,
+the strip may scroll after the drop to bring the window into view.
 
 ```json
 {"event":"desktops_changed","desktops":[{"space_id":4,"uuid":"5B4E2D1A-...","display_id":1,"number":1,"space_index":0,"kind":"desktop","active":true}],"active":{"display_id":1,"native_workspace_id":4,"desktop_number":1,"virtual_workspace_number":1,"focused_window_id":321,"focused_bundle_id":"com.apple.Terminal","focused_app_name":"Terminal","focused_window_title":"paneru"}}

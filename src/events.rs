@@ -275,6 +275,8 @@ pub enum Event {
     MenuBarHiddenChanged { msg: String },
     /// The system has woken from sleep.
     SystemWoke { msg: String },
+    /// The screen unlocked, displays woke, or the console session became active.
+    ScreenUnlocked,
 
     /// The system appearance (Light/Dark mode) has changed.
     ThemeChanged,

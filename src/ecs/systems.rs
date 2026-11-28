@@ -1,9 +1,10 @@
 use bevy::app::AppExit;
 use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut};
-use bevy::ecs::entity::{Entity, EntityHashMap};
+use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::query::{Added, Changed, Has, Or, With, Without};
+use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{
     Commands, Local, NonSend, NonSendMut, Populated, Query, Res, ResMut, Single,
 };
@@ -30,9 +31,9 @@ use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLI
 use crate::ecs::params::{ActiveDisplay, FrameActivity, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
-    LowPowerMode, MissionControlActive, Position, ReadDisplayProperties, RestoreWindowState,
-    Scrolling, SendMessageTrigger, SpawnCommandsExt, SystemTheme, Unmanaged, WidthRatio,
-    WindowProperties,
+    LowPowerMode, MissionControlActive, ParkedTabMarker, Position, ReadDisplayProperties,
+    RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, SystemTheme, Unmanaged,
+    WidthRatio, WindowProperties,
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
@@ -93,16 +94,19 @@ type TimedOutSpawns<'w, 's> = Populated<
 >;
 
 /// Windows as [`window_moved_update_frame`] sees them: the element to re-read,
-/// the origin to update, and the marker saying we are the ones moving it.
+/// the origin to update, and the markers saying we are moving or parking it.
 type MovableWindows<'w, 's> = Query<
     'w,
     's,
     (
+        Entity,
         &'static mut Window,
         &'static mut Position,
         &'static Bounds,
         Option<&'static Unmanaged>,
         Has<RepositionMarker>,
+        Has<VerifyWindowPosition>,
+        Has<ParkedTabMarker>,
     ),
     Without<LayoutStrip>,
 >;
@@ -962,7 +966,7 @@ pub(crate) fn pump_events(
                 return;
             }
             Ok(event) => {
-                woke |= matches!(event, Event::SystemWoke { .. });
+                woke |= matches!(event, Event::SystemWoke { .. } | Event::ScreenUnlocked);
                 if matches!(event, Event::MouseMoved { .. }) {
                     pending_mouse = Some(event);
                 } else {
@@ -979,7 +983,7 @@ pub(crate) fn pump_events(
     messages.write_batch(received_events);
 
     if drained {
-        let frame_active = activity.mid_frame();
+        let frame_active = activity.mid_frame() || activity.is_verifying();
         let low_power = low_power_mode.is_some_and(|low_power| low_power.0);
         let timeout_limit = if frame_active {
             LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS
@@ -1101,11 +1105,45 @@ pub(crate) fn window_resized_update_frame(
     }
 }
 
+/// Normal macOS titlebar clamping shifts a parked window upward by ~22-50 px
+/// while keeping it tucked at the display edge. Anything pushed left into the
+/// display or pulled much higher up is an escape back onto the visible screen.
+const PARKED_VERTICAL_CLAMP_TOLERANCE: i32 = 120;
+
+/// Reports whether a parked window (on a hidden virtual strip or as an
+/// inactive tab) was pulled onto the visible screen rather than merely
+/// clamped vertically at the parked corner for its titlebar.
+pub(crate) fn parked_window_escaped(
+    is_parked_strip: bool,
+    target: Origin,
+    observed: Origin,
+) -> bool {
+    observed.x < target.x
+        || (is_parked_strip && observed.y < target.y - PARKED_VERTICAL_CLAMP_TOLERANCE)
+}
+
+/// Where a parked window was last seen escaped, so that a repeat of the same
+/// move event does not restart a verification that has already run out of
+/// retries. Cleared when a re-park is confirmed, so a window that escapes to
+/// the same spot again is parked again.
+#[derive(Resource, Default)]
+pub(crate) struct EscapedParkedWindows(EntityHashMap<Origin>);
+
 #[instrument(level = Level::TRACE, skip_all)]
 pub(crate) fn window_moved_update_frame(
     mut messages: MessageReader<Event>,
     mut windows: MovableWindows,
+    strips: Query<(
+        &LayoutStrip,
+        Has<crate::ecs::workspace::PreviousStripPosition>,
+        Has<RepositionMarker>,
+    )>,
+    mut escaped: ResMut<EscapedParkedWindows>,
+    mut commands: Commands,
 ) {
+    if !escaped.0.is_empty() {
+        escaped.0.retain(|entity, _| windows.contains(*entity));
+    }
     let mut seen: Vec<WinID> = Vec::new();
     for event in messages.read() {
         let Event::WindowMoved { window_id } = event else {
@@ -1117,9 +1155,18 @@ pub(crate) fn window_moved_update_frame(
         seen.push(*window_id);
         trace!("window {window_id} moved");
 
-        let Some((mut window, mut position, bounds, unmanaged, repositioning)) = windows
+        let Some((
+            entity,
+            mut window,
+            mut position,
+            bounds,
+            unmanaged,
+            repositioning,
+            verifying,
+            parked_tab,
+        )) = windows
             .iter_mut()
-            .find(|window| window.0.id() == *window_id)
+            .find(|(_, window, ..)| window.id() == *window_id)
         else {
             continue;
         };
@@ -1129,13 +1176,44 @@ pub(crate) fn window_moved_update_frame(
         // Our own move, echoed back: `animate_entities` lerps from the current
         // `Position`, so overwriting it with the echoed frame mid-animation
         // restarts each step from behind, and the two chase each other.
-        if repositioning {
+        // Verification skips unmanaged windows, so one left pending on a window
+        // that has since floated would never finish and would freeze its position.
+        if repositioning || (verifying && unmanaged.is_none()) {
+            continue;
+        }
+        let strip_state = strips
+            .iter()
+            .find(|(strip, ..)| strip.contains(entity))
+            .map(|(_, strip_parked, strip_repositioning)| (strip_parked, strip_repositioning));
+        if strip_state.is_some_and(|(_, strip_repositioning)| strip_repositioning) {
             continue;
         }
         let Ok(new_frame) = window.update_frame() else {
             continue;
         };
 
+        let strip_parked = strip_state.is_some_and(|(parked, _)| parked);
+        // A tab marker can outlive the window's tiling; an unmanaged window
+        // is nobody's to park.
+        if (strip_parked || parked_tab) && unmanaged.is_none() {
+            if parked_window_escaped(strip_parked, position.0, new_frame.min) {
+                if escaped.0.get(&entity) != Some(&new_frame.min) {
+                    escaped.0.insert(entity, new_frame.min);
+                    info!(
+                        "parked window {window_id} escaped to {}, re-parking to {}",
+                        new_frame.min, position.0,
+                    );
+                    if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                        entity_commands.try_insert(VerifyWindowPosition::default());
+                    }
+                }
+            } else {
+                escaped.0.remove(&entity);
+            }
+            continue;
+        }
+
+        escaped.0.remove(&entity);
         let old_frame = IRect::from_corners(position.0, position.0 + bounds.0);
         if old_frame.min != new_frame.min {
             position.0 = new_frame.min;
@@ -1545,26 +1623,107 @@ pub(super) fn commit_window_position(
         });
 }
 
+/// Windows awaiting post-refresh/post-slide position verification.
+type VerifiableWindows<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Window,
+        &'static Position,
+        &'static mut VerifyWindowPosition,
+        Has<ParkedTabMarker>,
+    ),
+    (Without<RepositionMarker>, Without<Unmanaged>),
+>;
+
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn verify_window_position(
-    mut windows: Populated<(Entity, &mut Window, &Position, &mut VerifyWindowPosition)>,
+    mut windows: VerifiableWindows,
+    drag: Res<crate::ecs::drag::WindowDrag>,
+    scrolling_strips: Query<&LayoutStrip, With<Scrolling>>,
+    hidden_strips: Query<&LayoutStrip, With<crate::ecs::workspace::PreviousStripPosition>>,
+    mut escaped: ResMut<EscapedParkedWindows>,
     mut commands: Commands,
 ) {
-    for (entity, mut window, position, mut verification) in &mut windows {
-        if window
-            .update_frame()
-            .is_ok_and(|frame| frame.min == position.0)
-        {
-            if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                entity_commands.try_remove::<VerifyWindowPosition>();
-            }
-            continue;
+    let scrolling_windows: EntityHashSet = scrolling_strips
+        .iter()
+        .flat_map(LayoutStrip::all_windows)
+        .collect();
+    let parked_strip_windows: EntityHashSet = hidden_strips
+        .iter()
+        .flat_map(LayoutStrip::all_windows)
+        .collect();
+    let done = std::sync::Mutex::new(Vec::new());
+    let confirmed = std::sync::Mutex::new(Vec::new());
+    let mark_done = |entity: Entity| {
+        if let Ok(mut list) = done.lock() {
+            list.push(entity);
         }
+    };
 
-        window.reposition(position.0);
-        if verification.tick()
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
+    // One window per task, as in `commit_window_position`: each `update_frame`
+    // and `reposition` is a cross-process AX call, and a slow app must not hold
+    // up the windows batched with it.
+    windows
+        .par_iter_mut()
+        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
+        .for_each(
+            |(entity, mut window, position, mut verification, parked_tab)| {
+                if drag.holds(entity) || scrolling_windows.contains(&entity) {
+                    mark_done(entity);
+                    return;
+                }
+                if verification.waiting() {
+                    return;
+                }
+                objc2::rc::autoreleasepool(|_| match window.update_frame() {
+                    // A parked window is where it should be unless it escaped: macOS
+                    // keeps its title bar on the display, so it never sits exactly
+                    // at the parked origin and retrying would only repeat the write.
+                    Ok(frame)
+                        if frame.min == position.0
+                            || ((parked_tab || parked_strip_windows.contains(&entity))
+                                && !parked_window_escaped(
+                                    parked_strip_windows.contains(&entity),
+                                    position.0,
+                                    frame.min,
+                                )) =>
+                    {
+                        if let Ok(mut list) = confirmed.lock() {
+                            list.push(entity);
+                        }
+                        mark_done(entity);
+                    }
+                    // An app that cannot answer (frozen, or the window is gone)
+                    // costs an AX timeout per read on the main thread: give up
+                    // rather than write blindly and read again, the next
+                    // reconcile queues a fresh check.
+                    Err(_) => mark_done(entity),
+                    Ok(frame) => {
+                        if frame.min.x != position.0.x {
+                            info!(
+                                "verify: window {} drifted to {}, restoring to {}",
+                                window.id(),
+                                frame.min,
+                                position.0,
+                            );
+                        }
+                        window.reposition(position.0);
+                        if verification.tick() {
+                            mark_done(entity);
+                        }
+                    }
+                });
+            },
+        );
+
+    // A window back at its target may escape to the same spot again.
+    for entity in confirmed.into_inner().unwrap_or_default() {
+        escaped.0.remove(&entity);
+    }
+    for entity in done.into_inner().unwrap_or_default() {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_remove::<VerifyWindowPosition>();
         }
     }
@@ -2499,5 +2658,37 @@ mod animation_tests {
             true
         }));
         assert_eq!(probes, 4);
+    }
+}
+
+#[cfg(test)]
+mod parked_escape_tests {
+    use super::parked_window_escaped;
+    use crate::manager::Origin;
+
+    #[test]
+    fn titlebar_clamp_is_not_treated_as_an_escape() {
+        let target = Origin::new(1790, 1159);
+        assert!(!parked_window_escaped(
+            true,
+            target,
+            Origin::new(target.x, target.y - 43),
+        ));
+    }
+
+    #[test]
+    fn horizontal_escape_is_detected_for_parked_strip_and_tab() {
+        let target = Origin::new(1790, 1159);
+        let escaped = Origin::new(target.x - 500, target.y);
+        assert!(parked_window_escaped(true, target, escaped));
+        assert!(parked_window_escaped(false, target, escaped));
+    }
+
+    #[test]
+    fn large_vertical_escape_is_detected_for_parked_strip_only() {
+        let target = Origin::new(1790, 1159);
+        let escaped = Origin::new(target.x, target.y - 1000);
+        assert!(parked_window_escaped(true, target, escaped));
+        assert!(!parked_window_escaped(false, target, escaped));
     }
 }

@@ -5,6 +5,7 @@ use bevy::ecs::query::Added;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs;
 use bevy::ecs::system::{Query, Res, ResMut};
+use bevy::math::IRect;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +13,11 @@ use tracing::warn;
 
 use super::{Command, DesktopOperation, Operation};
 
+use crate::ecs::drag::WindowDrag;
 use crate::ecs::layout_ops::LayoutOpsProcessed;
 use crate::ecs::params::LayoutMotion;
 use crate::ecs::state::{
-    PaneruActiveState, PaneruDesktopState, PaneruQueryState, PaneruVirtualWorkspaceState,
+    Frame, PaneruActiveState, PaneruDesktopState, PaneruQueryState, PaneruVirtualWorkspaceState,
     PaneruWindowState, QueryStateParams, StateEvent, StateQueryKind,
 };
 use crate::ecs::{ActiveWorkspaceMarker, FocusedMarker, Unmanaged};
@@ -66,6 +68,8 @@ struct StateBroadcastCache {
     on_screen: Option<Vec<PaneruWindowState>>,
     titles: BTreeMap<WinID, String>,
     pending_on_screen: bool,
+    /// The drag last reported, so each change of where it lands is sent once.
+    dragging: Option<(WinID, IRect)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -506,6 +510,7 @@ fn state_event_broadcast_handler(
     focused_changes: Query<Entity, Added<FocusedMarker>>,
     active_workspace_changes: Query<Entity, Added<ActiveWorkspaceMarker>>,
     motion: LayoutMotion,
+    drag: Res<WindowDrag>,
     state: QueryStateParams,
 ) {
     let events = messages.read().collect::<Vec<_>>();
@@ -513,6 +518,30 @@ fn state_event_broadcast_handler(
 
     if subscribers.streams.is_empty() {
         return;
+    }
+
+    // A drag is reported as it goes, not held back with the geometry its
+    // motion moves.
+    let landing = drag.landing();
+    let previous = std::mem::replace(&mut cache.dragging, landing);
+    if previous != landing {
+        let ended = previous
+            .filter(|(old, _)| landing.is_none_or(|(new, _)| new != *old))
+            .map(|(window_id, _)| StateEvent::WindowDragged {
+                window_id,
+                landing: None,
+            });
+        let moved = landing.map(|(window_id, frame)| StateEvent::WindowDragged {
+            window_id,
+            landing: Some(Frame {
+                x: frame.min.x,
+                y: frame.min.y,
+                width: frame.width(),
+                height: frame.height(),
+            }),
+        });
+        let drag_events = ended.into_iter().chain(moved).collect::<Vec<_>>();
+        send(&mut subscribers, &drag_events);
     }
 
     let census_changed = state.desktop_census_changed();
@@ -570,6 +599,11 @@ fn state_event_broadcast_handler(
         return;
     }
 
+    send(&mut subscribers, &outgoing);
+}
+
+/// Pushes `events` to every live subscriber.
+fn send(subscribers: &mut StateSubscribers, events: &[StateEvent]) {
     // Each send is non-blocking and bounded, so a stalled reader just drops the
     // event instead of blocking the main thread; an exited subscriber is
     // marked below and reaped here on the next broadcast.
@@ -577,9 +611,8 @@ fn state_event_broadcast_handler(
         .streams
         .retain(|subscriber| subscriber.alive.load(Ordering::Relaxed));
 
-    let events = Arc::new(outgoing);
     for subscriber in &subscribers.streams {
-        for event in events.iter() {
+        for event in events {
             match subscriber.channel.try_send(event) {
                 Ok(()) => {}
                 // The subscriber's process is gone; reaped on the next
@@ -1279,6 +1312,64 @@ mod tests {
             StateBroadcastIntent::from_events(&focus, StateBroadcastSignals::default());
         assert!(!defer_geometry_intent(&mut intent, true, &mut pending));
         assert!(pending, "focus mid-motion keeps an earlier deferred hold");
+    }
+
+    #[test]
+    fn a_title_bar_drag_is_reported_until_it_ends() {
+        use std::time::Duration;
+
+        use objc2_core_foundation::CGPoint;
+
+        use crate::events::MouseButton;
+        use crate::manager::Origin;
+        use crate::platform::Modifiers;
+        use crate::tests::TestHarness;
+
+        let mut harness = TestHarness::new().with_windows(3);
+        harness.advance(Duration::from_millis(500));
+        let (_, rx) = attach_primed_subscriber(&mut harness);
+        let landings = || {
+            drain_subscriber(&rx)
+                .into_iter()
+                .filter_map(|event| match event {
+                    StateEvent::WindowDragged { window_id, landing } => {
+                        Some((window_id, landing.map(|frame| frame.x)))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let button = MouseButton::Left;
+        let modifiers = Modifiers::empty();
+        let point = |x: i32| CGPoint::new(x.into(), 30.0);
+
+        harness.world().write_message(Event::MouseDown {
+            point: point(200),
+            modifiers,
+            button,
+        });
+        harness.advance(Duration::from_millis(20));
+        assert_eq!(landings(), [], "a press is not a drag");
+
+        for moved in (50..=500).step_by(50) {
+            harness.world().write_message(Event::MouseDragged {
+                button,
+                point: point(200 + moved),
+                modifiers,
+            });
+            harness.mock_state.os_move_window(0, Origin::new(moved, 20));
+            harness.advance(Duration::from_millis(20));
+        }
+        harness.advance(Duration::from_millis(500));
+        assert_eq!(landings(), [(0, Some(0)), (0, Some(400))]);
+
+        harness.world().write_message(Event::MouseUp {
+            point: point(700),
+            modifiers,
+            button,
+        });
+        harness.advance(Duration::from_millis(500));
+        assert_eq!(landings(), [(0, None)]);
     }
 
     #[test]

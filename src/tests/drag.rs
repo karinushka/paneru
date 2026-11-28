@@ -1234,3 +1234,45 @@ fn horizontal_mouse_warp_edge_does_not_edge_scroll() {
     );
     release(&mut h, at);
 }
+
+#[test]
+fn the_landing_is_the_slot_the_window_will_glide_into() {
+    let mut h = three();
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    let at = drag(&mut h, 0, start, &[50; 10]);
+    h.advance(SETTLE);
+    let landing = h.world().resource::<WindowDrag>().landing();
+    let (window_id, frame) = landing.expect("a landing while dragged");
+    assert_eq!(window_id, 0);
+    assert_eq!(frame.min.x, 400);
+    assert_eq!(frame.size(), os_frame(&mut h, 0).size());
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert_eq!(h.world().resource::<WindowDrag>().landing(), None);
+    assert_eq!(os_frame(&mut h, 0).min, frame.min);
+}
+
+#[test]
+fn the_landing_is_the_window_within_its_padding() {
+    let mut h = three();
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    drag(&mut h, 0, start, &[50; 10]);
+    h.advance(SETTLE);
+    let (_, slot) = h
+        .world()
+        .resource::<WindowDrag>()
+        .landing()
+        .expect("a landing");
+    h.mock_state
+        .update_window(0, |w| (w.horizontal_padding, w.vertical_padding) = (4, 6));
+    h.advance(SETTLE);
+    let (_, frame) = h
+        .world()
+        .resource::<WindowDrag>()
+        .landing()
+        .expect("a landing");
+    assert_eq!(frame.min, slot.min + IVec2::new(4, 6));
+    assert_eq!(frame.max, slot.max - IVec2::new(4, 6));
+}

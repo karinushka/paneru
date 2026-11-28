@@ -234,11 +234,23 @@ impl LayoutMotion<'_, '_> {
     }
 }
 
+type VerifyingPositions<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<crate::ecs::VerifyWindowPosition>,
+        Without<RepositionMarker>,
+        Without<Unmanaged>,
+    ),
+>;
+
 /// Markers indicating something on screen is still animating; used by the
 /// event pump to decide how long it may sleep.
 #[derive(SystemParam)]
 pub struct FrameActivity<'w, 's> {
     layout_motion: LayoutMotion<'w, 's>,
+    verifying_positions: VerifyingPositions<'w, 's>,
     flash_messages: Query<'w, 's, (), With<FlashMessage>>,
     overview: Option<bevy::ecs::system::NonSend<'w, crate::overview::view::OverviewManager>>,
     pending_desktop_ops: Option<Res<'w, crate::ecs::desktop::PendingDesktopOps>>,
@@ -247,6 +259,11 @@ pub struct FrameActivity<'w, 's> {
 impl FrameActivity<'_, '_> {
     pub fn has_layout_motion(&self) -> bool {
         self.layout_motion.is_animating()
+    }
+
+    /// Returns `true` while any window is still awaiting a post-refresh position check.
+    pub fn is_verifying(&self) -> bool {
+        !self.verifying_positions.is_empty()
     }
 
     /// Returns `true` while any window is being moved, resized or scrolled, or

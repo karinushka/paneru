@@ -59,6 +59,12 @@ pub(crate) struct MockWindowData {
     /// display's bottom edge and rejects height growth while parked off-screen,
     /// modelling macOS WindowServer/AppKit frame constraints.
     pub(crate) clamp_height_to_display: bool,
+    /// Moves still to be lost, as an app that misses a write would.
+    pub(crate) drops_moves: u32,
+    /// Models `WindowOS`'s cached `self.frame.min` when `Some`: `reposition(origin)`
+    /// short-circuits as a no-op if `cached_origin == Some(origin)`, and
+    /// `update_frame()` refreshes it from the live `frame.min`.
+    pub(crate) cached_origin: Option<Origin>,
     pub(crate) extra_workspaces: HashSet<WorkspaceId>,
     pub(crate) sticky: bool,
 }
@@ -86,6 +92,8 @@ impl Default for MockWindowData {
             min_width: 0,
             max_width: 0,
             clamp_height_to_display: false,
+            drops_moves: 0,
+            cached_origin: None,
             extra_workspaces: HashSet::new(),
             sticky: false,
         }
@@ -581,9 +589,19 @@ impl MockState {
         mw.expect_reposition().returning(move |origin| {
             let mut inner = s_move.inner.force_write();
             if let Some(w) = inner.windows.get_mut(&id) {
+                if w.cached_origin == Some(origin) {
+                    return;
+                }
+                if w.drops_moves > 0 {
+                    w.drops_moves -= 1;
+                    return;
+                }
                 let size = w.frame.size();
                 w.frame.min = origin;
                 w.frame.max = origin + size;
+                if w.cached_origin.is_some() {
+                    w.cached_origin = Some(origin);
+                }
             }
         });
 
@@ -616,12 +634,14 @@ impl MockState {
 
         let s = self.clone();
         mw.expect_update_frame().returning(move || {
-            s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .map(|w| w.frame)
-                .ok_or(Error::InvalidWindow)
+            let mut inner = s.inner.force_write();
+            let Some(w) = inner.windows.get_mut(&id) else {
+                return Err(Error::InvalidWindow);
+            };
+            if w.cached_origin.is_some() {
+                w.cached_origin = Some(w.frame.min);
+            }
+            Ok(w.frame)
         });
 
         let s = self.clone();

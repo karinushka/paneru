@@ -13,6 +13,7 @@ use tracing::warn;
 use super::{Command, DesktopOperation, Operation};
 
 use crate::ecs::layout_ops::LayoutOpsProcessed;
+use crate::ecs::params::FrameActivity;
 use crate::ecs::state::{
     PaneruActiveState, PaneruDesktopState, PaneruQueryState, PaneruVirtualWorkspaceState,
     PaneruWindowState, QueryStateParams, StateEvent, StateQueryKind,
@@ -64,6 +65,7 @@ struct StateBroadcastCache {
     desktops: Option<Vec<PaneruDesktopState>>,
     on_screen: Option<Vec<PaneruWindowState>>,
     titles: BTreeMap<WinID, String>,
+    pending_on_screen: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -247,6 +249,50 @@ impl StateBroadcastIntent {
     fn is_empty(&self) -> bool {
         !self.requires_state() && self.title_changes.is_empty() && self.display_changes.is_empty()
     }
+
+    /// True when a plain geometry change is the only reason state is needed:
+    /// nothing structural, no focus change, no title or display churn. This is
+    /// the one intent that can arrive on every frame of an animation, so it is
+    /// the one worth deferring.
+    fn is_only_on_screen(&self) -> bool {
+        self.on_screen_changed
+            && !self.virtual_workspace_changed
+            && !self.desktops_changed
+            && !self.windows_changed
+            && !self.window_focused
+            && !self.active_display_changed
+            && self.title_changes.is_empty()
+            && self.display_changes.is_empty()
+    }
+}
+
+/// Holds a geometry-only intent back while the screen is still moving, and
+/// folds the held one back in on the first settled frame. Returns `true` when
+/// the caller should skip this frame entirely.
+///
+/// Servicing a geometry change means a full `state.extract()`, which goes out to
+/// the window server. Our own AX repositions echo back as `WindowMoved`, so an
+/// animating or scrolling strip would otherwise rebuild and broadcast the whole
+/// document once per window per frame. One document once the motion settles is
+/// the only one that described a stable layout anyway.
+///
+/// Every other intent stays immediate: focus, create, destroy, title and display
+/// changes are all low frequency, and a subscriber should not have to wait out an
+/// animation to hear about them.
+fn defer_geometry_intent(
+    intent: &mut StateBroadcastIntent,
+    mid_frame: bool,
+    pending_on_screen: &mut bool,
+) -> bool {
+    if mid_frame {
+        if !intent.is_only_on_screen() {
+            return false;
+        }
+        *pending_on_screen = true;
+        return true;
+    }
+    intent.on_screen_changed |= std::mem::take(pending_on_screen);
+    false
 }
 
 pub(super) fn register_query_commands(app: &mut App) {
@@ -450,6 +496,7 @@ fn collect_state_broadcast_events_for_intent(
     outgoing
 }
 
+#[allow(clippy::too_many_arguments)]
 fn state_event_broadcast_handler(
     mut messages: MessageReader<Event>,
     mut layout_ops: MessageReader<LayoutOpsProcessed>,
@@ -457,6 +504,7 @@ fn state_event_broadcast_handler(
     mut cache: ResMut<StateBroadcastCache>,
     focused_changes: Query<Entity, Added<FocusedMarker>>,
     active_workspace_changes: Query<Entity, Added<ActiveWorkspaceMarker>>,
+    activity: FrameActivity,
     state: QueryStateParams,
 ) {
     let events = messages.read().collect::<Vec<_>>();
@@ -483,7 +531,14 @@ fn state_event_broadcast_handler(
             }),
         window_focused: !focused_changes.is_empty(),
     };
-    let intent = StateBroadcastIntent::from_events(events, signals);
+    let mut intent = StateBroadcastIntent::from_events(events, signals);
+    if defer_geometry_intent(
+        &mut intent,
+        activity.mid_frame(),
+        &mut cache.pending_on_screen,
+    ) {
+        return;
+    }
     if intent.is_empty() {
         return;
     }
@@ -877,6 +932,7 @@ mod tests {
             desktops: Some(snapshot.desktops.clone()),
             on_screen: Some(snapshot.on_screen().into_iter().cloned().collect()),
             titles: BTreeMap::new(),
+            ..Default::default()
         };
         world
             .resource_mut::<StateSubscribers>()
@@ -1152,5 +1208,102 @@ mod tests {
             StateBroadcastSignals::default(),
         );
         assert_eq!(repeat, []);
+    }
+
+    #[test]
+    fn geometry_intent_is_deferred_until_motion_settles() {
+        let mut pending = false;
+        let moved = [Event::WindowMoved { window_id: 1 }];
+
+        for _ in 0..5 {
+            let mut intent =
+                StateBroadcastIntent::from_events(&moved, StateBroadcastSignals::default());
+            assert!(defer_geometry_intent(&mut intent, true, &mut pending));
+            assert!(pending, "the held geometry change should be remembered");
+        }
+
+        // The settled frame carries no events of its own.
+        let mut intent = StateBroadcastIntent::from_events(&[], StateBroadcastSignals::default());
+        assert!(!defer_geometry_intent(&mut intent, false, &mut pending));
+        assert!(intent.on_screen_changed, "the hold should flush on settle");
+        assert!(!pending, "and flush only once");
+
+        let mut intent = StateBroadcastIntent::from_events(&[], StateBroadcastSignals::default());
+        assert!(!defer_geometry_intent(&mut intent, false, &mut pending));
+        assert!(!intent.on_screen_changed);
+        assert!(intent.is_empty());
+    }
+
+    #[test]
+    fn structural_intent_is_not_deferred_mid_motion() {
+        let mut pending = false;
+        let events = [
+            Event::WindowMoved { window_id: 1 },
+            Event::WindowMinimized { window_id: 2 },
+        ];
+        let mut intent =
+            StateBroadcastIntent::from_events(&events, StateBroadcastSignals::default());
+
+        assert!(!defer_geometry_intent(&mut intent, true, &mut pending));
+        assert!(!pending);
+        assert!(intent.windows_changed);
+        assert!(intent.on_screen_changed);
+    }
+
+    #[test]
+    fn test_geometry_updates_wait_for_motion_then_flush_once() {
+        use std::time::Duration;
+
+        use crate::ecs::RepositionMarker;
+        use crate::manager::Origin;
+        use crate::tests::TestHarness;
+
+        let mut harness = TestHarness::new().with_windows(2);
+        harness.advance(Duration::from_millis(500));
+        let (_, rx) = attach_primed_subscriber(&mut harness);
+
+        // Something is animating, and the window server echoes a move of a
+        // window that is not part of it.
+        let animating = harness
+            .world()
+            .spawn(RepositionMarker(Origin::new(0, 0)))
+            .id();
+        let moved_to = harness.mock_state.create_window(0).frame().min + Origin::new(37, 0);
+        for _ in 0..3 {
+            harness.mock_state.os_move_window(0, moved_to);
+            harness.advance(Duration::from_millis(40));
+        }
+        assert_eq!(
+            drain_subscriber(&rx),
+            Vec::<StateEvent>::new(),
+            "geometry changes are held back while something is moving"
+        );
+
+        harness.world().despawn(animating);
+        harness.advance(Duration::from_millis(100));
+        let delivered = drain_subscriber(&rx);
+        assert_eq!(
+            delivered
+                .iter()
+                .filter(|event| matches!(event, StateEvent::OnScreenChanged { .. }))
+                .count(),
+            1,
+            "the first settled frame emits the held change once, got {delivered:?}"
+        );
+
+        harness.advance(Duration::from_millis(100));
+        assert_eq!(drain_subscriber(&rx), Vec::<StateEvent>::new());
+    }
+
+    #[test]
+    fn geometry_intent_passes_through_when_nothing_is_moving() {
+        let mut pending = false;
+        let moved = [Event::WindowMoved { window_id: 1 }];
+        let mut intent =
+            StateBroadcastIntent::from_events(&moved, StateBroadcastSignals::default());
+
+        assert!(!defer_geometry_intent(&mut intent, false, &mut pending));
+        assert!(intent.on_screen_changed);
+        assert!(!pending);
     }
 }

@@ -998,6 +998,13 @@ fn strip_x_of(h: &mut TestHarness, space: WorkspaceId) -> i32 {
         .x
 }
 
+fn landing(h: &mut TestHarness) -> Option<IRect> {
+    h.world()
+        .resource::<WindowDrag>()
+        .landing()
+        .map(|(_, frame)| frame)
+}
+
 #[test]
 fn a_press_on_a_window_is_held_until_release() {
     let mut h = three();
@@ -1066,6 +1073,48 @@ fn a_lone_column_glides_back() {
     release(&mut h, at);
     h.advance(SETTLE);
     assert_eq!(x(&mut h, 0), 0);
+}
+
+#[test]
+fn the_landing_is_the_slot_the_window_will_glide_into() {
+    let mut h = three();
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    let at = drag(&mut h, 0, start, &[50; 10]);
+    h.advance(SETTLE);
+    let landing = h.world().resource::<WindowDrag>().landing();
+    let (window_id, frame) = landing.expect("a landing while dragged");
+    assert_eq!(window_id, 0);
+    assert_eq!(frame.min.x, 400);
+    assert_eq!(frame.size(), os_frame(&mut h, 0).size());
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert_eq!(h.world().resource::<WindowDrag>().landing(), None);
+    assert_eq!(os_frame(&mut h, 0).min, frame.min);
+}
+
+#[test]
+fn the_landing_is_the_window_within_its_padding() {
+    let mut h = three();
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    drag(&mut h, 0, start, &[50; 10]);
+    h.advance(SETTLE);
+    let (_, slot) = h
+        .world()
+        .resource::<WindowDrag>()
+        .landing()
+        .expect("a landing");
+    h.mock_state
+        .update_window(0, |w| (w.horizontal_padding, w.vertical_padding) = (4, 6));
+    h.advance(SETTLE);
+    let (_, frame) = h
+        .world()
+        .resource::<WindowDrag>()
+        .landing()
+        .expect("a landing");
+    assert_eq!(frame.min, slot.min + IVec2::new(4, 6));
+    assert_eq!(frame.max, slot.max - IVec2::new(4, 6));
 }
 
 #[test]
@@ -1228,6 +1277,8 @@ fn over_a_full_screen_space_the_column_goes_back() {
     onto_the_second(&mut h);
     assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [0, 1, 2]);
     assert_eq!(order_of(&mut h, FULLSCREEN_WORKSPACE_ID), [101]);
+    // Where it will go if let go there.
+    assert_eq!(landing(&mut h).map(|frame| frame.min.x), Some(0));
 }
 
 #[test]

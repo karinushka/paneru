@@ -5,6 +5,7 @@ use bevy::ecs::query::Added;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs;
 use bevy::ecs::system::{Query, Res, ResMut};
+use bevy::math::IRect;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +13,11 @@ use tracing::warn;
 
 use super::{Command, DesktopOperation, Operation};
 
+use crate::ecs::drag::WindowDrag;
 use crate::ecs::layout_ops::LayoutOpsProcessed;
 use crate::ecs::params::FrameActivity;
 use crate::ecs::state::{
-    PaneruActiveState, PaneruDesktopState, PaneruQueryState, PaneruVirtualWorkspaceState,
+    Frame, PaneruActiveState, PaneruDesktopState, PaneruQueryState, PaneruVirtualWorkspaceState,
     PaneruWindowState, QueryStateParams, StateEvent, StateQueryKind,
 };
 use crate::ecs::{ActiveWorkspaceMarker, FocusedMarker, Unmanaged};
@@ -68,6 +70,8 @@ struct StateBroadcastCache {
     /// A geometry change seen while the screen was still animating, held back
     /// until the motion settles. See `state_event_broadcast_handler`.
     pending_on_screen: bool,
+    /// The drag last reported, so each change of where it lands is sent once.
+    dragging: Option<(WinID, IRect)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -508,6 +512,7 @@ fn state_event_broadcast_handler(
     focused_changes: Query<Entity, Added<FocusedMarker>>,
     active_workspace_changes: Query<Entity, Added<ActiveWorkspaceMarker>>,
     activity: FrameActivity,
+    drag: Res<WindowDrag>,
     state: QueryStateParams,
 ) {
     let events = messages.read().collect::<Vec<_>>();
@@ -515,6 +520,25 @@ fn state_event_broadcast_handler(
 
     if subscribers.streams.is_empty() {
         return;
+    }
+
+    // A drag is reported as it goes, not held back with the geometry its
+    // motion moves.
+    let landing = drag.landing();
+    let previous = std::mem::replace(&mut cache.dragging, landing);
+    if previous != landing
+        && let Some((window_id, _)) = landing.or(previous)
+    {
+        let landing = landing.map(|(_, frame)| Frame {
+            x: frame.min.x,
+            y: frame.min.y,
+            width: frame.width(),
+            height: frame.height(),
+        });
+        send(
+            &mut subscribers,
+            &[StateEvent::WindowDragged { window_id, landing }],
+        );
     }
 
     let census_changed = state.desktop_census_changed();

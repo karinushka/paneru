@@ -246,6 +246,16 @@ event is a global display-change notification and Paneru cannot resolve an
 active display id.
 
 ```json
+{"event":"window_dragged","window_id":321,"landing":{"x":400,"y":20,"width":400,"height":748}}
+{"event":"window_dragged","window_id":321,"landing":null}
+```
+
+Emitted while a tiled window is dragged by its title bar, each time the frame
+it will land in changes, and once more with `landing` `null` when the drag
+ends. `landing` is the window's slot in its strip, in the same coordinates as
+the frames of `query state`, with the other columns already moved aside.
+
+```json
 {"event":"desktops_changed","desktops":[{"space_id":4,"uuid":"5B4E2D1A-...","display_id":1,"number":1,"space_index":0,"kind":"desktop","active":true}],"active":{"display_id":1,"native_workspace_id":4,"desktop_number":1,"virtual_workspace_number":1,"focused_window_id":321,"focused_bundle_id":"com.apple.Terminal","focused_app_name":"Terminal","focused_window_title":"paneru"}}
 ```
 

@@ -188,7 +188,8 @@ impl TryFrom<&Event> for LuaEvent {
                 LuaEvent::MouseMoved(mouse(point, *modifiers))
             }
 
-            Event::Swipe { delta, fingers, .. } => LuaEvent::Swipe {
+            Event::Swipe { delta, fingers, .. }
+            | Event::SwipeWithVelocity { delta, fingers, .. } => LuaEvent::Swipe {
                 delta: *delta,
                 fingers: *fingers,
             },
@@ -270,6 +271,7 @@ impl TryFrom<&Event> for LuaEvent {
             | Event::Apply { .. }
             | Event::StateSubscribe { .. }
             | Event::ScriptState { .. }
+            | Event::InstantMoves(_)
             | Event::OverviewClick { .. }
             | Event::OverviewScroll { .. }
             | Event::OverviewDismiss

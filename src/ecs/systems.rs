@@ -4,6 +4,7 @@ use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::query::{Added, Changed, Has, Or, With, Without};
+use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{
     Commands, Local, NonSend, NonSendMut, Populated, Query, Res, ResMut, Single,
 };
@@ -791,6 +792,46 @@ fn animation_delta(time: &Time, last_run: &mut Option<Duration>) -> f64 {
     }
 }
 
+/// Till when windows move and resize at once instead of animating there, while
+/// a client shows the layout itself over them, as an overview does: what they
+/// would slide through is hidden, and every frame of it is a round of
+/// accessibility writes, which wait for the slowest app.
+/// [`Request::InstantMoves`](crate::types::wire::Request::InstantMoves).
+#[derive(Default, Resource)]
+pub(crate) struct InstantMoves(Option<Instant>);
+
+impl InstantMoves {
+    fn live(&self) -> bool {
+        self.0.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// The fraction of the way a frame takes: all of it while live.
+    fn factor(&self, rate: f64, delta: f64) -> f32 {
+        if self.live() {
+            1.0
+        } else {
+            ease_out_factor(rate, delta)
+        }
+    }
+}
+
+/// Takes a client's [`Event::InstantMoves`].
+pub(super) fn take_instant_moves(
+    mut messages: MessageReader<Event>,
+    mut instant: ResMut<InstantMoves>,
+) {
+    for message in messages.read() {
+        let Event::InstantMoves(span) = message else {
+            continue;
+        };
+        let was = instant.live();
+        instant.0 = (!span.is_zero()).then(|| Instant::now() + *span);
+        if was != instant.live() {
+            info!("moves {}", if was { "animated" } else { "instant" });
+        }
+    }
+}
+
 /// Animates window movement.
 /// Fraction of the remaining distance an exponential ease-out consumes in a
 /// frame, given a decay `rate` (per second) and the frame's `delta` in seconds.
@@ -828,6 +869,7 @@ pub(super) fn animate_entities(
     time: Res<Time>,
     mut last_run: Local<Option<Duration>>,
     config: Res<Config>,
+    instant: Res<InstantMoves>,
     mut commands: Commands,
     mut progress: Local<EntityHashMap<AnimationProgress>>,
 ) {
@@ -835,7 +877,7 @@ pub(super) fn animate_entities(
     let mut settled = Vec::new();
     // Frame-rate-independent exponential smoothing (ease-out).
     // `animation_speed` is the decay rate (per second); higher = snappier.
-    let t = ease_out_factor(
+    let t = instant.factor(
         config.animation_speed(),
         animation_delta(&time, &mut last_run),
     );
@@ -895,13 +937,14 @@ pub(super) fn animate_resize_entities(
     time: Res<Time>,
     mut last_run: Local<Option<Duration>>,
     config: Res<Config>,
+    instant: Res<InstantMoves>,
     mut stalls: Local<EntityHashMap<ResizeStall>>,
     mut commands: Commands,
     mut progress: Local<EntityHashMap<AnimationProgress>>,
 ) {
     progress.retain(|entity, _| animate.contains(*entity));
     // Matches animate_entities: exponential ease-out, frame-rate independent.
-    let t = ease_out_factor(
+    let t = instant.factor(
         config.animation_speed(),
         animation_delta(&time, &mut last_run),
     );

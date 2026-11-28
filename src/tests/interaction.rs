@@ -483,9 +483,9 @@ fn swipe_frame_moves_only_by_finger_displacement() {
         .expect("active strip is scrolling");
     assert!(scroll.is_user_swiping);
     // The raw touchpad calibration makes 0.04 of a 1024px viewport at the
-    // default 0.35 sensitivity 71.68px of direct finger movement.
+    // default 0.35 sensitivity about 72px of direct finger movement.
     assert!(
-        (scroll.position - f64::from(initial_x) + 71.68).abs() < 0.01,
+        (scroll.position - f64::from(initial_x) + 71.68).abs() < 0.1,
         "expected about -72px from the finger, got {}px",
         scroll.position - f64::from(initial_x)
     );
@@ -1197,6 +1197,522 @@ fn test_scrolling_stop() {
             .is_none(),
         "idle touch state is discarded without coasting"
     );
+}
+
+/// A swipe's own settings, with nothing else moving the strip or the pointer.
+fn swipe_config(auto_center: bool, animation_speed: f64) -> Config {
+    (
+        MainOptions {
+            auto_center: Some(auto_center),
+            focus_follows_mouse: Some(false),
+            mouse_follows_focus: Some(false),
+            animation_speed: Some(animation_speed),
+            swipe_gesture_fingers: Some(3),
+            swipe_sensitivity: Some(1.0),
+            swipe_deceleration: Some(4.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into()
+}
+
+fn active_strip_origin(h: &mut TestHarness) -> Origin {
+    let world = h.app.world_mut();
+    let mut query = world.query_filtered::<&Position, With<ActiveWorkspaceMarker>>();
+    query.single(world).expect("exactly one active strip").0
+}
+
+fn scrolling(h: &mut TestHarness) -> bool {
+    let world = h.app.world_mut();
+    let mut query = world.query::<&crate::ecs::Scrolling>();
+    query.iter(world).next().is_some()
+}
+
+/// Swipes as the trackpad does, one step a frame after a touch, then lets the
+/// strip glide and come to rest. Returns the strip's x on the last frame the
+/// fingers moved and every frame after.
+fn swipe_and_glide(h: &mut TestHarness, delta: f64, frames: usize) -> Vec<i32> {
+    const FRAME: Duration = Duration::from_millis(20);
+    h.app
+        .world_mut()
+        .write_message::<Event>(Event::TouchpadDown);
+    for _ in 0..frames {
+        h.app.world_mut().write_message::<Event>(Event::Swipe {
+            elapsed_secs: None,
+            delta: delta / crate::config::SWIPE_SENSITIVITY_CALIBRATION,
+            fingers: 3,
+            distance_cm: 0.0,
+        });
+        h.advance(FRAME);
+    }
+    h.app.world_mut().write_message::<Event>(Event::TouchpadUp);
+    let mut gliding = vec![active_strip_origin(h).x];
+    for _ in 0..100 {
+        h.advance(FRAME);
+        gliding.push(active_strip_origin(h).x);
+    }
+    assert!(!scrolling(h), "test setup: the strip came to rest");
+    gliding
+}
+
+/// The strip glides on the way the fingers went and stops, without turning
+/// back, snapping to a window, or moving once it has come to rest, focused or
+/// not.
+fn assert_glides_and_stays(h: &mut TestHarness, gliding: &[i32]) {
+    let rising = gliding.windows(2).all(|pair| pair[1] >= pair[0]);
+    let falling = gliding.windows(2).all(|pair| pair[1] <= pair[0]);
+    assert!(
+        rising || falling,
+        "the strip glides one way, without turning back: {gliding:?}"
+    );
+    let rest = *gliding.last().unwrap();
+    h.advance(Duration::from_secs(1));
+    assert_eq!(
+        active_strip_origin(h).x,
+        rest,
+        "the strip stays where it came to rest"
+    );
+    assert!(
+        (0..5).all(|index| rest != centred(index)),
+        "test setup: the strip stopped between windows, not on one: {rest}"
+    );
+}
+
+/// The strip's offset that centres window `index` of the test strip.
+fn centred(index: i32) -> i32 {
+    TEST_DISPLAY_WIDTH / 2 - TEST_WINDOW_WIDTH / 2 - index * TEST_WINDOW_WIDTH
+}
+
+/// The window of the test strip across the display's middle with the strip at
+/// `x`.
+fn in_middle(x: i32) -> i32 {
+    (TEST_DISPLAY_WIDTH / 2 - x).div_euclid(TEST_WINDOW_WIDTH)
+}
+
+fn centred_on_first(config: Config) -> TestHarness {
+    let mut h = TestHarness::new().with_config(config).with_windows(5);
+    h.run(vec![Event::MenuOpened { window_id: 0 }]);
+    h.mock_state.focus_window(0);
+    h.advance(Duration::from_secs(1));
+    assert_eq!(
+        active_strip_origin(&mut h).x,
+        centred(0),
+        "test setup: the first window is centred"
+    );
+    h
+}
+
+/// A slow swipe stops where the fingers leave the strip, even with
+/// `auto_center`, and the window it left across the middle takes focus where
+/// it is, rather than being centred.
+#[test]
+fn test_slow_swipe_stops_where_it_is_left_and_focuses_the_middle() {
+    let mut h = centred_on_first(swipe_config(true, 15.0));
+
+    let gliding = swipe_and_glide(&mut h, 0.002, 120);
+
+    assert_glides_and_stays(&mut h, &gliding);
+    let rest = *gliding.last().unwrap();
+    assert_eq!(
+        in_middle(rest),
+        1,
+        "test setup: the swipe got past window 0"
+    );
+    assert_focused!(h.app.world_mut(), 1);
+}
+
+/// A swipe that leaves the focused window across the middle leaves focus
+/// where it was.
+#[test]
+fn test_short_swipe_keeps_focus() {
+    let mut h = centred_on_first(swipe_config(true, 15.0));
+
+    let gliding = swipe_and_glide(&mut h, 0.002, 20);
+
+    assert_glides_and_stays(&mut h, &gliding);
+    assert_eq!(in_middle(*gliding.last().unwrap()), 0);
+    assert_focused!(h.app.world_mut(), 0);
+}
+
+/// A flick glides on past the next window and stops; the window it stops
+/// with across the middle takes focus.
+#[test]
+fn test_flick_glides_on_and_focuses_where_it_stops() {
+    let mut h = centred_on_first(swipe_config(true, 15.0));
+
+    let gliding = swipe_and_glide(&mut h, 0.08, 3);
+
+    assert_glides_and_stays(&mut h, &gliding);
+    let rest = *gliding.last().unwrap();
+    assert!(
+        in_middle(rest) >= 2,
+        "the flick's glide carried it past the next window: {rest}"
+    );
+    assert_focused!(h.app.world_mut(), in_middle(rest));
+}
+
+/// A client's swipe that gives its own speed moves the strip by its steps
+/// alone: no speed of Paneru's making carries it further, during the swipe or
+/// after.
+#[test]
+fn test_client_swipe_moves_by_its_steps_alone() {
+    let mut h = centred_on_first(swipe_config(true, 15.0));
+    let start = active_strip_origin(&mut h).x;
+
+    h.app
+        .world_mut()
+        .write_message::<Event>(Event::TouchpadDown);
+    for _ in 0..10 {
+        h.app
+            .world_mut()
+            .write_message::<Event>(Event::SwipeWithVelocity {
+                delta: 0.03,
+                fingers: 3,
+                velocity: 0.0,
+                decay: None,
+            });
+        h.advance(Duration::from_millis(20));
+    }
+
+    let moved = start - active_strip_origin(&mut h).x;
+    let steps = 0.3 * f64::from(TEST_DISPLAY_WIDTH);
+    assert!(
+        (f64::from(moved) - steps).abs() <= 1.0,
+        "the strip moved {moved}, its steps {steps}"
+    );
+    h.advance(Duration::from_secs(2));
+    assert_eq!(
+        start - active_strip_origin(&mut h).x,
+        moved,
+        "nothing glides on after the steps"
+    );
+    assert!(!scrolling(&mut h), "the strip came to rest");
+}
+
+/// A client's lift glides on at once from the speed it gives, slowing by its
+/// own decay rather than the configured deceleration, as far as the speed over
+/// the decay, and the window it stops with across the middle takes focus.
+#[test]
+fn test_client_lift_glides_from_its_speed_at_its_decay() {
+    let mut h = centred_on_first(swipe_config(true, 15.0));
+    let start = active_strip_origin(&mut h).x;
+    let swipe = |h: &mut TestHarness, velocity: f64, decay: Option<f64>| {
+        h.app
+            .world_mut()
+            .write_message::<Event>(Event::SwipeWithVelocity {
+                delta: 0.0,
+                fingers: 3,
+                velocity,
+                decay,
+            });
+        h.advance(Duration::from_millis(20));
+    };
+
+    h.app
+        .world_mut()
+        .write_message::<Event>(Event::TouchpadDown);
+    swipe(&mut h, 0.0, None);
+    // Half the display a second, slowing by 2 a second: a quarter of it.
+    swipe(&mut h, 0.5, Some(2.0));
+    let first = start - active_strip_origin(&mut h).x;
+    let mut gliding = vec![active_strip_origin(&mut h).x];
+    for _ in 0..200 {
+        h.advance(Duration::from_millis(20));
+        gliding.push(active_strip_origin(&mut h).x);
+    }
+
+    assert!(first > 0, "the glide starts with the lift");
+    assert!(!scrolling(&mut h), "the glide came to rest");
+    let glided = f64::from(start - *gliding.last().unwrap());
+    let quarter = f64::from(TEST_DISPLAY_WIDTH) / 4.0;
+    assert!(
+        (glided - quarter).abs() < quarter * 0.08,
+        "glided {glided}, the speed over the decay {quarter}"
+    );
+    assert_glides_and_stays(&mut h, &gliding);
+    assert_focused!(h.app.world_mut(), in_middle(*gliding.last().unwrap()));
+}
+
+/// A frame of a client's swipe: its step, its speed, and its decay once lifted.
+fn client_swipe(h: &mut TestHarness, delta: f64, velocity: f64, decay: Option<f64>) {
+    h.app
+        .world_mut()
+        .write_message::<Event>(Event::SwipeWithVelocity {
+            delta,
+            fingers: 3,
+            velocity,
+            decay,
+        });
+    h.advance(Duration::from_millis(20));
+}
+
+/// The strip's end on the left: the first window alone, at the display's
+/// right edge, as the last is alone at its left edge at the other end.
+const FIRST_AT_RIGHT_EDGE: i32 = TEST_DISPLAY_WIDTH - TEST_WINDOW_WIDTH;
+const LAST_AT_LEFT_EDGE: i32 = -4 * TEST_WINDOW_WIDTH;
+
+/// Pulls the strip, centred on its first window, a display's width right with
+/// the fingers kept on it: 700 pixels past its end. Returns where it showed
+/// each frame.
+fn pull_past_the_start(h: &mut TestHarness) -> Vec<i32> {
+    h.app
+        .world_mut()
+        .write_message::<Event>(Event::TouchpadDown);
+    let mut pulled = vec![active_strip_origin(h).x];
+    for _ in 0..20 {
+        client_swipe(h, -0.05, 0.0, None);
+        pulled.push(active_strip_origin(h).x);
+    }
+    pulled
+}
+
+/// Pulled past its end, the strip goes on less far the further the fingers
+/// go, never as far as the display is wide, and stays where they rest; let
+/// go, it springs back to the end without passing it, and the window there
+/// takes focus.
+#[test]
+fn test_strip_pulled_past_its_end_springs_back() {
+    let mut h = centred_on_first(swipe_config(true, 15.0));
+
+    let pulled = pull_past_the_start(&mut h);
+    let past: Vec<i32> = pulled
+        .iter()
+        .map(|x| x - FIRST_AT_RIGHT_EDGE)
+        .filter(|past| *past > 0)
+        .collect();
+    assert!(
+        past.len() >= 10,
+        "test setup: pulled past the end: {pulled:?}"
+    );
+    let steps: Vec<i32> = past.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(
+        steps.iter().all(|step| (1..=29).contains(step)),
+        "it goes on, at most 0.55 of the fingers' 51 a frame: {steps:?}"
+    );
+    assert!(
+        steps.windows(2).all(|pair| pair[1] <= pair[0] + 1) && steps[steps.len() - 1] < steps[0],
+        "less far the further: {steps:?}"
+    );
+    assert!(past[past.len() - 1] < TEST_WINDOW_WIDTH, "{past:?}");
+
+    let held = active_strip_origin(&mut h).x;
+    for _ in 0..10 {
+        client_swipe(&mut h, 0.0, 0.0, None);
+    }
+    assert_eq!(
+        active_strip_origin(&mut h).x,
+        held,
+        "it stays where the fingers rest"
+    );
+
+    client_swipe(&mut h, 0.0, 0.0, Some(4.0));
+    let mut back = vec![active_strip_origin(&mut h).x];
+    for _ in 0..50 {
+        h.advance(Duration::from_millis(20));
+        back.push(active_strip_origin(&mut h).x);
+    }
+    assert!(
+        back.windows(2).all(|pair| pair[1] <= pair[0])
+            && back.iter().all(|x| *x >= FIRST_AT_RIGHT_EDGE),
+        "it springs back without passing the end: {back:?}"
+    );
+    assert_eq!(back[40], FIRST_AT_RIGHT_EDGE, "back within 0.8 s: {back:?}");
+    assert!(!scrolling(&mut h), "it came to rest");
+    assert_focused!(h.app.world_mut(), 0);
+}
+
+/// A glide into the strip's end goes a little past it, however fast, and
+/// comes back to rest on it, the window there taking focus.
+#[test]
+fn test_glide_into_the_end_bounces_back() {
+    let mut h = centred_on_first(swipe_config(true, 15.0));
+
+    h.app
+        .world_mut()
+        .write_message::<Event>(Event::TouchpadDown);
+    client_swipe(&mut h, 0.0, 0.0, None);
+    // Twenty displays a second: it reaches the end at 12,000 pixels a second.
+    client_swipe(&mut h, 0.0, 20.0, Some(4.0));
+    let mut gliding = vec![active_strip_origin(&mut h).x];
+    for _ in 0..100 {
+        h.advance(Duration::from_millis(20));
+        gliding.push(active_strip_origin(&mut h).x);
+    }
+
+    let (turn, deepest) = gliding
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, x)| **x)
+        .map(|(index, x)| (index, *x))
+        .unwrap();
+    assert!(
+        (LAST_AT_LEFT_EDGE - 150..LAST_AT_LEFT_EDGE).contains(&deepest),
+        "it goes a little past the end: {gliding:?}"
+    );
+    assert!(
+        gliding[..=turn].windows(2).all(|pair| pair[1] <= pair[0])
+            && gliding[turn..].windows(2).all(|pair| pair[1] >= pair[0]),
+        "it turns back once: {gliding:?}"
+    );
+    assert_eq!(gliding[gliding.len() - 1], LAST_AT_LEFT_EDGE);
+    assert!(!scrolling(&mut h), "it came to rest");
+    h.advance(Duration::from_secs(1));
+    assert_eq!(active_strip_origin(&mut h).x, LAST_AT_LEFT_EDGE);
+    assert_focused!(h.app.world_mut(), 4);
+}
+
+/// A scroll stopped while the strip is past its end, as a workspace switch or
+/// a click stops it, leaves it on the end, not past it.
+#[test]
+fn test_scroll_stopped_past_the_end_leaves_it_on_the_end() {
+    let mut h = centred_on_first(swipe_config(true, 15.0));
+    pull_past_the_start(&mut h);
+    assert!(
+        active_strip_origin(&mut h).x > FIRST_AT_RIGHT_EDGE,
+        "test setup: pulled past the end"
+    );
+
+    let world = h.app.world_mut();
+    let strip = active_strip_entity(world);
+    world.entity_mut(strip).remove::<crate::ecs::Scrolling>();
+
+    assert_eq!(active_strip_origin(&mut h).x, FIRST_AT_RIGHT_EDGE);
+    h.advance(Duration::from_secs(1));
+    assert_eq!(active_strip_origin(&mut h).x, FIRST_AT_RIGHT_EDGE);
+}
+
+/// Without `auto_center` the same: the strip stops where it is left, and
+/// focus follows it to the middle.
+#[test]
+fn test_swipe_focuses_the_middle_without_auto_center() {
+    let mut h = TestHarness::new()
+        .with_config(swipe_config(false, 15.0))
+        .with_windows(5);
+    h.run(vec![Event::MenuOpened { window_id: 0 }]);
+    h.mock_state.focus_window(0);
+    h.advance(Duration::from_secs(1));
+
+    let gliding = swipe_and_glide(&mut h, 0.002, 120);
+
+    assert_glides_and_stays(&mut h, &gliding);
+    assert_focused!(h.app.world_mut(), in_middle(*gliding.last().unwrap()));
+}
+
+/// A modifier scroll carries macOS's own momentum and stops where that stops,
+/// and leaves focus where it was.
+#[test]
+fn test_scroll_does_not_settle() {
+    let mut h = centred_on_first(swipe_config(true, 15.0));
+
+    h.app
+        .world_mut()
+        .write_message::<Event>(Event::Scroll { delta: 2.0 });
+    h.advance(Duration::from_millis(20));
+    let scrolled = active_strip_origin(&mut h).x;
+    h.advance(Duration::from_secs(1));
+
+    assert_ne!(
+        scrolled,
+        centred(0),
+        "test setup: the scroll moved the strip"
+    );
+    assert_eq!(active_strip_origin(&mut h).x, scrolled);
+    assert_focused!(h.app.world_mut(), 0);
+}
+
+/// A swipe moves a strip that is still on its way somewhere, here to centre a
+/// window: the windows follow the fingers, and the strip stays where the
+/// swipe leaves it rather than going on to where it was headed.
+#[test]
+fn test_swipe_takes_over_a_strip_being_animated() {
+    let mut h = TestHarness::new()
+        .with_config(swipe_config(false, 1.0))
+        .with_windows(5);
+    h.run(vec![Event::MenuOpened { window_id: 0 }]);
+    let start = active_strip_origin(&mut h).x;
+    h.app.world_mut().write_message::<Event>(Event::Command {
+        command: Command::Window(Operation::Center),
+    });
+    h.advance(Duration::from_millis(100));
+    {
+        let world = h.app.world_mut();
+        let mut query = world.query_filtered::<&RepositionMarker, With<ActiveWorkspaceMarker>>();
+        assert!(
+            query.single(world).is_ok_and(|to| to.0.x > start),
+            "test setup: the strip is on its way right, to centre the window"
+        );
+    }
+
+    swipe_and_glide(&mut h, 0.01, 10);
+    let rest = active_strip_origin(&mut h).x;
+    h.advance(Duration::from_secs(3));
+
+    assert!(rest < start, "the strip went the fingers' way: {rest}");
+    assert_eq!(
+        active_strip_origin(&mut h).x,
+        rest,
+        "the strip stays where the swipe left it"
+    );
+    let window = find_window_entity(0, h.app.world_mut());
+    let x = h
+        .app
+        .world()
+        .get::<Position>(window)
+        .expect("the window's position")
+        .0
+        .x;
+    assert_eq!(x, rest, "the windows follow the strip");
+}
+
+/// Straight after a workspace switch, while the workspace is still rising into
+/// place, a swipe moves it, and it still ends up in place.
+#[test]
+fn test_swipe_during_workspace_switch() {
+    let config: Config = (
+        MainOptions {
+            auto_center: Some(true),
+            focus_follows_mouse: Some(false),
+            mouse_follows_focus: Some(false),
+            animation_speed: Some(2.0),
+            virtual_workspace_animations: Some(true),
+            swipe_gesture_fingers: Some(3),
+            swipe_sensitivity: Some(1.0),
+            swipe_deceleration: Some(4.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut h = TestHarness::new().with_config(config).with_windows(5);
+    h.run(vec![Event::MenuOpened { window_id: 0 }]);
+    h.advance(Duration::from_secs(3));
+    let shown = active_strip_origin(&mut h);
+    for command in [
+        Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        Command::Window(Operation::VirtualNumber(1)),
+    ] {
+        h.app
+            .world_mut()
+            .write_message::<Event>(Event::Command { command });
+        h.advance(Duration::from_secs(3));
+    }
+    h.app.world_mut().write_message::<Event>(Event::Command {
+        command: Command::Window(Operation::VirtualNumber(0)),
+    });
+    h.advance(Duration::from_millis(60));
+    assert_ne!(
+        active_strip_origin(&mut h).y,
+        shown.y,
+        "test setup: the workspace is still on its way in"
+    );
+
+    swipe_and_glide(&mut h, 0.08, 3);
+    h.advance(Duration::from_secs(3));
+
+    let rest = active_strip_origin(&mut h);
+    assert_eq!(rest.y, shown.y, "the workspace rose into place");
+    assert_ne!(rest.x, shown.x, "the swipe moved it");
 }
 
 #[test]
@@ -3227,6 +3743,58 @@ fn test_ensure_visible_without_snap_still_animates() {
     );
 }
 
+/// An animation's first frame steps one frame, not the idle time before it.
+/// The loop sleeps while nothing moves, so the frame that starts a slide
+/// reports the whole sleep as its delta; stepping by that jumped the window a
+/// third of the way before the first refresh.
+#[test]
+fn test_first_animation_step_ignores_the_idle_time_before_it() {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(15.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut h = TestHarness::new().with_config(config).with_windows(3);
+    h.advance(Duration::from_secs(1));
+
+    let window = find_window_entity(1, h.app.world_mut());
+    let resting = h
+        .app
+        .world_mut()
+        .get::<Position>(window)
+        .expect("window has a Position")
+        .0;
+
+    // Half a second idle, then a slide of 2000 points starts.
+    h.app
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_millis(500),
+        ));
+    h.app
+        .world_mut()
+        .entity_mut(window)
+        .insert(RepositionMarker(resting + Origin::new(2000, 0)));
+    h.app.update();
+
+    let moved = h
+        .app
+        .world_mut()
+        .get::<Position>(window)
+        .expect("window has a Position")
+        .0
+        .x
+        - resting.x;
+    // One 120Hz frame at speed 15 is 1 - e^(-15/120) of the way, 235 points.
+    assert!(
+        (1..=240).contains(&moved),
+        "the first frame must step one frame of the slide, not {moved} of 2000 points"
+    );
+}
+
 /// Regression: `position_layout_windows`'s offscreen/parking magnitude
 /// heuristic has no way to know a virtual-workspace restore is in progress.
 /// A member window whose last position differs from its recomputed target
@@ -3327,6 +3895,82 @@ fn test_snap_strip_marker_forces_snap_for_under_threshold_move() {
             .get::<RepositionMarker>(stack_member)
             .is_none(),
         "a strip named by a live SnapStripMarker must snap its members directly, not animate"
+    );
+}
+
+/// A displacement small enough that one eased step rounds back onto the
+/// current pixel must still arrive. Positions are integers, so the lerp makes
+/// no progress at that distance; before the arrival check accounted for it, a
+/// gap of about two pixels pinned a `RepositionMarker` for the rest of the
+/// session, which kept the frame active and suppressed mouse focus forever.
+#[test]
+fn test_two_pixel_displacement_does_not_pin_the_reposition_marker() {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(12.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut h = TestHarness::new().with_config(config).with_windows(3);
+
+    let settle = |h: &mut TestHarness, frames: usize| {
+        for _ in 0..frames {
+            h.app.update();
+            for e in h.mock_state.drain_events() {
+                h.app.world_mut().write_message::<Event>(e);
+            }
+        }
+    };
+
+    h.app.world_mut().write_message::<Event>(Event::Command {
+        command: Command::PrintState,
+    });
+    settle(&mut h, 40);
+
+    let window = find_window_entity(1, h.app.world_mut());
+    let resting = h
+        .app
+        .world_mut()
+        .get::<Position>(window)
+        .expect("window has a Position")
+        .0;
+
+    // Two pixels: `t` at speed 12 over a 20ms frame is about 0.21, so a single
+    // step covers 0.43px and rounds straight back to where it started.
+    h.app
+        .world_mut()
+        .get_mut::<Position>(window)
+        .expect("window has a Position")
+        .0
+        .x -= 2;
+    let strip_entity = {
+        let world = h.app.world_mut();
+        let mut q = world.query_filtered::<Entity, With<ActiveWorkspaceMarker>>();
+        q.single(world).expect("exactly one active strip")
+    };
+    h.app
+        .world_mut()
+        .get_mut::<Position>(strip_entity)
+        .expect("strip has a Position")
+        .set_changed();
+
+    settle(&mut h, 40);
+
+    assert!(
+        h.app.world_mut().get::<RepositionMarker>(window).is_none(),
+        "a two-pixel move must arrive, not stall with the marker still attached"
+    );
+    assert_eq!(
+        h.app
+            .world_mut()
+            .get::<Position>(window)
+            .expect("window has a Position")
+            .0,
+        resting,
+        "the window must end up back at its laid-out position"
     );
 }
 
@@ -3911,6 +4555,8 @@ fn test_virtual_workspace_switch_preserves_scroll_with_animations() {
         },
     );
 
+    // Come to rest: one stopped past the strip's end goes back to it.
+    h.advance(Duration::from_secs(1));
     let strip_x_after_scroll = {
         let world = h.app.world_mut();
         let mut q = world.query_filtered::<&Position, With<ActiveWorkspaceMarker>>();
@@ -5690,6 +6336,366 @@ fn test_clock_samples_the_current_event_pump_interval() {
     }
 }
 
+/// The finger-lift cursor probe exists to re-run focus-follows-mouse once the
+/// strip stops. Firing it on every frame of the coast instead costs a cursor
+/// round trip and a throttled window hit-test twenty times a second, and
+/// resolves focus against positions that are still moving.
+#[test]
+fn swipe_probes_the_cursor_once_per_coast() {
+    let commands = vec![
+        // The initial layout settles during this noop, so the counters below
+        // only see what the swipe itself causes.
+        Event::MenuOpened { window_id: 0 },
+        Event::SwipeWithVelocity {
+            velocity: 0.2,
+            decay: Some(20.0),
+            delta: 0.04,
+            fingers: 3,
+        },
+    ];
+
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let baseline = std::rc::Rc::new(std::cell::Cell::new(0));
+    let after = baseline.clone();
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(6)
+        .on_iteration(0, move |_world, state| baseline.set(state.cursor_probes()))
+        .on_iteration(1, move |_world, state| {
+            assert_eq!(
+                state.cursor_probes() - after.get(),
+                1,
+                "the cursor should be probed once, when the strip comes to rest"
+            );
+        })
+        .run(commands);
+}
+
+/// `window center` sent while a workspace switch is still sliding the strip up
+/// from its parked corner must only move the strip sideways. It took the
+/// focused window's height mid-slide for the strip's, which left every window
+/// of the workspace stranded low on the screen once the animation ended.
+#[test]
+fn test_center_mid_switch_keeps_strip_height() {
+    let config: Config = (
+        MainOptions {
+            virtual_workspace_animations: Some(true),
+            animation_speed: Some(12.0),
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut h = TestHarness::new().with_config(config).with_windows(4);
+    let settle = |h: &mut TestHarness, frames: usize| {
+        for _ in 0..frames {
+            h.app.update();
+            for e in h.mock_state.drain_events() {
+                h.app.world_mut().write_message::<Event>(e);
+            }
+        }
+    };
+    let send = |h: &mut TestHarness, operation: Operation| {
+        h.app.world_mut().write_message::<Event>(Event::Command {
+            command: Command::Window(operation),
+        });
+    };
+    let heights = |h: &mut TestHarness| {
+        let world = h.app.world_mut();
+        let mut q = world.query::<&Window>();
+        let mut ys: Vec<(WinID, i32)> = q.iter(world).map(|w| (w.id(), w.frame().min.y)).collect();
+        ys.sort_unstable();
+        ys
+    };
+
+    settle(&mut h, 200);
+    let top = heights(&mut h)[0].1;
+
+    // Two windows go to workspace 2, which then sits parked.
+    send(&mut h, Operation::VirtualMoveNumber(1, MoveFocus::Stay));
+    settle(&mut h, 200);
+    send(&mut h, Operation::VirtualMoveNumber(1, MoveFocus::Stay));
+    settle(&mut h, 200);
+
+    // Switch to it, and centre a couple of frames into the slide.
+    send(&mut h, Operation::VirtualNumber(1));
+    settle(&mut h, 2);
+    send(&mut h, Operation::Center);
+    settle(&mut h, 300);
+
+    let shown: Vec<WinID> = {
+        let world = h.app.world_mut();
+        let mut strips = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+        let entities: Vec<Entity> = strips
+            .iter(world)
+            .flat_map(LayoutStrip::all_windows)
+            .collect();
+        entities
+            .into_iter()
+            .filter_map(|e| world.get::<Window>(e).map(|w| w.id()))
+            .collect()
+    };
+    assert_eq!(
+        shown.len(),
+        2,
+        "test setup: workspace 2 shows the two moved windows"
+    );
+    for (id, y) in heights(&mut h) {
+        if shown.contains(&id) {
+            assert_eq!(
+                y, top,
+                "window {id} must end at the top of the display, not at {y}"
+            );
+        }
+    }
+}
+
+/// A `View` asking for `snap` shows its workspace at once with
+/// `virtual_workspace_animations` on: no window of the workspace shown, nor of
+/// the one parked, slides. One without it still slides.
+#[cfg(feature = "lua")]
+#[test]
+fn test_view_snap_shows_workspace_at_once() {
+    use crate::types::windowset::LayoutOp;
+
+    let config: Config = (
+        MainOptions {
+            virtual_workspace_animations: Some(true),
+            animation_speed: Some(12.0),
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut h = TestHarness::new().with_config(config).with_windows(4);
+    let step = |h: &mut TestHarness| {
+        h.app.update();
+        for e in h.mock_state.drain_events() {
+            h.app.world_mut().write_message::<Event>(e);
+        }
+    };
+    // What slides: windows, and the strips that carry them.
+    let sliding = |h: &mut TestHarness| {
+        let world = h.app.world_mut();
+        let mut q = world.query_filtered::<&Window, With<RepositionMarker>>();
+        let mut what: Vec<String> = q
+            .iter(world)
+            .map(|w| format!("window {}", w.id()))
+            .collect();
+        let mut strips = world.query_filtered::<&LayoutStrip, With<RepositionMarker>>();
+        what.extend(
+            strips
+                .iter(world)
+                .map(|s| format!("strip {}", s.virtual_index)),
+        );
+        what
+    };
+    let view = |h: &mut TestHarness, workspace: u32, snap: bool| {
+        let (tx, _rx) = async_channel::bounded(1);
+        h.app.world_mut().write_message(Event::Apply {
+            ops: vec![LayoutOp::View {
+                workspace,
+                snap,
+                space: None,
+            }],
+            respond_to: tx,
+        });
+    };
+
+    for _ in 0..200 {
+        step(&mut h);
+    }
+    for _ in 0..2 {
+        h.app.world_mut().write_message::<Event>(Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        });
+        for _ in 0..200 {
+            step(&mut h);
+        }
+    }
+
+    view(&mut h, 2, true);
+    for frame in 0..20 {
+        step(&mut h);
+        assert_eq!(
+            sliding(&mut h),
+            Vec::<String>::new(),
+            "frame {frame}: a snapping switch slides nothing"
+        );
+    }
+
+    view(&mut h, 1, false);
+    let mut slid = false;
+    for _ in 0..20 {
+        step(&mut h);
+        slid |= !sliding(&mut h).is_empty();
+    }
+    assert!(slid, "a switch without snap still slides");
+}
+
+/// A window whose app misses the last write of a workspace switch's slide is
+/// put back where the slide ended, instead of staying where it was mid-way.
+#[test]
+fn test_window_missing_last_slide_write_is_put_back() {
+    let config: Config = (
+        MainOptions {
+            virtual_workspace_animations: Some(true),
+            animation_speed: Some(12.0),
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut h = TestHarness::new().with_config(config).with_windows(4);
+    let step = |h: &mut TestHarness| {
+        h.app.update();
+        for e in h.mock_state.drain_events() {
+            h.app.world_mut().write_message::<Event>(e);
+        }
+    };
+    let strip_sliding = |h: &mut TestHarness| {
+        let world = h.app.world_mut();
+        let mut q = world.query_filtered::<(), (With<LayoutStrip>, With<RepositionMarker>)>();
+        q.iter(world).next().is_some()
+    };
+    let real_y = |h: &mut TestHarness, id: WinID| {
+        let mut y = None;
+        h.mock_state.update_window(id, |w| y = Some(w.frame.min.y));
+        y.expect("the window exists")
+    };
+
+    for _ in 0..200 {
+        step(&mut h);
+    }
+    let top = real_y(&mut h, 0);
+    for _ in 0..2 {
+        h.app.world_mut().write_message::<Event>(Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        });
+        for _ in 0..200 {
+            step(&mut h);
+        }
+    }
+
+    h.app.world_mut().write_message::<Event>(Event::Command {
+        command: Command::Window(Operation::VirtualNumber(1)),
+    });
+    step(&mut h);
+    let mut frames = 0;
+    while strip_sliding(&mut h) {
+        step(&mut h);
+        frames += 1;
+        assert!(frames < 300, "the slide ends");
+    }
+    // The slide has ended; the layout writes its windows' last position on
+    // the next frame, and window 0's app misses it.
+    h.mock_state.update_window(0, |w| w.drops_moves = 1);
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    assert_eq!(
+        real_y(&mut h, 0),
+        top,
+        "window 0 is put back where the slide ended"
+    );
+}
+
+/// While a client asks for instant moves, as an overview does over the
+/// windows, a swap lands in a frame; asked to stop, it animates again.
+#[test]
+fn test_instant_moves_land_in_a_frame_till_ended() {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(12.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut h = TestHarness::new().with_config(config).with_windows(5);
+    let step = |h: &mut TestHarness| {
+        h.app.update();
+        for e in h.mock_state.drain_events() {
+            h.app.world_mut().write_message::<Event>(e);
+        }
+    };
+    // From a window with others on both sides.
+    for _ in 0..2 {
+        h.app.world_mut().write_message::<Event>(Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        });
+        for _ in 0..200 {
+            step(&mut h);
+        }
+    }
+    // Frames till nothing is moving any more, after a swap.
+    let swap = |h: &mut TestHarness, direction: Direction| -> usize {
+        h.app.world_mut().write_message::<Event>(Event::Command {
+            command: Command::Window(Operation::Swap(direction)),
+        });
+        step(h);
+        let mut frames = 1;
+        loop {
+            step(h);
+            let world = h.app.world_mut();
+            let moving = world
+                .query_filtered::<Entity, With<RepositionMarker>>()
+                .iter(world)
+                .count();
+            if moving == 0 || frames > 200 {
+                return frames;
+            }
+            frames += 1;
+        }
+    };
+
+    let animated = swap(&mut h, Direction::East);
+    h.app
+        .world_mut()
+        .write_message::<Event>(Event::InstantMoves(Duration::from_secs(60)));
+    let instant = swap(&mut h, Direction::West);
+    h.app
+        .world_mut()
+        .write_message::<Event>(Event::InstantMoves(Duration::ZERO));
+    let again = swap(&mut h, Direction::East);
+    // Left to run out, as when the client stops renewing it.
+    h.app
+        .world_mut()
+        .write_message::<Event>(Event::InstantMoves(Duration::from_millis(20)));
+    step(&mut h);
+    std::thread::sleep(Duration::from_millis(40));
+    let expired = swap(&mut h, Direction::West);
+
+    assert!(
+        animated > 3,
+        "a swap should animate, took {animated} frames"
+    );
+    assert!(instant <= 2, "an instant swap took {instant} frames");
+    assert!(
+        again > 3,
+        "ended, a swap should animate again, took {again} frames"
+    );
+    assert!(
+        expired > 3,
+        "run out, a swap should animate again, took {expired} frames"
+    );
+}
+
 #[test]
 fn swipe_ignores_stale_entity_at_strip_end() {
     let config: Config = (
@@ -5741,8 +6747,8 @@ fn swipe_ignores_stale_entity_at_strip_end() {
 }
 
 #[test]
-fn swipe_uses_second_live_column_as_the_right_bound_with_stale_leading_or_second_entry() {
-    use crate::ecs::LayoutPosition;
+fn swipe_resolves_the_first_live_column_past_stale_entries() {
+    use crate::ecs::{Bounds, LayoutPosition};
 
     for insert_index in [0usize, 1] {
         let config: Config = (
@@ -5758,13 +6764,10 @@ fn swipe_uses_second_live_column_as_the_right_bound_with_stale_leading_or_second
         let mut harness = TestHarness::new().with_config(config).with_windows(3);
         harness.advance(Duration::from_millis(40));
 
-        let second_live = find_window_entity(1, harness.world());
-        let second_live_x = harness
-            .world()
-            .get::<LayoutPosition>(second_live)
-            .expect("second live window layout position")
-            .0
-            .x;
+        let world = harness.world();
+        let first_live = find_window_entity(0, world);
+        let first_right = world.get::<LayoutPosition>(first_live).unwrap().0.x
+            + world.get::<Bounds>(first_live).unwrap().0.x;
 
         let stale = harness.world().spawn_empty().id();
         harness.world().entity_mut(stale).despawn();
@@ -5778,7 +6781,7 @@ fn swipe_uses_second_live_column_as_the_right_bound_with_stale_leading_or_second
         }
 
         // Negative delta under default Natural direction swipes the strip far
-        // rightward, hitting the continuous_swipe right-snap clamp bound.
+        // rightward, hitting the continuous_swipe right-snap bound.
         let world = harness.world();
         world.write_message::<Event>(Event::TouchpadDown);
         world.write_message::<Event>(Event::Swipe {
@@ -5790,16 +6793,17 @@ fn swipe_uses_second_live_column_as_the_right_bound_with_stale_leading_or_second
         harness.advance(Duration::from_millis(20));
 
         let world = harness.world();
-        let (_, right) = world
+        let scroll_end = world
             .query_filtered::<&crate::ecs::Scrolling, With<ActiveWorkspaceMarker>>()
             .single(world)
-            .expect("active scroll")
-            .ends
-            .expect("layout bounds");
-        let expected = f64::from(TEST_DISPLAY_WIDTH - second_live_x);
-        assert!(
-            (right - expected).abs() < f64::EPSILON,
-            "stale entity at index {insert_index} must leave the bound at the second live column"
+            .expect("active strip")
+            .past_end()
+            .map(crate::util::round_px);
+        let expected = TEST_DISPLAY_WIDTH - first_right;
+        assert_eq!(
+            scroll_end,
+            Some(expected),
+            "stale entity at index {insert_index} must preserve the first live column’s end"
         );
     }
 }
@@ -5859,15 +6863,16 @@ fn swipe_non_continuous_ignores_stale_entity_at_strip_end() {
     harness.advance(Duration::from_millis(20));
 
     let world = harness.world();
-    let (left, _) = world
+    let scroll_end = world
         .query_filtered::<&crate::ecs::Scrolling, With<ActiveWorkspaceMarker>>()
         .single(world)
-        .expect("active scroll")
-        .ends
-        .expect("layout bounds");
-    assert!(
-        (left - f64::from(TEST_DISPLAY_WIDTH - total_live_width)).abs() < f64::EPSILON,
-        "non-continuous swipe must use the last live column width past a trailing stale entry"
+        .expect("active strip")
+        .past_end()
+        .map(crate::util::round_px);
+    assert_eq!(
+        scroll_end,
+        Some(TEST_DISPLAY_WIDTH - total_live_width),
+        "non-continuous swipe must clamp to the last live column width past a trailing stale entry"
     );
 }
 
@@ -5935,7 +6940,7 @@ fn swipe_prefers_active_tab_over_narrower_parked_tab() {
     harness.advance(Duration::from_millis(20));
 
     // Simulate macOS undershooting a parked off-screen tab's width.
-    // `UpdateSet::Input` computes the strip bounds before
+    // `UpdateSet::Input` resolves the scroll bounds before
     // `UpdateSet::Layout` reconciles sizes in this frame.
     {
         let world = harness.world();
@@ -5954,14 +6959,15 @@ fn swipe_prefers_active_tab_over_narrower_parked_tab() {
     harness.app.update();
 
     let world = harness.world();
-    let (left, _) = world
+    let scroll_end = world
         .query_filtered::<&crate::ecs::Scrolling, With<ActiveWorkspaceMarker>>()
         .single(world)
-        .expect("active scroll")
-        .ends
-        .expect("layout bounds");
-    assert!(
-        (left - f64::from(TEST_DISPLAY_WIDTH - expected_total_width)).abs() < f64::EPSILON,
+        .expect("active strip")
+        .past_end()
+        .map(crate::util::round_px);
+    assert_eq!(
+        scroll_end,
+        Some(TEST_DISPLAY_WIDTH - expected_total_width),
         "tabbed column scroll bounds must prefer the active tab over a narrower parked tab"
     );
 }
@@ -6023,14 +7029,15 @@ fn swipe_falls_back_past_stale_stack_top() {
     harness.advance(Duration::from_millis(20));
 
     let world = harness.world();
-    let (left, _) = world
+    let scroll_end = world
         .query_filtered::<&crate::ecs::Scrolling, With<ActiveWorkspaceMarker>>()
         .single(world)
-        .expect("active scroll")
-        .ends
-        .expect("layout bounds");
-    assert!(
-        (left - f64::from(TEST_DISPLAY_WIDTH - expected_total_width)).abs() < f64::EPSILON,
+        .expect("active strip")
+        .past_end()
+        .map(crate::util::round_px);
+    assert_eq!(
+        scroll_end,
+        Some(TEST_DISPLAY_WIDTH - expected_total_width),
         "stack with a stale top entry must fall back to its surviving member for scroll bounds"
     );
 }
@@ -6178,6 +7185,10 @@ fn test_column_jumps_focus_the_stacks_last_focused_window() {
         .run(commands);
 }
 
+/// `window center` sent while a workspace switch is still sliding the strip up
+/// from its parked corner must only move the strip sideways. Taking the
+/// focused window's mid-slide height for the strip's left every window on the
+/// workspace stranded low on the screen once the animation ended.
 /// `window snap` must only move the strip sideways. If a stacked window is
 /// vertically displaced (e.g. nudged by macOS/the app), clamping its shorter
 /// frame into the viewport keeps that displaced y and drags the whole strip

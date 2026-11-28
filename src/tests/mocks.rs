@@ -539,6 +539,10 @@ impl MockState {
         });
     }
 
+    pub fn cursor_probes(&self) -> usize {
+        self.inner.force_read().cursor_probes
+    }
+
     pub fn cursor_position(&self) -> IVec2 {
         self.inner.force_read().cursor_position
     }

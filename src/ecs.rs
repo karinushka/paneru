@@ -299,8 +299,10 @@ pub fn register_systems(app: &mut bevy::app::App) {
             // Otherwise an idle pump can wait up to its next timeout before
             // the first resize of a newly visible window.
             systems::window_creation_event.in_set(PreUpdateSet::Dispatch),
+            systems::take_instant_moves.in_set(PreUpdateSet::Dispatch),
         ),
     );
+    app.init_resource::<systems::InstantMoves>();
     app.add_systems(
         Update,
         (
@@ -564,9 +566,17 @@ pub struct Scrolling {
     pub is_user_swiping: bool,
     /// Last time a physical swipe event was received.
     pub last_event: Duration,
-    /// Raw trackpad swipes can pull the strip past a bound and spring back.
-    pub(super) rubber_band: bool,
-    pub(super) ends: Option<(f64, f64)>,
+    /// Driven by the fingers' swipe, rather than a scroll that carries its own
+    /// momentum: only a swipe hands focus to the window it leaves in the
+    /// middle, once the strip comes to rest.
+    pub swiped: bool,
+    /// How fast a client's own glide slows, a second, in place of the
+    /// configured deceleration; set from its lift.
+    pub decay: Option<f64>,
+    /// The offsets the strip goes between without being pulled past its
+    /// ends, as the last frame found them. `position` may go past one: the
+    /// strip then shows less far past it, and springs back once let go.
+    pub ends: Option<(f64, f64)>,
 }
 
 #[derive(Component, Clone, Debug, Default, Deref, DerefMut)]
@@ -1481,7 +1491,8 @@ mod tests {
                     position: 0.0,
                     is_user_swiping: false,
                     last_event: Duration::from_secs(1),
-                    rubber_band: false,
+                    swiped: false,
+                    decay: None,
                     ends: None,
                 });
             }),

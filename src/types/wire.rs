@@ -110,6 +110,40 @@ pub enum Request {
     ScriptState(ScriptStateRequest),
     /// Ask for state events to be pushed as they happen.
     Subscribe,
+    /// Let key presses that match a binding through to the frontmost app, for
+    /// this many milliseconds from now; 0 ends it. For a client that takes the
+    /// keys itself while it is up, as a switcher does: renewed while it lasts,
+    /// it runs out by itself should the client die. Fire-and-forget.
+    HoldKeys(u32),
+    /// Move and resize windows at once rather than animating them, for this
+    /// many milliseconds from now; 0 ends it. For a client that shows the
+    /// layout itself over the windows, as an overview does: renewed while it
+    /// lasts, it runs out by itself should the client die. Fire-and-forget.
+    InstantMoves(u32),
+    /// A sideways swipe that a client reads off the trackpad itself, keeping
+    /// its frames from Paneru's own: each frame's step, summed over the
+    /// fingers as Paneru's own tap sums it, and the fingers the swipe began
+    /// with, which take the place of the configured ones whatever lands or
+    /// lifts meanwhile; `fresh` on its first frame, as fingers landing are.
+    /// The strip scrolls as under Paneru's own swipe, and glides on once the
+    /// frames stop. Fire-and-forget, a frame at a time.
+    ///
+    /// With `velocity`, the client shapes the swipe itself: each step moves the
+    /// strip by its `delta` alone, and the strip goes on at `velocity`, in
+    /// steps a second, rather than at a speed Paneru makes of the steps; 0
+    /// while the fingers rest. With `decay` too, the fingers have lifted: the
+    /// strip glides on from `velocity` at once, slowing by `decay` a second
+    /// rather than by the configured deceleration, and comes to rest as a
+    /// swipe does.
+    Swipe {
+        delta: f64,
+        fingers: u8,
+        fresh: bool,
+        #[serde(default)]
+        velocity: Option<f64>,
+        #[serde(default)]
+        decay: Option<f64>,
+    },
 }
 
 /// What a client wants of the script-state store.
@@ -219,6 +253,22 @@ mod tests {
             onto: None,
         }]));
         round_trip(&Request::Subscribe);
+        round_trip(&Request::HoldKeys(600));
+        round_trip(&Request::InstantMoves(600));
+        round_trip(&Request::Swipe {
+            delta: -0.0125,
+            fingers: 3,
+            fresh: true,
+            velocity: None,
+            decay: None,
+        });
+        round_trip(&Request::Swipe {
+            delta: 0.0,
+            fingers: 3,
+            fresh: false,
+            velocity: Some(-1.5),
+            decay: Some(2.5),
+        });
         round_trip(&Request::ScriptState(ScriptStateRequest::Get {
             key: "pads.term".to_string(),
         }));

@@ -3551,6 +3551,29 @@ fn scrolling_rows(harness: &mut crate::tests::harness::TestHarness) -> Vec<(u64,
 
 #[cfg(feature = "lua")]
 #[test]
+fn test_a_swipe_scrolls_the_display_under_the_pointer() {
+    use crate::tests::EXT_WORKSPACE_ID;
+
+    let mut harness = swiping_across();
+    let laptop = window_xs(&mut harness, &[0]);
+    let monitor = window_xs(&mut harness, &[4, 2, 1]);
+    pointer_on(&mut harness, true);
+    harness.world().write_message(Event::TouchpadDown);
+    harness.advance(std::time::Duration::from_millis(20));
+    for _ in 0..3 {
+        swipe_frame(&mut harness);
+    }
+    assert_eq!(
+        (scrolling_rows(&mut harness), active_row(&mut harness)),
+        (vec![(EXT_WORKSPACE_ID, 3)], Some((EXT_WORKSPACE_ID, 3)))
+    );
+    harness.advance(std::time::Duration::from_secs(1));
+    assert_eq!(window_xs(&mut harness, &[0]), laptop, "the test display");
+    assert_ne!(window_xs(&mut harness, &[4, 2, 1]), monitor, "the monitor");
+}
+
+#[cfg(feature = "lua")]
+#[test]
 fn test_a_swipe_on_the_active_display_scrolls_it() {
     use crate::tests::EXT_WORKSPACE_ID;
 
@@ -3569,6 +3592,29 @@ fn test_a_swipe_on_the_active_display_scrolls_it() {
     harness.advance(std::time::Duration::from_secs(1));
     assert_eq!(window_xs(&mut harness, &[4, 2, 1]), monitor, "the monitor");
     assert!(!scrolling_rows(&mut harness).contains(&(EXT_WORKSPACE_ID, 3)));
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_a_swipe_keeps_its_display_when_the_pointer_leaves_it() {
+    use crate::tests::EXT_WORKSPACE_ID;
+
+    let mut harness = swiping_across();
+    let laptop = window_xs(&mut harness, &[0]);
+    pointer_on(&mut harness, true);
+    harness.world().write_message(Event::TouchpadDown);
+    harness.advance(std::time::Duration::from_millis(20));
+    swipe_frame(&mut harness);
+    pointer_on(&mut harness, false);
+    for _ in 0..3 {
+        swipe_frame(&mut harness);
+    }
+    assert_eq!(
+        (scrolling_rows(&mut harness), active_row(&mut harness)),
+        (vec![(EXT_WORKSPACE_ID, 3)], Some((EXT_WORKSPACE_ID, 3)))
+    );
+    harness.advance(std::time::Duration::from_secs(1));
+    assert_eq!(window_xs(&mut harness, &[0]), laptop, "the test display");
 }
 
 #[cfg(feature = "lua")]

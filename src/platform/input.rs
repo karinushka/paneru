@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use stdext::function_name;
@@ -52,6 +52,31 @@ static FOCUSED_PASSTHROUGH: LazyLock<ArcSwap<Vec<(u8, Modifiers)>>> =
 /// key-down. Called from the ECS thread on focus change and config reload.
 pub fn set_focused_passthrough(keys: Vec<(u8, Modifiers)>) {
     FOCUSED_PASSTHROUGH.store(Arc::new(keys));
+}
+
+/// When the keys a client holds are let through till, as milliseconds since
+/// [`HOLD_EPOCH`]; 0 when none are held.
+static KEYS_HELD_UNTIL: AtomicU64 = AtomicU64::new(0);
+static HOLD_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Let bound key presses through for `span` from now, or no longer with zero:
+/// [`wire::Request::HoldKeys`](crate::types::wire::Request::HoldKeys).
+pub fn hold_keys(span: Duration) {
+    let until = if span.is_zero() {
+        0
+    } else {
+        u64::try_from((HOLD_EPOCH.elapsed() + span).as_millis()).unwrap_or(u64::MAX)
+    };
+    let was = KEYS_HELD_UNTIL.swap(until, Ordering::Relaxed);
+    if (was == 0) != (until == 0) {
+        info!("keys {}", if until == 0 { "released" } else { "held" });
+    }
+}
+
+/// Whether a client holds the keys now.
+fn keys_held() -> bool {
+    let until = KEYS_HELD_UNTIL.load(Ordering::Relaxed);
+    until != 0 && u128::from(until) > HOLD_EPOCH.elapsed().as_millis()
 }
 
 /// Escape's key code.
@@ -697,49 +722,58 @@ impl InputHandler {
         false
     }
 
+    fn handle_overview_scroll(&mut self, event: &CGEvent) {
+        let int = |field| CGEvent::integer_value_field(Some(event), field);
+
+        let scroll_phase = int(CGEventField::ScrollWheelEventScrollPhase);
+        let momentum = int(CGEventField::ScrollWheelEventMomentumPhase);
+        if self.overview_tracking {
+            // The overview's fingers are (partly) still down.
+            self.overview_scroll_live = false;
+            return;
+        }
+        if scroll_phase == SCROLL_PHASE_BEGAN {
+            self.overview_scroll_live = true;
+        }
+        // Wheels report neither phase and always count.
+        let trackpad = scroll_phase != 0 || momentum != 0;
+        if trackpad && !self.overview_scroll_live {
+            return;
+        }
+        if let Some(events) = &self.events {
+            let field = |f| CGEvent::double_value_field(Some(event), f);
+            let precise = CGEvent::integer_value_field(
+                Some(event),
+                CGEventField::ScrollWheelEventIsContinuous,
+            ) != 0;
+            // Trackpads report points; wheels report lines.
+            let (dx, dy) = if precise {
+                (
+                    field(CGEventField::ScrollWheelEventPointDeltaAxis2),
+                    field(CGEventField::ScrollWheelEventPointDeltaAxis1),
+                )
+            } else {
+                (
+                    field(CGEventField::ScrollWheelEventFixedPtDeltaAxis2) * 12.0,
+                    field(CGEventField::ScrollWheelEventFixedPtDeltaAxis1) * 12.0,
+                )
+            };
+            _ = events.send(Event::OverviewScroll {
+                point: CGEvent::location(Some(event)),
+                dx,
+                dy,
+            });
+        }
+    }
+
     /// Use the configured modifier to scroll the strip or select an adjacent window.
     fn handle_scroll_wheel(&mut self, event: &CGEvent) -> bool {
         let int = |f| CGEvent::integer_value_field(Some(event), f);
         let scroll_phase = int(CGEventField::ScrollWheelEventScrollPhase);
         let momentum = int(CGEventField::ScrollWheelEventMomentumPhase);
 
-        // The open overview owns every scroll: it pans and scrolls its
-        // strips, and nothing should reach the windows behind it.
-        if crate::overview::OVERVIEW_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
-            if self.overview_tracking {
-                // The overview's fingers are (partly) still down.
-                self.overview_scroll_live = false;
-                return true;
-            }
-            if scroll_phase == SCROLL_PHASE_BEGAN {
-                self.overview_scroll_live = true;
-            }
-            // Wheels report neither phase and always count.
-            let trackpad = scroll_phase != 0 || momentum != 0;
-            if trackpad && !self.overview_scroll_live {
-                return true;
-            }
-            if let Some(events) = &self.events {
-                let field = |f| CGEvent::double_value_field(Some(event), f);
-                let precise = int(CGEventField::ScrollWheelEventIsContinuous) != 0;
-                // Trackpads report points; wheels report lines.
-                let (dx, dy) = if precise {
-                    (
-                        field(CGEventField::ScrollWheelEventPointDeltaAxis2),
-                        field(CGEventField::ScrollWheelEventPointDeltaAxis1),
-                    )
-                } else {
-                    (
-                        field(CGEventField::ScrollWheelEventFixedPtDeltaAxis2) * 12.0,
-                        field(CGEventField::ScrollWheelEventFixedPtDeltaAxis1) * 12.0,
-                    )
-                };
-                _ = events.send(Event::OverviewScroll {
-                    point: CGEvent::location(Some(event)),
-                    dx,
-                    dy,
-                });
-            }
+        if crate::overview::OVERVIEW_OPEN.load(Ordering::Relaxed) {
+            self.handle_overview_scroll(event);
             return true;
         }
         // Suppress scroll events shortly after a swipe gesture to prevent
@@ -755,6 +789,10 @@ impl InputHandler {
             return true;
         }
 
+        // A client holding the keys also owns the modifier's wheel.
+        if keys_held() {
+            return false;
+        }
         let flags = CGEvent::flags(Some(event));
         let modifiers = get_scroll_modifiers(flags);
 
@@ -1103,6 +1141,9 @@ impl InputHandler {
             return false;
         };
 
+        if keys_held() {
+            return false;
+        }
         let mask = get_modifiers(eventflags);
 
         // On a native fullscreen space, keybindings are still intercepted so
@@ -1277,6 +1318,59 @@ fn accept_window_scroll(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wheel's notch with Option down, as a mouse sends it.
+    fn option_notch() -> CFRetained<CGEvent> {
+        let notch = CGEvent::new_scroll_wheel_event2(
+            None,
+            objc2_core_graphics::CGScrollEventUnit::Line,
+            1,
+            1,
+            0,
+            0,
+        )
+        .expect("a scroll event");
+        CGEvent::set_flags(Some(&notch), CGEventFlags::MaskAlternate);
+        notch
+    }
+
+    static KEYS_HELD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // One test for the keys and the modifier's wheel, as both go by the one
+    // hold, which tests running at once would share.
+    #[test]
+    fn held_keys_are_let_through_till_released_or_run_out() {
+        let _keys_guard = KEYS_HELD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (sender, events) = EventSender::new();
+        let config =
+            Config::try_from("[swipe.scroll]\nmodifier = 'alt'\n").expect("valid test config");
+        let mut input = InputHandler::new(sender, config, Arc::new(AtomicBool::new(false)));
+        let notch = option_notch();
+        assert!(!keys_held());
+        assert!(
+            input.handle_scroll_wheel(&notch),
+            "the strip's, with nothing held"
+        );
+        assert!(matches!(events.try_recv(), Ok(Event::Scroll { .. })));
+        hold_keys(Duration::from_secs(60));
+        assert!(keys_held());
+        assert!(
+            !input.handle_scroll_wheel(&notch),
+            "the client's view's, while it holds the keys"
+        );
+        assert!(events.try_recv().is_err(), "and the strip doesn't move");
+        hold_keys(Duration::ZERO);
+        assert!(!keys_held(), "released");
+        assert!(input.handle_scroll_wheel(&notch), "the strip's again");
+        hold_keys(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !keys_held(),
+            "run out, as when the client that held them died"
+        );
+    }
 
     #[test]
     fn escape_calls_off_a_drag_till_the_button_comes_up() {
@@ -2119,7 +2213,9 @@ mod tests {
 
     #[test]
     fn overview_intercepts_escape_and_return_even_without_key_window_focus() {
-        use std::sync::atomic::Ordering;
+        let _keys_guard = KEYS_HELD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let _guard = crate::overview::OVERVIEW_OPEN_TEST_LOCK
             .lock()

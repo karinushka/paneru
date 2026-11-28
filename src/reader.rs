@@ -65,6 +65,7 @@ impl CommandReader {
     }
 
     /// Turns one request into an event, and arranges for its answer.
+    #[allow(clippy::too_many_lines)]
     fn dispatch(&self, delivery: Delivery<Request>) {
         let events = self.events.clone();
         let Delivery {
@@ -116,6 +117,58 @@ impl CommandReader {
                         respond_to,
                     }
                 });
+            }
+
+            Request::HoldKeys(millis) => {
+                crate::platform::input::hold_keys(std::time::Duration::from_millis(millis.into()));
+            }
+
+            Request::Swipe {
+                delta,
+                fingers,
+                fresh,
+                velocity,
+                decay,
+            } => {
+                // A step that isn't a number would leave the strip nowhere.
+                if !delta.is_finite()
+                    || velocity.is_some_and(|v| !v.is_finite())
+                    || decay.is_some_and(|d| !(d.is_finite() && d > 0.0))
+                {
+                    warn!(
+                        "a client's swipe step {delta}, velocity {velocity:?} or decay {decay:?} isn't a number: dropped"
+                    );
+                    return;
+                }
+                if fresh {
+                    send(&events, Event::TouchpadDown);
+                }
+                let fingers = fingers.into();
+                send(
+                    &events,
+                    match velocity {
+                        Some(velocity) => Event::SwipeWithVelocity {
+                            delta,
+                            fingers,
+                            velocity,
+                            decay,
+                        },
+                        // Only paging reads the travel, which a client's step doesn't carry.
+                        None => Event::Swipe {
+                            elapsed_secs: None,
+                            delta,
+                            fingers,
+                            distance_cm: 0.0,
+                        },
+                    },
+                );
+            }
+
+            Request::InstantMoves(millis) => {
+                send(
+                    &events,
+                    Event::InstantMoves(std::time::Duration::from_millis(millis.into())),
+                );
             }
 
             Request::Subscribe => {

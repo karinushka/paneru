@@ -26,8 +26,9 @@ use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker,
     FocusedMarker, LayoutPosition, ManualStripOffset, NativeFullscreenMarker, Position,
-    ReadDisplayProperties, RepositionMarker, ResizeMarker, SelectedVirtualMarker,
-    SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged, VerifyWindowSize,
+    ReadDisplayProperties, RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker,
+    SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged, VerifyWindowPosition,
+    VerifyWindowSize,
 };
 use crate::events::Event;
 use crate::manager::{Display, Window, WindowManager, irect_from};
@@ -298,6 +299,7 @@ pub(crate) fn reconcile_displays(
             | matches!(
                 event,
                 Event::SystemWoke { .. }
+                    | Event::ScreenUnlocked
                     | Event::DisplayAdded { .. }
                     | Event::DisplayRemoved { .. }
                     | Event::DisplayMoved { .. }
@@ -809,6 +811,17 @@ fn refresh_strip_layout(
         world.entity_mut(strip_entity).remove::<ManualStripOffset>();
     }
     let hidden = world.get::<PreviousStripPosition>(strip_entity).is_some();
+    let scrolling = !hidden && world.get::<Scrolling>(strip_entity).is_some();
+    // With animations on, a guard would also make the strip's windows jump
+    // when the workspace is shown within its lifetime, instead of sliding.
+    if hidden
+        && world
+            .get_resource::<Config>()
+            .is_some_and(|config| !config.virtual_workspace_animations())
+    {
+        let mut commands = world.commands();
+        crate::ecs::workspace::spawn_snap_strip_guard(strip_entity, &mut commands);
+    }
     if let Some(mut position) = world.get_mut::<Position>(strip_entity) {
         let origin = if hidden {
             display_bounds.max - PARKED_STRIP_SLIVER
@@ -841,7 +854,10 @@ fn refresh_strip_layout(
     };
     let windows = strip.all_windows();
     strip.set_changed();
-    if let Some(focused) = focused.filter(|focused| windows.contains(focused)) {
+    if !hidden
+        && !scrolling
+        && let Some(focused) = focused.filter(|focused| windows.contains(focused))
+    {
         world
             .entity_mut(focused)
             .insert(EnsureVisibleMarker { snap: true });
@@ -852,6 +868,11 @@ fn refresh_strip_layout(
         }
         if let Some(mut position) = world.get_mut::<Position>(window) {
             position.set_changed();
+        }
+        if !scrolling && world.get::<Unmanaged>(window).is_none() {
+            world
+                .entity_mut(window)
+                .insert(VerifyWindowPosition::after_slide());
         }
     }
 }

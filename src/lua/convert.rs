@@ -280,7 +280,8 @@ impl TryFrom<&Event> for LuaEvent {
             | Event::OverviewTouchDown
             | Event::OverviewCaptureLanded
             | Event::SpaceCurrentChanged { .. }
-            | Event::SpaceMembershipChanged => return Err(NotMarshallable),
+            | Event::SpaceMembershipChanged
+            | Event::ScreenUnlocked => return Err(NotMarshallable),
         })
     }
 }

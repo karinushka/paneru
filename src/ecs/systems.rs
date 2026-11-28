@@ -13,7 +13,7 @@ use bevy::tasks::AsyncComputeTaskPool;
 use bevy::tasks::futures_lite::future;
 use bevy::time::Time;
 use objc2_foundation::NSPoint;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -43,7 +43,7 @@ use crate::manager::{
 };
 use crate::overlay::{FlashMessageManager, OverlayManager, TabIndicatorGroup, TabIndicatorManager};
 use crate::platform::input::TapHealth;
-use crate::platform::{PlatformCallbacks, WinID};
+use crate::platform::{Pid, PlatformCallbacks, WinID};
 use crate::tab_indicator::TabIndicatorLayout;
 
 // Keep partially registered observers alive during slow AX startup.
@@ -1753,7 +1753,10 @@ pub(super) fn update_tab_indicators(
 pub(super) fn commit_window_position(
     drag: Res<crate::ecs::drag::WindowDrag>,
     mut moved_windows: Populated<(Entity, &mut Window, &Position), Changed<Position>>,
+    mut times: ResMut<CommitTimes>,
 ) {
+    let start = Instant::now();
+    let apps = std::sync::Mutex::new(HashMap::<Pid, Duration>::new());
     // `par_iter_mut` runs on `ComputeTaskPool` worker threads, which have no
     // `CFRunLoop` of their own to drain thread-local autorelease pools.
     // Force 1 window per task: each `reposition` is an I/O-bound cross-process
@@ -1763,10 +1766,98 @@ pub(super) fn commit_window_position(
         .par_iter_mut()
         .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
         .for_each(|(entity, mut window, position)| {
-            if !drag.holds(entity) {
-                objc2::rc::autoreleasepool(|_| window.reposition(position.0));
+            if drag.holds(entity) {
+                return;
+            }
+            let began = Instant::now();
+            objc2::rc::autoreleasepool(|_| window.reposition(position.0));
+            if let Ok(pid) = window.pid()
+                && let Ok(mut apps) = apps.lock()
+            {
+                *apps.entry(pid).or_default() += began.elapsed();
             }
         });
+    let apps = apps.into_inner().unwrap_or_default();
+    let slowest = apps.into_iter().max_by_key(|(_, took)| *took);
+    times.frames.push(CommitFrame {
+        at: start,
+        writes: moved_windows.iter().count(),
+        took: start.elapsed(),
+        slowest,
+    });
+}
+
+/// Each frame's position writes over one motion, for [`log_commit_times`].
+#[derive(Default, Resource)]
+pub(crate) struct CommitTimes {
+    frames: Vec<CommitFrame>,
+}
+
+struct CommitFrame {
+    at: Instant,
+    writes: usize,
+    took: Duration,
+    /// The app whose writes took longest, and how long they took together.
+    slowest: Option<(Pid, Duration)>,
+}
+
+/// How long without a write ends a motion, for [`log_commit_times`].
+const MOTION_GAP: Duration = Duration::from_millis(150);
+
+/// Logs a motion's frames once it has ended: how many, the time between
+/// them, how long their writes took, and the app that held them up most.
+/// A frame waits for every app's writes, so the slowest app sets its pace.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "a percentile's index into a short list, and frame counts as floats"
+)]
+pub(super) fn log_commit_times(mut times: ResMut<CommitTimes>) {
+    let Some(last) = times.frames.last() else {
+        return;
+    };
+    if last.at.elapsed() < MOTION_GAP {
+        return;
+    }
+    let frames = std::mem::take(&mut times.frames);
+    if frames.len() < 5 {
+        return;
+    }
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let spread = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        format!("{:.1}/{:.1}/{:.1}", at(0.5), at(0.95), v[v.len() - 1])
+    };
+    let intervals = frames
+        .windows(2)
+        .map(|pair| ms(pair[1].at - pair[0].at))
+        .collect();
+    let writes = frames.iter().map(|f| f.writes as f64).collect();
+    let took = frames.iter().map(|f| ms(f.took)).collect();
+    let mut by_app = HashMap::<Pid, Vec<f64>>::new();
+    for (pid, slowest) in frames.iter().filter_map(|f| f.slowest) {
+        by_app.entry(pid).or_default().push(ms(slowest));
+    }
+    let (pid, held) = by_app
+        .into_iter()
+        .max_by_key(|(_, held)| held.len())
+        .unwrap_or_default();
+    let slowest_frames = held.len();
+    info!(
+        "motion: {} frames, between {} ms, writes {} a frame taking {} ms (p50/p95/max); \
+         slowest app {pid} in {slowest_frames} of them, taking {} ms",
+        frames.len(),
+        spread(intervals),
+        spread(writes),
+        spread(took),
+        if held.is_empty() {
+            "-".into()
+        } else {
+            spread(held)
+        },
+    );
 }
 
 /// Windows awaiting post-refresh/post-slide position verification.

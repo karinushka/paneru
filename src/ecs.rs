@@ -303,6 +303,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
         ),
     );
     app.init_resource::<systems::InstantMoves>();
+    app.init_resource::<systems::CommitTimes>();
     app.add_systems(
         Update,
         (
@@ -387,6 +388,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
             systems::animate_entities,
             systems::commit_window_position.run_if(not(resource_exists::<Initializing>)),
             systems::verify_window_position.run_if(not(resource_exists::<Initializing>)),
+            systems::log_commit_times,
             systems::animate_resize_entities,
             systems::commit_window_size.run_if(not(resource_exists::<Initializing>)),
             systems::restore_enhanced_ui.run_if(crate::manager::enhanced_ui_restore_pending),

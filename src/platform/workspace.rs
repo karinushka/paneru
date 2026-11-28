@@ -136,6 +136,27 @@ define_class!(
             _ = self.ivars().events.send(msg);
         }
 
+        /// Called when the screen unlocks.
+        #[unsafe(method(didUnlockScreen:))]
+        fn screen_unlocked(&self, _: &NSNotification) {
+            info!("screen unlocked");
+            _ = self.ivars().events.send(Event::ScreenUnlocked);
+        }
+
+        /// Called when displays wake from sleep.
+        #[unsafe(method(didWakeScreens:))]
+        fn screens_woke(&self, _: &NSNotification) {
+            info!("screens woke");
+            _ = self.ivars().events.send(Event::ScreenUnlocked);
+        }
+
+        /// Called when the console session becomes active again.
+        #[unsafe(method(didBecomeActiveSession:))]
+        fn session_became_active(&self, _: &NSNotification) {
+            info!("session became active");
+            _ = self.ivars().events.send(Event::ScreenUnlocked);
+        }
+
         /// Called when the menu bar hiding state changes.
         ///
         /// # Arguments
@@ -289,6 +310,14 @@ impl WorkspaceObserver {
                 "NSWorkspaceDidUnhideApplicationNotification",
             ),
             (sel!(didWake:), "NSWorkspaceDidWakeNotification"),
+            (
+                sel!(didWakeScreens:),
+                "NSWorkspaceScreensDidWakeNotification",
+            ),
+            (
+                sel!(didBecomeActiveSession:),
+                "NSWorkspaceSessionDidBecomeActiveNotification",
+            ),
         ];
         let shared_ws = NSWorkspace::sharedWorkspace();
         let notification_center = shared_ws.notificationCenter();
@@ -316,6 +345,7 @@ impl WorkspaceObserver {
                 "AppleInterfaceThemeChangedNotification",
             ),
             (sel!(didChangeDockPref:), "com.apple.dock.prefchanged"),
+            (sel!(didUnlockScreen:), "com.apple.screenIsUnlocked"),
         ];
         let distributed_notification_center = NSDistributedNotificationCenter::defaultCenter();
         for (sel, name) in &methods {

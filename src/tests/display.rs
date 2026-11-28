@@ -4136,3 +4136,193 @@ fn test_strip_unused_schedules_preserves_message_double_buffering() {
         "Messages<Event> must flush each frame without RunFixedMainLoop"
     );
 }
+
+#[test]
+fn test_unlock_re_parks_hidden_workspace_windows_despite_stale_frame_cache() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+
+    let parked_origin = harness.mock_state.create_window(0).frame().min;
+    assert!(
+        parked_origin.x >= TEST_DISPLAY_WIDTH - PARKED_STRIP_SLIVER
+            && parked_origin.y >= TEST_DISPLAY_HEIGHT - PARKED_STRIP_SLIVER,
+        "window 0 should start parked at the bottom-right corner, got {parked_origin:?}"
+    );
+
+    harness.mock_state.set_screen_locked(true);
+    harness.mock_state.add_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.world().write_message(Event::DisplayAdded {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(2));
+
+    // macOS pulls the parked window onto the visible display while its cached
+    // origin in WindowOS still matches the corner (`cached_origin`).
+    harness.mock_state.set_screen_locked(false);
+    harness.mock_state.update_window(0, |window| {
+        window.cached_origin = Some(parked_origin);
+        window.frame = IRect::from_corners(
+            Origin::new(100, 50),
+            Origin::new(100, 50) + window.frame.size(),
+        );
+    });
+    harness.world().write_message(Event::ScreenUnlocked);
+    harness.advance(Duration::from_secs(2));
+
+    let restored = harness.mock_state.create_window(0).frame().min;
+    assert!(
+        restored.x >= TEST_DISPLAY_WIDTH - PARKED_STRIP_SLIVER
+            && restored.y >= TEST_DISPLAY_HEIGHT - PARKED_STRIP_SLIVER,
+        "unlock reconcile must re-park window 0 despite stale frame cache, got {restored:?}"
+    );
+}
+
+#[test]
+fn test_wake_reapplies_window_frame_with_stale_frame_cache() {
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_millis(500));
+    let original = harness.mock_state.create_window(0).frame();
+
+    harness.mock_state.update_window(0, |window| {
+        window.cached_origin = Some(original.min);
+        window.frame.min.x += 200;
+        window.frame.max.x += 200;
+    });
+    harness
+        .world()
+        .write_message::<Event>(Event::SystemWoke { msg: String::new() });
+    harness.advance(Duration::from_secs(1));
+
+    let restored = harness.mock_state.create_window(0).frame();
+    assert_eq!(restored, original);
+}
+
+#[test]
+fn test_parked_window_move_escape_is_reparked_without_looping() {
+    use crate::ecs::{Position, VerifyWindowPosition};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+
+    let parked_origin = harness.mock_state.create_window(0).frame().min;
+    assert!(parked_origin.x >= TEST_DISPLAY_WIDTH - PARKED_STRIP_SLIVER);
+
+    harness.mock_state.os_move_window(0, Origin::new(100, 50));
+    harness.advance(Duration::from_secs(1));
+
+    let entity_0 = find_window_entity(0, harness.world());
+    assert_eq!(
+        harness.mock_state.create_window(0).frame().min,
+        parked_origin
+    );
+    assert_eq!(
+        harness
+            .world()
+            .get::<Position>(entity_0)
+            .expect("window position")
+            .0,
+        parked_origin
+    );
+
+    // If an app keeps refusing moves at the same escaped coordinate, bounded
+    // verification finishes without spinning endlessly on repeated WindowMoved.
+    harness.mock_state.update_window(0, |window| {
+        window.drops_moves = 10;
+    });
+    harness.mock_state.os_move_window(0, Origin::new(100, 50));
+    harness.advance(Duration::from_secs(1));
+
+    assert!(
+        harness
+            .world()
+            .get::<VerifyWindowPosition>(entity_0)
+            .is_none(),
+        "verification must terminate after its bounded retries"
+    );
+    assert_eq!(
+        harness
+            .world()
+            .get::<Position>(entity_0)
+            .expect("window position")
+            .0,
+        parked_origin
+    );
+
+    // A duplicate WindowMoved at the same escaped coordinate must not restart verification.
+    harness.mock_state.os_move_window(0, Origin::new(100, 50));
+    harness.app.update();
+    for event in harness.mock_state.drain_events() {
+        harness.world().write_message(event);
+    }
+    harness.app.update();
+    assert!(
+        harness
+            .world()
+            .get::<VerifyWindowPosition>(entity_0)
+            .is_none(),
+        "repeated WindowMoved at same coordinate must not loop verification"
+    );
+}
+
+#[test]
+fn test_parked_window_titlebar_clamp_echo_stays_quiet() {
+    use crate::ecs::{Position, VerifyWindowPosition};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+
+    let parked_origin = harness.mock_state.create_window(0).frame().min;
+    harness
+        .mock_state
+        .os_move_window(0, Origin::new(parked_origin.x, parked_origin.y - 42));
+    harness.advance(Duration::from_millis(60));
+
+    let entity_0 = find_window_entity(0, harness.world());
+    assert!(
+        harness
+            .world()
+            .get::<VerifyWindowPosition>(entity_0)
+            .is_none(),
+        "normal macOS vertical titlebar clamping must not trigger re-parking"
+    );
+    assert_eq!(
+        harness
+            .world()
+            .get::<Position>(entity_0)
+            .expect("window position")
+            .0,
+        parked_origin,
+        "clamped WindowMoved echo must not overwrite the parked ECS Position"
+    );
+}

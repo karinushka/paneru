@@ -204,6 +204,17 @@ impl ActiveDisplayMut<'_, '_> {
     }
 }
 
+type VerifyingPositions<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<crate::ecs::VerifyWindowPosition>,
+        Without<RepositionMarker>,
+        Without<Unmanaged>,
+    ),
+>;
+
 /// Markers indicating something on screen is still animating; used by the
 /// event pump to decide how long it may sleep.
 #[derive(SystemParam)]
@@ -211,6 +222,7 @@ pub struct FrameActivity<'w, 's> {
     repositioning: Query<'w, 's, (), With<RepositionMarker>>,
     resizing: Query<'w, 's, (), With<ResizeMarker>>,
     scrolling: Query<'w, 's, (), With<Scrolling>>,
+    verifying_positions: VerifyingPositions<'w, 's>,
     flash_messages: Query<'w, 's, (), With<FlashMessage>>,
     overview: Option<bevy::ecs::system::NonSend<'w, crate::overview::view::OverviewManager>>,
     drag: Option<Res<'w, crate::ecs::drag::WindowDrag>>,
@@ -223,6 +235,11 @@ impl FrameActivity<'_, '_> {
             || !self.resizing.is_empty()
             || !self.scrolling.is_empty()
             || self.drag.as_ref().is_some_and(|drag| drag.edge_scrolling())
+    }
+
+    /// Returns `true` while any window is still awaiting a post-refresh position check.
+    pub fn is_verifying(&self) -> bool {
+        !self.verifying_positions.is_empty()
     }
 
     /// Returns `true` while any window is being moved, resized or scrolled, or

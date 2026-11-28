@@ -780,15 +780,36 @@ pub enum DockPosition {
 #[derive(Component)]
 pub struct VerifyWindowPosition {
     remaining: u8,
+    /// Frames to let pass before the first check.
+    wait: u8,
 }
 
 impl Default for VerifyWindowPosition {
     fn default() -> Self {
-        Self { remaining: 3 }
+        Self {
+            remaining: 3,
+            wait: 0,
+        }
     }
 }
 
 impl VerifyWindowPosition {
+    /// For a window its strip has just finished carrying: the layout writes
+    /// the window's last position on the next frame, so that is checked.
+    pub fn after_slide() -> Self {
+        Self {
+            wait: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Whether it is still to wait, counting the frame.
+    pub fn waiting(&mut self) -> bool {
+        let waiting = self.wait > 0;
+        self.wait = self.wait.saturating_sub(1);
+        waiting
+    }
+
     pub fn tick(&mut self) -> bool {
         self.remaining = self.remaining.saturating_sub(1);
         self.remaining == 0

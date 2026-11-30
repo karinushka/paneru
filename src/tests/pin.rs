@@ -4,7 +4,9 @@
 use bevy::prelude::*;
 
 use crate::commands::{Command, Operation};
-use crate::ecs::pin::Pinned;
+use std::time::Duration;
+
+use crate::ecs::pin::{PinOrderedOut, Pinned};
 use crate::ecs::{FocusedMarker, Unmanaged};
 use crate::events::Event;
 use crate::manager::Window;
@@ -231,4 +233,52 @@ fn test_retiling_a_pinned_window_unpins_it() {
             assert!(!is_pinned(world, id), "re-tiled window should be unpinned");
         })
         .run(commands);
+}
+
+fn is_ordered_out(world: &mut World, window_id: i32) -> bool {
+    let entity = find_window_entity(window_id, world);
+    world.get::<PinOrderedOut>(entity).is_some()
+}
+
+/// An app that hides a pinned window instead of closing it (no destroy
+/// event) gets the window marked ordered out, which takes its mirror down.
+/// The pin survives, the mark clears when the window is shown again, and it
+/// goes away with the pin.
+#[test]
+fn test_ordered_out_pinned_window_is_marked_until_it_returns() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_millis(100));
+
+    harness
+        .app
+        .world_mut()
+        .write_message::<Event>(pin_command());
+    harness.advance(Duration::from_millis(100));
+    let id = focused_id(harness.app.world_mut());
+    assert!(is_pinned(harness.app.world_mut(), id));
+
+    // Past the 1-second check with the window still on its Space.
+    harness.advance(Duration::from_millis(1100));
+    assert!(!is_ordered_out(harness.app.world_mut(), id));
+
+    harness.mock_state.os_order_out_window(id, true);
+    harness.advance(Duration::from_millis(1100));
+    assert!(is_ordered_out(harness.app.world_mut(), id));
+    assert!(is_pinned(harness.app.world_mut(), id), "the pin is kept");
+
+    harness.mock_state.os_order_out_window(id, false);
+    harness.advance(Duration::from_millis(1100));
+    assert!(!is_ordered_out(harness.app.world_mut(), id));
+
+    // Unpinning an ordered-out window drops the mark with the pin.
+    harness.mock_state.os_order_out_window(id, true);
+    harness.advance(Duration::from_millis(1100));
+    assert!(is_ordered_out(harness.app.world_mut(), id));
+    harness
+        .app
+        .world_mut()
+        .write_message::<Event>(pin_command());
+    harness.advance(Duration::from_millis(100));
+    assert!(!is_pinned(harness.app.world_mut(), id));
+    assert!(!is_ordered_out(harness.app.world_mut(), id));
 }

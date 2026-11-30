@@ -117,6 +117,9 @@ pub(super) struct MockStateInner {
     /// modelling the lag real apps show right after a window closes.
     pub(super) stale_window_ids: HashMap<WinID, Pid>,
     pub(super) unordered_windows: HashSet<WinID>,
+    /// Windows their app ordered out without destroying them: still known
+    /// to the window server, but on no Space.
+    pub(super) spaceless_windows: HashSet<WinID>,
     /// Windows the app keeps out of its accessibility window list while the
     /// window server still reports them on screen: a background native tab.
     pub(super) background_tabs: HashSet<WinID>,
@@ -152,6 +155,7 @@ impl MockState {
                 event_queue: VecDeque::new(),
                 stale_window_ids: HashMap::new(),
                 unordered_windows: HashSet::new(),
+                spaceless_windows: HashSet::new(),
                 background_tabs: HashSet::new(),
                 raised: Vec::new(),
                 app_reads: HashMap::new(),
@@ -427,6 +431,17 @@ impl MockState {
             window_id: id,
             source: DestroySource::Accessibility,
         });
+    }
+
+    /// Takes a window off every Space (or puts it back) without destroying
+    /// it, as an app does when it hides a window instead of closing it.
+    pub fn os_order_out_window(&self, id: WinID, ordered_out: bool) {
+        let mut inner = self.inner.force_write();
+        if ordered_out {
+            inner.spaceless_windows.insert(id);
+        } else {
+            inner.spaceless_windows.remove(&id);
+        }
     }
 
     /// Makes a window disappear with no notification at all, modelling a

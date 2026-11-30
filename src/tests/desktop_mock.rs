@@ -171,6 +171,9 @@ impl DesktopBridgeApi for MockDesktopBridge {
         let Some(win) = inner.windows.get(&window_id) else {
             return Ok(Vec::new());
         };
+        if inner.spaceless_windows.contains(&window_id) {
+            return Ok(Vec::new());
+        }
         let mut spaces: Vec<SpaceId> = std::iter::once(win.workspace_id)
             .chain(win.extra_workspaces.iter().copied())
             .filter_map(SpaceId::new)

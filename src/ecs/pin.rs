@@ -5,18 +5,22 @@
 //! while it does not have focus, covered by a floating-level live copy of
 //! itself. Clicking the copy focuses the real window, which hides the copy.
 
-use bevy::app::{App, Plugin, PostUpdate, PreUpdate};
+use std::time::Duration;
+
+use bevy::app::{App, Plugin, PostUpdate, PreUpdate, Update};
 use bevy::ecs::change_detection::Ref;
 use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut};
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
-use bevy::ecs::lifecycle::RemovedComponents;
+use bevy::ecs::lifecycle::{Remove, RemovedComponents};
 use bevy::ecs::message::MessageReader;
+use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Changed, Has, Or, With, Without};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::on_message;
-use bevy::ecs::system::{Commands, NonSend, NonSendMut, Query, Res};
+use bevy::ecs::system::{Commands, NonSend, NonSendMut, Populated, Query, Res};
 use bevy::math::{IRect, IVec2};
+use bevy::time::common_conditions::on_timer;
 use tracing::{debug, warn};
 
 use super::params::Windows;
@@ -26,6 +30,7 @@ use super::{
 use crate::commands::filter_window_operations;
 use crate::config::Config;
 use crate::events::Event;
+use crate::manager::spaces::DesktopBridge;
 use crate::manager::{Origin, Window, WindowManager};
 use crate::pin_mirror::{PinMirrorManager, PinTarget};
 use crate::platform::WinID;
@@ -44,6 +49,17 @@ pub struct AutoPinned;
 /// mirror failed. Cleared when the window is tiled again.
 #[derive(Component, Debug, Default)]
 pub struct PinOptOut;
+
+/// A pinned window its app has taken off screen without destroying it (a
+/// closed Zoom meeting window, say): it is on no Space, so there is nothing
+/// to mirror. The pin is kept, and the mirror returns if the app shows the
+/// window again. Set and cleared by `track_ordered_out_pins`; removed with
+/// the pin by `forget_ordered_out_pin`.
+#[derive(Component, Debug, Default)]
+pub struct PinOrderedOut;
+
+/// How often pinned windows are checked for having been ordered out.
+const ORDERED_OUT_CHECK_FREQ: Duration = Duration::from_secs(1);
 
 pub struct PinPlugin;
 
@@ -64,6 +80,56 @@ impl Plugin for PinPlugin {
                 .chain()
                 .in_set(PostUpdateSet::Ui),
         );
+        app.add_systems(
+            Update,
+            track_ordered_out_pins.run_if(on_timer(ORDERED_OUT_CHECK_FREQ)),
+        );
+        app.add_observer(forget_ordered_out_pin);
+    }
+}
+
+/// Marks pinned windows that are on no Space as `PinOrderedOut`, and clears
+/// the mark once they are on one again.
+///
+/// An app that hides a window instead of closing it sends no destroy event,
+/// and the capture stream of such a window neither stops nor errors, so
+/// nothing else would take its mirror down. A minimised or hidden window, or
+/// one on another Space, still belongs to a Space and is left alone. Asks
+/// `WindowServer` only (no application), and a failed read changes nothing.
+fn track_ordered_out_pins(
+    pinned: Populated<(Entity, &Window, Has<PinOrderedOut>), With<Pinned>>,
+    bridge: Option<NonSend<DesktopBridge>>,
+    mut commands: Commands,
+) {
+    let Some(bridge) = bridge else {
+        return;
+    };
+    for (entity, window, marked) in &pinned {
+        let window_id = window.id();
+        let Ok(spaces) = bridge.spaces_for_window(window_id) else {
+            continue;
+        };
+        let ordered_out = spaces.is_empty();
+        if ordered_out == marked {
+            continue;
+        }
+        let Ok(mut entity_commands) = commands.get_entity(entity) else {
+            continue;
+        };
+        if ordered_out {
+            debug!(window_id, "pinned window ordered out; hiding its mirror");
+            entity_commands.try_insert(PinOrderedOut);
+        } else {
+            debug!(window_id, "pinned window is back; restoring its mirror");
+            entity_commands.try_remove::<PinOrderedOut>();
+        }
+    }
+}
+
+/// `PinOrderedOut` only means something on a pinned window.
+fn forget_ordered_out_pin(trigger: On<Remove<Pinned>>, mut commands: Commands) {
+    if let Ok(mut entity_commands) = commands.get_entity(trigger.event().entity) {
+        entity_commands.try_remove::<PinOrderedOut>();
     }
 }
 
@@ -228,6 +294,7 @@ type PinnedWindows<'w, 's> = Query<
         Has<FocusedMarker>,
         Has<AutoPinned>,
         Option<&'static Unmanaged>,
+        Has<PinOrderedOut>,
     ),
     With<Pinned>,
 >;
@@ -241,6 +308,8 @@ fn pin_mirrors_dirty(
     pinned_unmanaged: Query<(), (With<Pinned>, Changed<Unmanaged>)>,
     focus_gained: Query<(), (With<Pinned>, Added<FocusedMarker>)>,
     mut focus_lost: RemovedComponents<FocusedMarker>,
+    ordered_out: Query<(), (With<Pinned>, Added<PinOrderedOut>)>,
+    mut ordered_in: RemovedComponents<PinOrderedOut>,
     mission_control: Option<Res<MissionControlActive>>,
     config: Option<Res<Config>>,
     manager: Option<NonSend<PinMirrorManager>>,
@@ -248,6 +317,7 @@ fn pin_mirrors_dirty(
     // Drain both readers every run so stale removals never trigger later.
     let unpinned = pinned_removed.read().count() > 0;
     let unfocused = focus_lost.read().count() > 0;
+    let ordered_in = ordered_in.read().count() > 0;
     if unpinned || !pinned_changed.is_empty() {
         return true;
     }
@@ -257,6 +327,8 @@ fn pin_mirrors_dirty(
         return manager.is_some_and(|manager| manager.has_mirrors());
     }
     unfocused
+        || ordered_in
+        || !ordered_out.is_empty()
         || !pinned_moved.is_empty()
         || !pinned_unmanaged.is_empty()
         || !focus_gained.is_empty()
@@ -288,32 +360,35 @@ fn sync_pin_mirrors(
     // the ECS rather than hiding every badge.
     let drawn = pinned
         .iter()
-        .any(|(_, _, _, auto_pinned, _)| indicator.shows(auto_pinned))
+        .any(|(_, _, _, auto_pinned, _, _)| indicator.shows(auto_pinned))
         .then(|| window_manager.and_then(|wm| wm.windows_on_screen()))
         .flatten();
     let focused_pin = pinned
         .iter()
-        .find(|(_, _, focused, _, _)| *focused)
-        .map(|(window, _, _, _, _)| (window.id(), content_rect(window)));
+        .find(|(_, _, focused, _, _, _)| *focused)
+        .map(|(window, _, _, _, _, _)| (window.id(), content_rect(window)));
     let focused_frame = focused_pin.map(|(_, frame)| frame);
     let targets = pinned
         .iter()
-        .map(|(window, _, focused, auto_pinned, unmanaged)| {
-            let window_id = window.id();
-            let frame = content_rect(window);
-            let on_screen = !mission_control
-                && !matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden));
-            PinTarget {
-                window_id,
-                frame,
-                visible: on_screen && !focused,
-                under: tuck_under(focused, frame, focused_pin),
-                badge: on_screen
-                    && indicator.shows(auto_pinned)
-                    && !badge_buried(focused, frame, focused_frame),
-                drawn: drawn.as_ref().is_none_or(|ids| ids.contains(&window_id)),
-            }
-        })
+        .map(
+            |(window, _, focused, auto_pinned, unmanaged, ordered_out)| {
+                let window_id = window.id();
+                let frame = content_rect(window);
+                let on_screen = !mission_control
+                    && !ordered_out
+                    && !matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden));
+                PinTarget {
+                    window_id,
+                    frame,
+                    visible: on_screen && !focused,
+                    under: tuck_under(focused, frame, focused_pin),
+                    badge: on_screen
+                        && indicator.shows(auto_pinned)
+                        && !badge_buried(focused, frame, focused_frame),
+                    drawn: drawn.as_ref().is_none_or(|ids| ids.contains(&window_id)),
+                }
+            },
+        )
         .collect::<Vec<_>>();
 
     let failed = manager.sync(&targets);
@@ -323,9 +398,9 @@ fn sync_pin_mirrors(
     // Fail closed: drop the pin rather than retrying capture every tick.
     commands.flash_message("Pinning needs Screen Recording permission".to_string(), 2.0);
     for window_id in failed {
-        if let Some((_, entity, _, _, _)) = pinned
+        if let Some((_, entity, _, _, _, _)) = pinned
             .iter()
-            .find(|(window, _, _, _, _)| window.id() == window_id)
+            .find(|(window, _, _, _, _, _)| window.id() == window_id)
             && let Ok(mut entity_commands) = commands.get_entity(entity)
         {
             entity_commands.try_remove::<(Pinned, AutoPinned)>();

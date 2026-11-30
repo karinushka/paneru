@@ -789,14 +789,17 @@ impl InputHandler {
                 return true;
             }
 
-            // If we have any horizontal delta, or if there's only vertical delta, use it.
-            let delta = if h_delta.abs() > 0.001 {
-                h_delta
-            } else if v_delta.abs() > 0.001 {
-                v_delta
-            } else {
-                0.0
-            };
+            // Normalize macOS scroll deltas into Paneru's horizontal gesture sign
+            // convention (positive = fingers left / forward) so modifier+scroll
+            // matches multi-finger swipes under the shared `direction` setting.
+            let continuous = int(CGEventField::ScrollWheelEventIsContinuous) != 0;
+            let inverted = !continuous
+                || h_delta.abs() <= 0.001
+                || objc2::rc::autoreleasepool(|_| {
+                    NSEvent::eventWithCGEvent(event)
+                        .is_none_or(|ns_event| ns_event.isDirectionInvertedFromDevice())
+                });
+            let delta = horizontal_scroll_delta(h_delta, v_delta, continuous, inverted);
 
             if delta.abs() > 0.001 {
                 if self.config.swipe_scroll_window_step() {
@@ -1211,6 +1214,31 @@ fn get_modifiers(eventflags: CGEventFlags) -> Modifiers {
         })
 }
 
+/// Converts macOS `CGEvent` scroll-wheel deltas into Paneru's horizontal
+/// gesture sign convention (matching [`swipe_movement`]: positive = fingers
+/// moving left / advancing forward through the strip, negative = right).
+///
+/// For continuous trackpad horizontal scrolls, macOS already applies its system
+/// "Natural scrolling" inversion (`isDirectionInvertedFromDevice`). Undoing
+/// that inversion recovers physical finger direction so two-finger
+/// modifier-scroll and multi-finger `NSTouch` swipes always agree under
+/// Paneru's single `direction = "Natural" | "Reversed"` setting.
+/// For discrete wheels and vertical-wheel fallback, macOS reports negative
+/// deltas for forward motion (right / down), so negating aligns them too.
+fn horizontal_scroll_delta(h_delta: f64, v_delta: f64, continuous: bool, inverted: bool) -> f64 {
+    if h_delta.abs() > 0.001 {
+        if continuous && !inverted {
+            h_delta
+        } else {
+            -h_delta
+        }
+    } else if v_delta.abs() > 0.001 {
+        -v_delta
+    } else {
+        0.0
+    }
+}
+
 fn scroll_step_direction(config: &Config, delta: f64) -> Direction {
     focus_direction(config.swipe_gesture_direction(), delta)
 }
@@ -1561,6 +1589,70 @@ mod tests {
                     };
                     assert_eq!(direction, expected);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_scroll_delta_matches_swipe_sign_across_macos_direction_settings() {
+        // Trackpad fingers moving left:
+        // - macOS Natural scrolling ON (`inverted = true`): CGEvent reports h_delta < 0.
+        // - macOS Natural scrolling OFF (`inverted = false`): CGEvent reports h_delta > 0.
+        // Both must normalize to positive, matching `swipe_movement` (previous.x - current.x > 0).
+        assert!((horizontal_scroll_delta(-2.5, 0.0, true, true) - 2.5).abs() < f64::EPSILON);
+        assert!((horizontal_scroll_delta(2.5, 0.0, true, false) - 2.5).abs() < f64::EPSILON);
+
+        // Trackpad fingers moving right normalize to negative.
+        assert!((horizontal_scroll_delta(2.5, 0.0, true, true) + 2.5).abs() < f64::EPSILON);
+        assert!((horizontal_scroll_delta(-2.5, 0.0, true, false) + 2.5).abs() < f64::EPSILON);
+
+        // Discrete mouse horizontal/vertical wheels: negative macOS delta means forward -> positive.
+        assert!((horizontal_scroll_delta(-1.0, 0.0, false, false) - 1.0).abs() < f64::EPSILON);
+        assert!((horizontal_scroll_delta(0.0, -1.0, false, false) - 1.0).abs() < f64::EPSILON);
+        assert!((horizontal_scroll_delta(0.0, -1.0, true, true) - 1.0).abs() < f64::EPSILON);
+        assert!((horizontal_scroll_delta(0.0, 1.0, false, false) + 1.0).abs() < f64::EPSILON);
+
+        // Sub-threshold noise yields 0.0.
+        assert!(horizontal_scroll_delta(0.0005, -0.0005, true, true).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn horizontal_scroll_and_swipe_step_in_the_same_direction() {
+        let touch = |x| {
+            [0usize, 1, 2]
+                .into_iter()
+                .map(|identity| Touch {
+                    identity,
+                    x,
+                    y: 0.5,
+                    device_width_points: 144.0,
+                    began: false,
+                    ended: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Fingers move left: x decreases from 0.6 to 0.4.
+        let Some(SwipeMovement::Horizontal {
+            delta: swipe_left, ..
+        }) = swipe_movement(&touch(0.6), &touch(0.4), |a, b| a == b)
+        else {
+            panic!("expected horizontal swipe");
+        };
+
+        for reversed in [false, true] {
+            let config = step_config(if reversed {
+                "[swipe.gesture]\ndirection = 'Reversed'\n"
+            } else {
+                ""
+            });
+            let swipe_dir = focus_direction(config.swipe_gesture_direction(), swipe_left);
+            for (h_delta, inverted) in [(-2.0, true), (2.0, false)] {
+                let scroll_delta = horizontal_scroll_delta(h_delta, 0.0, true, inverted);
+                assert_eq!(
+                    scroll_step_direction(&config, scroll_delta),
+                    swipe_dir,
+                    "reversed={reversed}, inverted={inverted}"
+                );
             }
         }
     }

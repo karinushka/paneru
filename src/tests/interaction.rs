@@ -6523,3 +6523,78 @@ fn stretched_swipe_interrupted_by_workspace_switch_restores_bound_on_return() {
         "returning to the workspace must restore the resting bound, not the stretched offset"
     );
 }
+
+#[test]
+fn modifier_scroll_and_swipe_move_strip_in_the_same_direction() {
+    use crate::config::swipe::SwipeGestureDirection;
+
+    for direction in [
+        SwipeGestureDirection::Natural,
+        SwipeGestureDirection::Reversed,
+    ] {
+        let make_harness = || {
+            let config: Config = (
+                MainOptions {
+                    swipe_gesture_fingers: Some(3),
+                    swipe_gesture_direction: Some(direction.clone()),
+                    continuous_swipe: Some(true),
+                    auto_center: Some(false),
+                    ..Default::default()
+                },
+                vec![],
+            )
+                .into();
+            let mut harness = TestHarness::new().with_config(config).with_windows(3);
+            harness.advance(Duration::from_millis(100));
+            harness
+        };
+
+        let mut swipe_harness = make_harness();
+        let swipe_strip = active_strip_entity(swipe_harness.world());
+        let swipe_start = swipe_harness
+            .world()
+            .get::<Position>(swipe_strip)
+            .expect("strip")
+            .x;
+        swipe_harness.world().write_message(Event::TouchpadDown);
+        swipe_harness.world().write_message(Event::Swipe {
+            delta: 0.05,
+            fingers: 3,
+            distance_cm: 0.0,
+            elapsed_secs: Some(0.02),
+        });
+        swipe_harness.advance(Duration::from_millis(20));
+        let swipe_dx = swipe_harness
+            .world()
+            .get::<Position>(swipe_strip)
+            .expect("strip")
+            .x
+            - swipe_start;
+
+        let mut scroll_harness = make_harness();
+        let scroll_strip = active_strip_entity(scroll_harness.world());
+        let scroll_start = scroll_harness
+            .world()
+            .get::<Position>(scroll_strip)
+            .expect("strip")
+            .x;
+        scroll_harness
+            .world()
+            .write_message(Event::Scroll { delta: 5.0 });
+        scroll_harness.advance(Duration::from_millis(20));
+        let scroll_dx = scroll_harness
+            .world()
+            .get::<Position>(scroll_strip)
+            .expect("strip")
+            .x
+            - scroll_start;
+
+        assert_ne!(swipe_dx, 0, "swipe should move strip ({direction:?})");
+        assert_ne!(scroll_dx, 0, "scroll should move strip ({direction:?})");
+        assert_eq!(
+            swipe_dx.signum(),
+            scroll_dx.signum(),
+            "direction={direction:?}: swipe moved by {swipe_dx}px while scroll moved by {scroll_dx}px"
+        );
+    }
+}

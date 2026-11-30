@@ -173,7 +173,9 @@ pub enum Event {
     /// A single scroll wheel tick for vertical workspace switching (fires immediately).
     VerticalScrollTick { delta: f64 },
 
-    /// A mouse scroll has been detected.
+    /// A modifier-assisted scroll has been detected, normalized to the same
+    /// horizontal sign convention as [`Event::Swipe`] (positive = fingers left /
+    /// forward through the strip).
     Scroll { delta: f64 },
 
     /// Fingers have been placed on the touchpad.

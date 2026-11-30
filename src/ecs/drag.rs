@@ -23,9 +23,9 @@ use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, FocusedMarker,
-    LayoutPosition, MissionControlActive, MouseHeldMarker, Position, RepositionMarker,
-    ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt as _, Timeout, UpdateSet,
-    VerifyWindowPosition,
+    LayoutPosition, ManualStripOffset, MissionControlActive, MouseHeldMarker, Position,
+    RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt as _,
+    Timeout, UpdateSet, VerifyWindowPosition,
 };
 use crate::events::{Event, MouseButton};
 use crate::manager::{Display, Origin, Window, WindowManager, origin_from};
@@ -110,6 +110,9 @@ struct Drag {
     entered: Option<(Entity, Option<WorkspaceId>)>,
     crossed: bool,
     origin: usize,
+    /// Original strip `x` captured the first time [`edge_scroll`] translates a
+    /// strip, so canceling the drag (`Escape`) scrolls each touched strip back.
+    scrolled_offsets: Vec<(Entity, i32)>,
     held: Vec<Entity>,
     _tap_guard: DragFlagGuard,
 }
@@ -240,6 +243,7 @@ type ScrolledStrips<'w, 's> = Query<
         Option<&'static mut RepositionMarker>,
         Has<Scrolling>,
         Has<PreviousStripPosition>,
+        Has<ManualStripOffset>,
         &'static ChildOf,
     ),
 >;
@@ -258,6 +262,48 @@ type ScrolledWindows<'w, 's> = Query<
     (With<Window>, Without<LayoutStrip>),
 >;
 
+fn strip_span(strip: &LayoutStrip, windows: &ScrolledWindows) -> Option<i32> {
+    strip.columns().rev().find_map(|column| {
+        strip
+            .resolve_column(column, |entity| {
+                let (_, _, layout, bounds, resize) = windows.get(entity).ok()?;
+                Some((
+                    layout.0.x,
+                    layout.0.x + resize.map_or(bounds.0, |resize| resize.0).x,
+                ))
+            })
+            .map(|(_, end)| end)
+    })
+}
+
+fn shift_strip_windows(
+    strip: &LayoutStrip,
+    held: &[Entity],
+    strip_x: i32,
+    step: i32,
+    windows: &mut ScrolledWindows,
+) {
+    for entity in strip.all_windows() {
+        if held.contains(&entity) || strip.is_parked_tab(entity) {
+            continue;
+        }
+        let Ok((mut position, reposition, layout, ..)) = windows.get_mut(entity) else {
+            continue;
+        };
+        // Only a window where the layout has it, or gliding there: one
+        // parked at the display's side stays put until it comes into view.
+        let in_place = layout.0.x + strip_x;
+        match reposition {
+            Some(mut target) if target.0.x == in_place => {
+                target.0.x += step;
+                position.0.x += step;
+            }
+            None if position.0.x == in_place => position.0.x += step,
+            _ => {}
+        }
+    }
+}
+
 /// Scrolls the strip under a dragged window while the pointer is at its
 /// display's edge, toward the columns beyond it, faster the nearer the edge.
 /// The columns the window passes glide aside as they do without a scroll; the
@@ -268,44 +314,48 @@ fn edge_scroll(
     mut windows: ScrolledWindows,
     env: DragEnv,
     time: Res<Time>,
+    mut commands: Commands,
 ) {
     let Some(press) = drag.press.as_mut() else {
         return;
     };
-    let Some(active) = &press.drag else {
+    let Some(active) = press.drag.as_mut() else {
         return;
     };
     let at_edge = strips.get_mut(press.strip).ok().and_then(|strip| {
-        let (_, _, _, swiping, parked, parent) = &strip;
+        let (_, _, _, swiping, parked, _, parent) = &strip;
         let pointer = press
             .pointer
             .filter(|_| press.end.is_none() && !*swiping && !*parked && env.drag_available())?;
         let (_, display, dock) = env.displays.get(parent.parent()).ok()?;
-        let beyond = |point| {
+        let beyond = |point: Origin| {
             env.displays
                 .iter()
                 .any(|(_, other, _)| other.id() != display.id() && other.frame().contains(point))
+                || crate::ecs::mouse::has_horizontal_warp_neighbor(
+                    display,
+                    point.y,
+                    point.x < display.frame().min.x,
+                    env.displays.iter().map(|(_, other, _)| other),
+                    &env.config,
+                )
         };
         let depth = edge_depth(pointer, display.frame(), beyond);
         (depth != 0.0).then_some((strip, depth, display, dock))
     });
-    let Some(((strip, mut position, mut reposition, ..), depth, display, dock)) = at_edge else {
+    let Some((
+        (strip, mut position, mut reposition, _, _, has_manual_offset, _),
+        depth,
+        display,
+        dock,
+    )) = at_edge
+    else {
         press.edge = None;
         return;
     };
     let viewport = display.actual_display_bounds(dock, &env.config);
     let strip_x = reposition.as_ref().map_or(position.0, |target| target.0).x;
-    let Some(span) = strip.columns().rev().find_map(|column| {
-        strip
-            .resolve_column(column, |entity| {
-                let (_, _, layout, bounds, resize) = windows.get(entity).ok()?;
-                Some((
-                    layout.0.x,
-                    layout.0.x + resize.map_or(bounds.0, |resize| resize.0).x,
-                ))
-            })
-            .map(|(_, end)| end)
-    }) else {
+    let Some(span) = strip_span(strip, &windows) else {
         press.edge = None;
         return;
     };
@@ -324,11 +374,14 @@ fn edge_scroll(
     let dt = time.delta_secs_f64().min(1.0 / 30.0);
     edge.held_for += dt;
     let ramp = (edge.held_for / EDGE_RAMP).min(1.0);
-    let speed = EDGE_SPEED * f64::from(display.bounds().width()) * ramp;
+    let speed = EDGE_SPEED * f64::from(viewport.width()) * ramp;
     // Content follows the pointer's way in: at the right edge the strip goes
     // left, bringing in the columns past it.
     edge.carry -= depth * speed * dt;
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "bounded by one 30fps viewport-width step, well within i32"
+    )]
     let whole = edge.carry.trunc() as i32;
     edge.carry -= f64::from(whole);
 
@@ -349,29 +402,22 @@ fn edge_scroll(
         return;
     }
 
+    if !active
+        .scrolled_offsets
+        .iter()
+        .any(|(entity, _)| *entity == press.strip)
+    {
+        active.scrolled_offsets.push((press.strip, strip_x));
+    }
+    if has_manual_offset && let Ok(mut strip_commands) = commands.get_entity(press.strip) {
+        strip_commands.try_remove::<ManualStripOffset>();
+    }
+
     position.0.x += step;
     if let Some(target) = reposition.as_mut() {
         target.0.x += step;
     }
-    for entity in strip.all_windows() {
-        if active.held.contains(&entity) {
-            continue;
-        }
-        let Ok((mut position, reposition, layout, ..)) = windows.get_mut(entity) else {
-            continue;
-        };
-        // Only a window where the layout has it, or gliding there: one
-        // parked at the display's side stays put until it comes into view.
-        let in_place = layout.0.x + strip_x;
-        match reposition {
-            Some(mut target) if target.0.x == in_place => {
-                target.0.x += step;
-                position.0.x += step;
-            }
-            None if position.0.x == in_place => position.0.x += step,
-            _ => {}
-        }
-    }
+    shift_strip_windows(strip, &active.held, strip_x, step, &mut windows);
 }
 
 /// How deep `pointer` is in the scrolling zone at a side of the display
@@ -539,6 +585,14 @@ fn reorder_column(
             if env.config.window_hidden_ratio() < 1.0 {
                 commands.reshuffle_around(press.window);
             }
+        } else if let Some(drag) = press.drag.as_ref() {
+            for &(strip_entity, original_x) in &drag.scrolled_offsets {
+                if let Ok((_, _, pos, moving, ..)) = strips.get(strip_entity)
+                    && (pos.0.x != original_x || moving)
+                {
+                    commands.reposition_entity(strip_entity, Origin::new(original_x, pos.0.y));
+                }
+            }
         }
         debug!(
             window_id = snapshot.window_id,
@@ -648,6 +702,7 @@ fn try_start_drag(
         entered: None,
         crossed: false,
         origin: snapshot.index,
+        scrolled_offsets: Vec::new(),
         held,
         _tap_guard: DragFlagGuard::new(tap_flag),
     });

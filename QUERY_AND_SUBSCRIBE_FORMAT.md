@@ -295,7 +295,7 @@ Paneru applies the operations in order.
 If the destination is stale, a successful unstack still takes effect.
 A group of native macOS tabs stays together.
 
-### Layout operation results
+## Layout operation results
 
 Send `Apply` with the same operation list as `WindowSetApply` to receive
 `Applied` with one result per operation, in request order. For example, the

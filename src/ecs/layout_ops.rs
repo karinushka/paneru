@@ -252,18 +252,23 @@ fn apply(
             let Some((_, other_entity)) = windows.find(other) else {
                 return Err(format!("window {other} is gone"));
             };
-            let Some(mut item) = workspaces
-                .iter_mut()
-                .find(|item| item.strip.contains(entity) && item.strip.contains(other_entity))
-            else {
+            if batch.floated.contains(&entity) || batch.floated.contains(&other_entity) {
+                return Err("window was floated in this batch".into());
+            }
+            let Some((strip_entity, left, right)) = workspaces.iter().find_map(|item| {
+                let left = item.strip.index_of(entity).ok()?;
+                let right = item.strip.index_of(other_entity).ok()?;
+                Some((item.entity, left, right))
+            }) else {
                 return Err("the two windows share no strip".into());
             };
-            let strip = &mut item.strip;
-            let (Ok(left), Ok(right)) = (strip.index_of(entity), strip.index_of(other_entity))
-            else {
+            if left == right {
+                return Ok(());
+            }
+            let Ok(mut item) = workspaces.get_mut(strip_entity) else {
                 return Err("one of the windows is missing from its strip".into());
             };
-            strip.swap(left, right);
+            item.strip.swap(left, right);
             commands.reshuffle_around(entity);
             batch.notify_subscribers = true;
         }
@@ -350,12 +355,16 @@ fn apply(
             if !ratio.is_finite() || ratio <= 0.0 {
                 return Err("a width ratio must be positive".into());
             }
+            if batch.floated.contains(&entity) {
+                return Err("window was floated in this batch".into());
+            }
+            let Some(item) = workspaces.iter().find(|item| item.strip.contains(entity)) else {
+                return Err("the window is in no strip".into());
+            };
             // If this window crossed displays earlier in the batch, carry the
             // explicit width ratio forward so the delayed cross-display resize
             // does not overwrite it with the pre-move ratio.
-            if !batch.cross_display.is_empty()
-                && let Some(item) = workspaces.iter().find(|item| item.strip.contains(entity))
-            {
+            if !batch.cross_display.is_empty() {
                 let members: Vec<Entity> = item
                     .strip
                     .index_of(entity)
@@ -388,9 +397,6 @@ fn apply(
             // the display its strip is on. Storing a `WidthRatio` would not
             // do: nothing reacts to it, and the next bounds sync recomputes it
             // from the live frame.
-            let Some(item) = workspaces.iter().find(|item| item.strip.contains(entity)) else {
-                return Err("the window is in no strip".into());
-            };
             let Some(viewport) = item
                 .child_of
                 .and_then(|parent| displays.viewports.get(parent.parent()).ok())
@@ -446,37 +452,63 @@ fn apply(
             let Some((_, onto_entity)) = windows.find(onto) else {
                 return Err(format!("window {onto} is gone"));
             };
-            let Some(mut item) = workspaces
-                .iter_mut()
-                .find(|item| item.strip.contains(entity) && item.strip.contains(onto_entity))
+            if entity == onto_entity {
+                return Err("cannot stack a window onto itself".into());
+            }
+            if batch.floated.contains(&entity) || batch.floated.contains(&onto_entity) {
+                return Err("window was floated in this batch".into());
+            }
+            let Some((strip_entity, entity_index, onto_index, has_fullscreen, is_stack, is_tabbed)) =
+                workspaces.iter().find_map(|item| {
+                    let entity_index = item.strip.index_of(entity).ok()?;
+                    let onto_index = item.strip.index_of(onto_entity).ok()?;
+                    let has_fullscreen = [entity_index, onto_index]
+                        .iter()
+                        .any(|&at| matches!(item.strip.get(at), Ok(Column::Fullscren(_))));
+                    let is_stack = matches!(item.strip.get(entity_index), Ok(Column::Stack(_)));
+                    let is_tabbed = item.strip.is_tabbed_display(entity);
+                    Some((
+                        item.entity,
+                        entity_index,
+                        onto_index,
+                        has_fullscreen,
+                        is_stack,
+                        is_tabbed,
+                    ))
+                })
             else {
                 return Err("the two windows share no strip".into());
             };
-            let strip = &mut item.strip;
-            let (Ok(entity_index), Ok(onto_index)) =
-                (strip.index_of(entity), strip.index_of(onto_entity))
-            else {
-                return Err("one of the windows is missing from its strip".into());
-            };
-            if [entity_index, onto_index]
-                .iter()
-                .any(|&at| matches!(strip.get(at), Ok(Column::Fullscren(_))))
-            {
+            if has_fullscreen {
                 return Err("cannot stack a fullscreen window".into());
             }
             if entity_index == onto_index {
-                if tabs != strip.is_tabbed_display(entity) {
-                    let active = windows
-                        .focused()
-                        .map(|(_, focused)| focused)
-                        .filter(|&focused| strip.index_of(focused).ok() == Some(entity_index))
-                        .unwrap_or(onto_entity);
-                    strip.toggle_tabbed_display(active);
-                    commands.reshuffle_around(active);
-                    batch.notify_subscribers = true;
+                if tabs == is_tabbed {
+                    return Ok(());
                 }
+                if !is_stack {
+                    return Err("the layout refused the stack".into());
+                }
+                let Ok(mut item) = workspaces.get_mut(strip_entity) else {
+                    return Err("one of the windows is missing from its strip".into());
+                };
+                let strip = &mut item.strip;
+                let active = windows
+                    .focused()
+                    .map(|(_, focused)| focused)
+                    .filter(|&focused| strip.index_of(focused).ok() == Some(entity_index))
+                    .unwrap_or(onto_entity);
+                if strip.toggle_tabbed_display(active).is_none() {
+                    return Err("the layout refused the stack".into());
+                }
+                commands.reshuffle_around(active);
+                batch.notify_subscribers = true;
                 return Ok(());
             }
+            let Ok(mut item) = workspaces.get_mut(strip_entity) else {
+                return Err("one of the windows is missing from its strip".into());
+            };
+            let strip = &mut item.strip;
             // `LayoutStrip::stack` joins a column onto its left neighbour, so
             // first bring the window, alone, to just right of `onto`'s column:
             // the window set told the script it would land in `onto`'s column,
@@ -510,10 +542,20 @@ fn apply(
 
         LayoutOp::Unstack(_) => {
             let entity = entity.expect("Unstack names a window");
-            let Some(mut item) = workspaces
-                .iter_mut()
-                .find(|item| item.strip.contains(entity))
-            else {
+            if batch.floated.contains(&entity) {
+                return Err("window was floated in this batch".into());
+            }
+            let Some((strip_entity, in_stack)) = workspaces.iter().find_map(|item| {
+                let index = item.strip.index_of(entity).ok()?;
+                let in_stack = matches!(item.strip.get(index), Ok(Column::Stack(_)));
+                Some((item.entity, in_stack))
+            }) else {
+                return Err("the window is in no strip".into());
+            };
+            if !in_stack {
+                return Err("the window is not in a stack".into());
+            }
+            let Ok(mut item) = workspaces.get_mut(strip_entity) else {
                 return Err("the window is in no strip".into());
             };
             let strip = &mut item.strip;

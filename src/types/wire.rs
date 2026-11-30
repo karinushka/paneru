@@ -132,7 +132,7 @@ pub enum Response {
 }
 
 /// The result of processing one operation in a layout batch.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpOutcome {
     /// Accepted by the layout handler. Window motion may still be in progress.
     Applied,
@@ -201,11 +201,8 @@ mod tests {
         round_trip(&Request::Query(StateQueryKind::Desktops));
         round_trip(&Request::WindowSet);
         round_trip(&Request::WindowSetApply(vec![LayoutOp::Focus(7)]));
+        round_trip(&Request::Apply(Vec::new()));
         round_trip(&Request::Apply(vec![LayoutOp::Focus(7)]));
-        round_trip(&Response::Applied(vec![
-            OpOutcome::Applied,
-            OpOutcome::Refused("window is gone".to_string()),
-        ]));
         round_trip(&Request::WindowSetApply(vec![LayoutOp::Place {
             window: 7,
             space: 123,
@@ -235,6 +232,11 @@ mod tests {
         round_trip(&Response::ScriptState(ScriptStateResponse::Write(
             WriteOutcome::Applied { changed: true },
         )));
+        round_trip(&Response::Applied(Vec::new()));
+        round_trip(&Response::Applied(vec![
+            OpOutcome::Applied,
+            OpOutcome::Refused("window is gone".to_string()),
+        ]));
         round_trip(&Response::Error("no such window".to_string()));
     }
 

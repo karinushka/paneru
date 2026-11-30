@@ -66,9 +66,17 @@ type StripsWithVisibility<'w, 's> = Query<
     ),
 >;
 
-/// Current position and any pending reposition target for each `LayoutStrip`.
-type StripPositions<'w, 's> =
-    Query<'w, 's, (&'static Position, Option<&'static RepositionMarker>), With<LayoutStrip>>;
+/// Current position, any pending reposition target, and scroll state for each `LayoutStrip`.
+type StripPositions<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Position,
+        Option<&'static RepositionMarker>,
+        Option<&'static Scrolling>,
+    ),
+    With<LayoutStrip>,
+>;
 
 #[derive(SystemParam)]
 struct PagingFocusParams<'w, 's> {
@@ -87,7 +95,7 @@ fn strip_target_y(strip_entity: Entity, strips: &StripPositions) -> Option<i32> 
     strips
         .get(strip_entity)
         .ok()
-        .map(|(position, moving)| moving.map_or(position.0.y, |RepositionMarker(to)| to.y))
+        .map(|(position, moving, _)| moving.map_or(position.0.y, |RepositionMarker(to)| to.y))
 }
 
 pub fn register_commands(app: &mut bevy::app::App) {
@@ -1867,6 +1875,16 @@ fn snap_strip_position(
 ) -> Option<Origin> {
     let layout_position = windows.layout_position(entity)?;
     let mut frame = windows.moving_frame(entity)?;
+    let strip_entity = active_display.active_strip_entity();
+    // If the strip is currently rubber-band stretched past a bound, snap from
+    // its resting bound rather than freezing the temporary stretch offset.
+    if let Ok((_, None, Some(scroll))) = strips.get(strip_entity)
+        && let Some(end) = scroll.past_end()
+    {
+        let width = frame.width();
+        frame.min.x = layout_position.0.x + round_px(end);
+        frame.max.x = frame.min.x + width;
+    }
 
     let display_bounds = active_display.actual_bounds(config);
 
@@ -1877,7 +1895,7 @@ fn snap_strip_position(
     let mut strip_position = frame.min - layout_position.0;
     // Snapping is horizontal only. Keep the strip's target y so snapping a
     // shorter or vertically displaced window does not move the strip vertically.
-    if let Some(target_y) = strip_target_y(active_display.active_strip_entity(), strips) {
+    if let Some(target_y) = strip_target_y(strip_entity, strips) {
         strip_position.y = target_y;
     }
     Some(strip_position)
@@ -1918,7 +1936,7 @@ fn reveal_clipped_page(
     ) else {
         return false;
     };
-    let Ok((position, reposition)) = paging
+    let Ok((position, reposition, _)) = paging
         .strip_positions
         .get(active_display.active_strip_entity())
     else {

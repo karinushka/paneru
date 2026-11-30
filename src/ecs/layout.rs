@@ -50,6 +50,7 @@ type StripPlacements<'w, 's> = Query<
         &'static Position,
         &'static ChildOf,
         Option<&'static RepositionMarker>,
+        Option<&'static Scrolling>,
         Has<PreviousStripPosition>,
     ),
 >;
@@ -1775,10 +1776,22 @@ fn resolve_strip_scroll_context<'a>(
     displays: &DisplayViewports,
     config: &Config,
 ) -> Option<StripScrollContext<'a>> {
-    let (strip, strip_entity, strip_position, child, strip_reposition, has_previous_position) =
-        strips.into_iter().find(|strip| strip.0.contains(entity))?;
+    let (
+        strip,
+        strip_entity,
+        strip_position,
+        child,
+        strip_reposition,
+        strip_scrolling,
+        has_previous_position,
+    ) = strips.into_iter().find(|strip| strip.0.contains(entity))?;
     let (display, dock) = displays.get(child.parent()).ok()?;
-    let strip_target = strip_reposition.map_or(strip_position.0, |reposition| reposition.0);
+    let mut strip_target = strip_reposition.map_or(strip_position.0, |reposition| reposition.0);
+    if strip_reposition.is_none()
+        && let Some(end) = strip_scrolling.and_then(Scrolling::past_end)
+    {
+        strip_target.x = round_px(end);
+    }
     Some(StripScrollContext {
         strip,
         strip_entity,

@@ -1,9 +1,9 @@
 use bevy::app::{App, Plugin, PreUpdate, Update};
 use bevy::ecs::entity::Entity;
-use bevy::ecs::lifecycle::Remove;
+use bevy::ecs::lifecycle::{Insert, Remove};
 use bevy::ecs::message::{Message, MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{With, Without};
+use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::SystemCondition as _;
@@ -22,7 +22,7 @@ use crate::ecs::params::{ActiveDisplay, Windows};
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
     ActiveWorkspaceMarker, ManualStripOffset, MissionControlActive, Position, PreUpdateSet,
-    Scrolling, SendMessageTrigger, UpdateSet,
+    RepositionMarker, Scrolling, SendMessageTrigger, UpdateSet,
 };
 use bevy::ecs::schedule::common_conditions::on_message;
 
@@ -76,6 +76,7 @@ impl Default for VelocitySamples {
 
 impl VelocitySamples {
     fn add(&mut self, delta: f64, elapsed_secs: Option<f64>) {
+        let elapsed_secs = elapsed_secs.filter(|elapsed| elapsed.is_finite() && *elapsed > 0.0);
         if elapsed_secs.is_some_and(|elapsed| elapsed < MIN_VELOCITY_SAMPLE_SECS) {
             return;
         }
@@ -227,21 +228,30 @@ const MAX_STEP_SECS: f64 = 1.0 / 30.0;
 /// `gesture_delta / dt` diverges.
 const MIN_STEP_SECS: f64 = 1.0 / 1000.0;
 
-/// The on-screen strip, its origin, and the scroll state being applied to it.
+/// The on-screen strip and active scroll state, for refreshing strip bounds.
+type BoundedScrollingStrip<'w, 's> = Single<
+    'w,
+    's,
+    (&'static LayoutStrip, &'static mut Scrolling),
+    (With<ActiveWorkspaceMarker>, Without<Window>),
+>;
+
+/// The on-screen strip's origin and active scroll state.
 type ScrollingStrip<'w, 's> = Single<
     'w,
     's,
+    (&'static mut Position, &'static mut Scrolling),
     (
-        &'static LayoutStrip,
-        &'static mut Position,
-        &'static mut Scrolling,
+        With<LayoutStrip>,
+        With<ActiveWorkspaceMarker>,
+        Without<Window>,
     ),
-    (With<ActiveWorkspaceMarker>, Without<Window>),
 >;
 
 impl Plugin for ScrollEventsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PageGestureState>();
+        app.add_observer(reposition_stops_scroll);
         app.add_observer(scroll_stopped);
         app.add_message::<PageFocusRequest>();
         // The overview owns the trackpad while it is up, like Mission Control.
@@ -263,8 +273,8 @@ impl Plugin for ScrollEventsPlugin {
         );
 
         // Only the two gesture systems are gated on an input event. The rest of
-        // the chain (inertia, snap force, integrator) must keep running after
-        // the fingers stop sending events, since that's when they take over.
+        // the chain (bounds, inertia, snap force, integrator) must keep running
+        // after the fingers stop sending events, since that's when they take over.
         app.add_systems(
             Update,
             (
@@ -275,6 +285,7 @@ impl Plugin for ScrollEventsPlugin {
                     swipe_gesture
                         .run_if(mission_control_inactive)
                         .run_if(on_message::<InputEvent>),
+                    update_scrolling_bounds,
                     apply_inertia,
                     apply_snap_force,
                     scrolling_integrator,
@@ -395,7 +406,7 @@ fn swipe_gesture(
             Event::TouchpadUp => {
                 touchpad_up = true;
             }
-            Event::Scroll { delta } => {
+            Event::Scroll { delta } if delta.is_finite() => {
                 total_delta += *delta * scroll_scale;
                 has_scroll_event = true;
             }
@@ -404,9 +415,10 @@ fn swipe_gesture(
                 fingers,
                 elapsed_secs,
                 ..
-            } if config
-                .swipe_gesture_fingers()
-                .is_some_and(|fingers_configured| fingers_configured == *fingers)
+            } if delta.is_finite()
+                && config
+                    .swipe_gesture_fingers()
+                    .is_some_and(|fingers_configured| fingers_configured == *fingers)
                 && !config.swipe_gesture_paging() =>
             {
                 touchpad_up = false;
@@ -524,7 +536,8 @@ pub(super) fn swiping_timeout(
             // Under exponential decay, velocity / decay_rate is the total
             // distance still to come. A short frame says nothing about that.
             let remaining_px = scroll.velocity.abs() * viewport_width / config.swipe_deceleration();
-            let remove = scroll.past_end().is_none() && remaining_px < MIN_VELOCITY_PX;
+            let remove = scroll.past_end().is_none()
+                && (!remaining_px.is_finite() || remaining_px < MIN_VELOCITY_PX);
             if remove {
                 if let Ok(mut entity_commands) = commands.get_entity(entity) {
                     entity_commands.try_remove::<Scrolling>();
@@ -603,8 +616,11 @@ fn apply_snap_force(
         })
         .min_by_key(|target| (position.x - target).abs())
         .unwrap_or(position.x);
+    let target_offset = scroll.ends.map_or(f64::from(target_offset), |(min, max)| {
+        f64::from(target_offset).clamp(min, max)
+    });
 
-    let dist_to_snap = f64::from(position.x - target_offset);
+    let dist_to_snap = scroll.position - target_offset;
     if dist_to_snap.abs() < snap_threshold {
         // This is an exponential approach, and it only pulls *toward* the
         // target while the factor stays under 1. Past that it overshoots to the
@@ -612,8 +628,29 @@ fn apply_snap_force(
         // the wrong way. Clamping the factor rather than `dt` keeps that true
         // for any timestep and any `CENTER_MAGNETIC_FORCE`.
         let approach = (time.delta_secs_f64() * CENTER_MAGNETIC_FORCE).min(1.0);
-        scroll.position -= dist_to_snap * approach;
+        let next = scroll.position - dist_to_snap * approach;
+        scroll.position = scroll.ends.map_or(next, |(min, max)| next.clamp(min, max));
     }
+}
+
+#[instrument(level = Level::TRACE, skip_all)]
+fn update_scrolling_bounds(
+    mut strip: BoundedScrollingStrip,
+    active_display: ActiveDisplay,
+    windows: Windows,
+    config: Res<Config>,
+) {
+    let viewport = active_display.actual_bounds(&config);
+    let (strip, ref mut scroll) = *strip;
+
+    let get_window_frame = |entity| windows.moving_frame(entity);
+    let Some((min, max)) = strip_ends(strip, &windows, &get_window_frame, &viewport, &config)
+    else {
+        scroll.velocity = 0.0;
+        scroll.ends = None;
+        return;
+    };
+    scroll.ends = Some((f64::from(min.min(max)), f64::from(max.max(min))));
 }
 
 #[instrument(level = Level::TRACE, skip_all)]
@@ -652,21 +689,13 @@ fn scrolling_integrator(
 fn apply_scrolling_constraints(
     mut strip: ScrollingStrip,
     active_display: ActiveDisplay,
-    windows: Windows,
     config: Res<Config>,
 ) {
     let viewport = active_display.actual_bounds(&config);
-    let (strip, ref mut position, ref mut scroll) = *strip;
-
-    let get_window_frame = |entity| windows.moving_frame(entity);
-    let Some((min, max)) = strip_ends(strip, &windows, &get_window_frame, &viewport, &config)
-    else {
-        scroll.velocity = 0.0;
-        scroll.ends = None;
+    let (ref mut position, ref mut scroll) = *strip;
+    let Some(ends) = scroll.ends else {
         return;
     };
-    let ends = (f64::from(min.min(max)), f64::from(max.max(min)));
-    scroll.ends = Some(ends);
     if scroll.rubber_band {
         let shown = scroll.past_end().map_or(scroll.position, |end| {
             end + rubber_band(scroll.position - end, f64::from(viewport.width().max(1)))
@@ -678,6 +707,20 @@ fn apply_scrolling_constraints(
     }
 }
 
+/// Programmatic strip moves (`Center`, `Snap`, reshuffles) replace any active
+/// touchpad scroll instead of fighting it for `Position.x`.
+fn reposition_stops_scroll(
+    trigger: On<Insert<RepositionMarker>>,
+    strips: Query<(), (With<LayoutStrip>, With<Scrolling>)>,
+    mut commands: Commands,
+) {
+    if strips.contains(trigger.entity)
+        && let Ok(mut entity_commands) = commands.get_entity(trigger.entity)
+    {
+        entity_commands.try_remove::<Scrolling>();
+    }
+}
+
 type InterruptedScrolls<'w, 's> = Query<
     'w,
     's,
@@ -685,14 +728,19 @@ type InterruptedScrolls<'w, 's> = Query<
         &'static Scrolling,
         &'static mut Position,
         Option<&'static mut PreviousStripPosition>,
+        Has<RepositionMarker>,
     ),
     With<LayoutStrip>,
 >;
 
 /// An interrupted scroll must leave the strip within its bounds, including
 /// when switching away saves the stretched position for later restoration.
+/// If a programmatic `RepositionMarker` already took over the strip, leave
+/// `Position` alone so `animate_entities` eases smoothly from the stretched
+/// position to its new target.
 fn scroll_stopped(trigger: On<Remove<Scrolling>>, mut strips: InterruptedScrolls) {
-    let Ok((scroll, mut position, previous)) = strips.get_mut(trigger.entity) else {
+    let Ok((scroll, mut position, previous, has_reposition)) = strips.get_mut(trigger.entity)
+    else {
         return;
     };
     let Some(end) = scroll.past_end() else {
@@ -701,7 +749,7 @@ fn scroll_stopped(trigger: On<Remove<Scrolling>>, mut strips: InterruptedScrolls
     let end = round_px(end);
     if let Some(mut previous) = previous {
         previous.origin.x = end;
-    } else {
+    } else if !has_reposition {
         position.x = end;
     }
 }
@@ -730,7 +778,7 @@ impl Scrolling {
     }
 
     /// The end the strip is past, if it is.
-    fn past_end(&self) -> Option<f64> {
+    pub(crate) fn past_end(&self) -> Option<f64> {
         self.ends
             .filter(|_| self.rubber_band)
             .and_then(|ends| end_past(self.position, ends))
@@ -757,15 +805,35 @@ fn rubber_band(past: f64, wide: f64) -> f64 {
 /// pixels and pixels a second: it goes on, and past one of its `ends` springs
 /// back to it, from the end if it reaches it in the frame.
 fn coast(position: f64, speed: f64, dt: f64, ends: (f64, f64)) -> (f64, f64) {
-    let (end, position, dt) = match (
-        end_past(position, ends),
-        end_past(position + speed * dt, ends),
-    ) {
-        (Some(end), _) => (end, position, dt),
-        (None, Some(end)) => (end, end, dt - (end - position) / speed),
-        (None, None) => return (position + speed * dt, speed),
+    if dt <= 0.0 {
+        return (position, speed);
+    }
+    let Some(end) = end_past(position, ends) else {
+        return coast_inside(position, speed, dt, ends);
     };
-    let (past, speed) = spring(position - end, speed, dt);
+    let past = position - end;
+    let carried = speed + SPRING * past;
+    if past * carried < 0.0 {
+        // Critically damped motion crosses `end` at `t_zero = -past / carried`
+        // with exit speed `carried * exp(-SPRING * t_zero)`. Hand off to
+        // interior coasting there so we neither damp interior motion nor
+        // overshoot the opposite end uncapped.
+        let t_zero = -past / carried;
+        if t_zero < dt {
+            let exit_speed = carried * (-SPRING * t_zero).exp();
+            return coast_inside(end, exit_speed, (dt - t_zero).max(0.0), ends);
+        }
+    }
+    let (past, speed) = spring(past, speed, dt);
+    (end + past, speed)
+}
+
+fn coast_inside(position: f64, speed: f64, dt: f64, ends: (f64, f64)) -> (f64, f64) {
+    let Some(end) = end_past(position + speed * dt, ends) else {
+        return (position + speed * dt, speed);
+    };
+    let rem = (dt - (end - position) / speed).max(0.0);
+    let (past, speed) = spring(0.0, speed, rem);
     (end + past, speed)
 }
 
@@ -999,5 +1067,23 @@ mod rubber_band_tests {
         assert!(position < 0.0 && speed < -1_000.0, "{position} at {speed}");
         let (next, same) = coast(position, speed, FRAME, ends);
         assert!((next - (position + speed * FRAME)).abs() < 1e-9 && (same - speed).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_hard_reverse_flick_across_a_narrow_strip_is_capped_at_the_far_end() {
+        let most = MAX_SPEED_PAST_END / (SPRING * std::f64::consts::E);
+        for ends in [(0.0, 0.0), (-50.0, 0.0)] {
+            let (mut position, mut speed) = (10.0, -50_000.0);
+            let mut deepest = 0.0_f64;
+            for _ in 0..120 {
+                (position, speed) = coast(position, speed, 1.0 / 60.0, ends);
+                deepest = deepest.max(ends.0 - position);
+            }
+            assert!(
+                deepest > 0.0 && deepest <= most + 1.0,
+                "ends={ends:?}: {deepest} past far end, at most {most}"
+            );
+            assert!((position - ends.0).abs() < f64::EPSILON && speed.abs() < f64::EPSILON);
+        }
     }
 }

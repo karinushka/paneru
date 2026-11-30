@@ -6317,3 +6317,209 @@ fn a_trackpad_pull_stretches_past_the_edge_and_springs_back_on_lift() {
             .is_none()
     );
 }
+
+#[test]
+fn a_fast_single_frame_flick_into_the_edge_is_capped_and_springs_back() {
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            continuous_swipe: Some(false),
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+    let x = |harness: &mut TestHarness| harness.world().get::<Position>(strip).expect("strip").x;
+    assert_eq!(x(&mut harness), 0);
+
+    // Swipe + TouchpadUp in the same frame creates a high-speed release on
+    // frame 1; bounds must already be populated so MAX_SPEED_PAST_END caps it.
+    harness.world().write_message(Event::Swipe {
+        delta: -0.05,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.004),
+    });
+    harness.world().write_message(Event::TouchpadUp);
+
+    let mut peak = 0;
+    for _ in 0..50 {
+        harness.advance(Duration::from_millis(20));
+        peak = peak.max(x(&mut harness));
+    }
+    assert!(
+        peak > 0 && peak < 160,
+        "single-frame edge flick should bounce moderately under MAX_SPEED_PAST_END, peaked at {peak}px"
+    );
+    assert_eq!(x(&mut harness), 0);
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none()
+    );
+}
+
+#[test]
+fn auto_center_snap_force_never_stretches_past_non_continuous_bounds() {
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            continuous_swipe: Some(false),
+            auto_center: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    // 2 × 400px on 1024px gives scroll bounds [0, 224], while window 0's
+    // centered target (+312) lies outside the right bound (224).
+    let right_bound = TEST_DISPLAY_WIDTH - 2 * TEST_WINDOW_WIDTH;
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+    let x = |harness: &mut TestHarness| harness.world().get::<Position>(strip).expect("strip").x;
+
+    // Move inside [0, 224] closer to window 0's center (+312) than window 1's (-88),
+    // so apply_snap_force pulls toward +312 while inside the scroll bounds.
+    harness.world().write_message(Event::TouchpadDown);
+    harness.world().write_message(Event::Swipe {
+        delta: 0.08,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.1),
+    });
+    harness.advance(Duration::from_millis(20));
+    assert!(
+        (120..=right_bound).contains(&x(&mut harness)),
+        "strip should start inside bounds on window 0's side of the midpoint, got {}",
+        x(&mut harness)
+    );
+    harness.world().write_message(Event::Swipe {
+        delta: -0.002,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.05),
+    });
+    harness.world().write_message(Event::TouchpadUp);
+
+    let mut max_x = i32::MIN;
+    for _ in 0..40 {
+        harness.advance(Duration::from_millis(20));
+        max_x = max_x.max(x(&mut harness));
+    }
+    assert!(
+        max_x <= right_bound,
+        "auto_center snap force must not rubber-band past right_bound={right_bound}, reached {max_x}"
+    );
+}
+
+#[test]
+fn stretched_swipe_recovers_on_timeout_and_programmatic_reposition() {
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            continuous_swipe: Some(false),
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+    let x = |harness: &mut TestHarness| harness.world().get::<Position>(strip).expect("strip").x;
+
+    // 1. Lost TouchpadUp recovers once STRETCHED_GESTURE_TIMEOUT (2s) elapses.
+    harness.world().write_message(Event::TouchpadDown);
+    harness.world().write_message(Event::Swipe {
+        delta: -0.05,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.02),
+    });
+    harness.advance(Duration::from_millis(20));
+    assert!(x(&mut harness) > 0, "strip should be stretched");
+
+    harness.advance(Duration::from_millis(2100));
+    assert_eq!(x(&mut harness), 0, "timeout must restore the resting bound");
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none()
+    );
+
+    // 2. A programmatic strip command (Snap) stops an active stretch immediately.
+    harness.world().write_message(Event::TouchpadDown);
+    harness.world().write_message(Event::Swipe {
+        delta: -0.05,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.02),
+    });
+    harness.advance(Duration::from_millis(20));
+    assert!(x(&mut harness) > 0, "strip should be stretched again");
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Snap),
+    });
+    harness.advance(Duration::from_millis(400));
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none(),
+        "programmatic RepositionMarker must cancel active Scrolling"
+    );
+    assert_eq!(x(&mut harness), 0);
+}
+
+#[test]
+fn stretched_swipe_interrupted_by_workspace_switch_restores_bound_on_return() {
+    let config = Config::try_from(
+        "default_workspaces = 2\n[options]\nswipe_gesture_fingers = 3\ncontinuous_swipe = false\nauto_center = false\n",
+    )
+    .expect("valid config");
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+    let x = |harness: &mut TestHarness| harness.world().get::<Position>(strip).expect("strip").x;
+
+    harness.world().write_message(Event::TouchpadDown);
+    harness.world().write_message(Event::Swipe {
+        delta: -0.05,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.02),
+    });
+    harness.advance(Duration::from_millis(20));
+    assert!(x(&mut harness) > 0, "strip should be stretched");
+
+    // Switch away to workspace 2 while still stretched, then switch back.
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::VirtualNumber(1)),
+    });
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none()
+    );
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::VirtualNumber(0)),
+    });
+    harness.advance(Duration::from_millis(300));
+    assert_eq!(
+        x(&mut harness),
+        0,
+        "returning to the workspace must restore the resting bound, not the stretched offset"
+    );
+}

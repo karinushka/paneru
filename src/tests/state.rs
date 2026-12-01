@@ -640,6 +640,175 @@ fn restore_plan_skips_ambiguous_fallback_match() {
     assert_eq!(plan.skipped_ambiguous_matches, 1);
 }
 
+#[test]
+fn restore_plan_expands_live_tab_groups_without_missing_or_fallback_steal() {
+    use bevy::ecs::entity::EntityHashMap;
+
+    use crate::ecs::restore::{PlannedColumn, PlannedStackItem, RestorePlanner};
+
+    let mut world = World::new();
+    let active_tab = world.spawn_empty().id();
+    let bg_tab = world.spawn_empty().id();
+    let unrelated_same_title = world.spawn_empty().id();
+    let stack_a = world.spawn_empty().id();
+    let stack_b = world.spawn_empty().id();
+    let stack_c = world.spawn_empty().id();
+    let fs_a = world.spawn_empty().id();
+    let fs_b = world.spawn_empty().id();
+
+    let saved_active = saved_window(80, 1509, "com.mitchellh.ghostty", "~");
+    let saved_bg = saved_window(36735, 1509, "com.mitchellh.ghostty", "~/Downloads");
+    let saved_stack_a = saved_window(10, 1509, "com.mitchellh.ghostty", "A");
+    let saved_stack_b = saved_window(11, 1509, "com.mitchellh.ghostty", "B");
+    let saved_stack_c = saved_window(12, 1509, "com.mitchellh.ghostty", "C");
+    let saved_fs_a = saved_window(20, 1509, "com.mitchellh.ghostty", "FS");
+
+    let state = restore_state(vec![SavedWorkspace {
+        workspace_id: TEST_WORKSPACE_ID,
+        display_id: Some(TEST_DISPLAY_ID),
+        active_virtual_index: Some(0),
+        strips: vec![
+            SavedStrip {
+                virtual_index: 0,
+                columns: vec![
+                    SavedColumn::Single(saved_bg),
+                    SavedColumn::Single(saved_active),
+                    SavedColumn::Stack(
+                        vec![
+                            SavedStackItem::Single(saved_stack_a),
+                            SavedStackItem::Single(saved_stack_b.clone()),
+                            SavedStackItem::Single(saved_stack_c),
+                        ],
+                        Some(saved_stack_b),
+                    ),
+                ],
+            },
+            SavedStrip {
+                virtual_index: 1,
+                columns: vec![SavedColumn::Fullscreen(saved_fs_a)],
+            },
+        ],
+    }]);
+
+    let current = vec![
+        current_window(active_tab, 80, 1509, "com.mitchellh.ghostty", "~"),
+        current_window(bg_tab, 36735, 1509, "com.mitchellh.ghostty", "~/Downloads"),
+        current_window(
+            unrelated_same_title,
+            99999,
+            1509,
+            "com.mitchellh.ghostty",
+            "~",
+        ),
+        current_window(stack_a, 10, 1509, "com.mitchellh.ghostty", "A"),
+        current_window(stack_b, 11, 1509, "com.mitchellh.ghostty", "B"),
+        current_window(stack_c, 12, 1509, "com.mitchellh.ghostty", "C"),
+        current_window(fs_a, 20, 1509, "com.mitchellh.ghostty", "FS"),
+        current_window(fs_b, 21, 1509, "com.mitchellh.ghostty", "FS tab 2"),
+    ];
+
+    let mut live_tabs = EntityHashMap::default();
+    for pair in [[active_tab, bg_tab], [stack_a, stack_b], [fs_a, fs_b]] {
+        live_tabs.insert(pair[0], pair.to_vec());
+        live_tabs.insert(pair[1], pair.to_vec());
+    }
+
+    let plan = RestorePlanner::new(&state)
+        .with_live_tabs(live_tabs, false)
+        .plan(&current);
+
+    assert_eq!(plan.strips.len(), 2);
+    assert_eq!(
+        plan.strips[0].columns,
+        vec![
+            PlannedColumn::Tabs(vec![active_tab, bg_tab]),
+            PlannedColumn::Stack(
+                vec![
+                    PlannedStackItem::Tabs(vec![stack_a, stack_b]),
+                    PlannedStackItem::Single(stack_c),
+                ],
+                Some(stack_b),
+            ),
+        ]
+    );
+    assert_eq!(
+        plan.strips[1].columns,
+        vec![PlannedColumn::Tabs(vec![fs_a, fs_b])]
+    );
+    assert!(
+        !plan.consumed_entities.contains(&unrelated_same_title),
+        "already-grouped tab sibling must not fall back onto an unrelated same-title window"
+    );
+    assert_eq!(plan.ignored_missing_windows, 0);
+    assert_eq!(plan.skipped_ambiguous_matches, 0);
+}
+
+#[test]
+fn restore_plan_respects_trust_saved_tabs_flag() {
+    use bevy::ecs::entity::EntityHashMap;
+
+    use crate::ecs::restore::{PlannedColumn, PlannedStackItem, RestorePlanner};
+
+    let mut world = World::new();
+    let e0 = world.spawn_empty().id();
+    let e1 = world.spawn_empty().id();
+    let e2 = world.spawn_empty().id();
+    let e3 = world.spawn_empty().id();
+    let s0 = saved_window(1, 100, "com.example.term", "One");
+    let s1 = saved_window(2, 100, "com.example.term", "Two");
+    let s2 = saved_window(3, 100, "com.example.term", "Three");
+    let s3 = saved_window(4, 100, "com.example.term", "Four");
+
+    let state = restore_state(vec![SavedWorkspace {
+        workspace_id: TEST_WORKSPACE_ID,
+        display_id: Some(TEST_DISPLAY_ID),
+        active_virtual_index: Some(0),
+        strips: vec![SavedStrip {
+            virtual_index: 0,
+            columns: vec![
+                SavedColumn::Tabs(vec![s0, s1]),
+                SavedColumn::Stack(vec![SavedStackItem::Tabs(vec![s2, s3.clone()])], Some(s3)),
+            ],
+        }],
+    }]);
+    let current = vec![
+        current_window(e0, 1, 100, "com.example.term", "One"),
+        current_window(e1, 2, 100, "com.example.term", "Two"),
+        current_window(e2, 3, 100, "com.example.term", "Three"),
+        current_window(e3, 4, 100, "com.example.term", "Four"),
+    ];
+
+    // Live setup restore (`trust_saved_tabs = false`) does not invent Tabs for
+    // detached windows.
+    let setup_plan = RestorePlanner::new(&state)
+        .with_live_tabs(EntityHashMap::default(), false)
+        .plan(&current);
+    assert_eq!(
+        setup_plan.strips[0].columns,
+        vec![
+            PlannedColumn::Single(e0),
+            PlannedColumn::Single(e1),
+            PlannedColumn::Stack(
+                vec![PlannedStackItem::Single(e2), PlannedStackItem::Single(e3)],
+                Some(e3),
+            ),
+        ]
+    );
+
+    // Cold startup restore (`trust_saved_tabs = true`) still reconstructs saved
+    // native tab groups.
+    let startup_plan = RestorePlanner::new(&state)
+        .with_live_tabs(EntityHashMap::default(), true)
+        .plan(&current);
+    assert_eq!(
+        startup_plan.strips[0].columns,
+        vec![
+            PlannedColumn::Tabs(vec![e0, e1]),
+            PlannedColumn::Tabs(vec![e2, e3]),
+        ]
+    );
+}
+
 fn restore_state(workspaces: Vec<SavedWorkspace>) -> PaneruState {
     PaneruState {
         version: 2,

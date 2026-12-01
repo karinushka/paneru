@@ -1971,6 +1971,126 @@ fn test_regroup_stray_native_tabs_skips_os_queries_without_overlapping_columns()
     harness.advance(Duration::from_millis(1100));
 }
 
+/// Separate off-screen columns of the same app and width are clamped onto the
+/// same edge sliver; if one is absent from `windows_on_screen` (for example on
+/// another macOS Space after a cross-space setup restore), `regroup_stray_native_tabs`
+/// must not fold them into a fake native tab group.
+#[test]
+fn test_regroup_stray_native_tabs_ignores_offscreen_sliver_overlap() {
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    use crate::ecs::{Bounds, Position};
+    use crate::manager::{Origin, Size};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    for _ in 0..3 {
+        harness.app.update();
+    }
+
+    harness.mock_state.update_window(1, |window| {
+        window.visible = false;
+    });
+
+    let sliver = harness.app.world().resource::<Config>().sliver_width();
+    let right_sliver = Origin::new(TEST_DISPLAY_WIDTH - sliver, TEST_MENUBAR_HEIGHT);
+    let left_sliver = Origin::new(-TEST_WINDOW_WIDTH + sliver, TEST_MENUBAR_HEIGHT);
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+
+    for edge in [right_sliver, left_sliver] {
+        let world = harness.app.world_mut();
+        let w0 = find_window_entity(0, world);
+        let w1 = find_window_entity(1, world);
+        world.entity_mut(w0).insert((Position(edge), Bounds(size)));
+        world.entity_mut(w1).insert((Position(edge), Bounds(size)));
+
+        world
+            .run_system_once(crate::ecs::systems::regroup_stray_native_tabs)
+            .expect("the regrouping system runs");
+
+        let mut strips = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+        let strip = strips.single(world).expect("one active strip");
+        assert_eq!(
+            strip.len(),
+            2,
+            "off-screen sliver overlap at {edge:?} must not merge unrelated windows"
+        );
+        assert!(!strip.tabbed(w0));
+        assert!(!strip.tabbed(w1));
+    }
+}
+
+/// While a `SessionRestore` grace period is active, scheduled
+/// `regroup_stray_native_tabs` must wait before folding overlapping windows.
+#[test]
+fn test_regroup_stray_native_tabs_skips_during_session_restore() {
+    use std::time::Duration;
+
+    use crate::ecs::restore::SessionRestore;
+    use crate::ecs::state::PaneruState;
+    use crate::ecs::{Bounds, Position};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_millis(100));
+
+    harness.mock_state.update_window(1, |window| {
+        window.visible = false;
+    });
+
+    let world = harness.app.world_mut();
+    let leader = find_window_entity(0, world);
+    let background = find_window_entity(1, world);
+    let position = world.get::<Position>(leader).expect("a position").clone();
+    assert_eq!(
+        world.get::<Bounds>(leader).map(|b| b.0),
+        world.get::<Bounds>(background).map(|b| b.0),
+        "test windows share bounds before overlapping"
+    );
+    // Avoid touching `Bounds`, which would trigger `position_layout_windows` to
+    // re-place column 1 next to column 0 before the periodic timer fires.
+    world.entity_mut(background).insert(position.clone());
+    world.insert_resource(SessionRestore::for_setup(
+        PaneruState {
+            version: 3,
+            timestamp: 0,
+            active_display_id: None,
+            displays: Vec::new(),
+            workspaces: Vec::new(),
+        },
+        Duration::from_secs(3),
+    ));
+
+    // Advance past the 1-second CLOSED_WINDOW_CHECK_FREQ timer while SessionRestore is active.
+    harness.advance(Duration::from_millis(1200));
+    {
+        let world = harness.app.world_mut();
+        assert_eq!(
+            world.get::<Position>(background).map(|p| p.0),
+            Some(position.0),
+            "windows must still overlap so suppression is actually exercised"
+        );
+        let mut strips = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+        let strip = strips.single(world).expect("one active strip");
+        assert_eq!(
+            strip.len(),
+            2,
+            "regroup_stray_native_tabs must stay suppressed during SessionRestore"
+        );
+    }
+
+    // Once SessionRestore finishes, the next periodic check folds the genuine on-screen stray tab.
+    harness.advance(Duration::from_secs(3));
+    let world = harness.app.world_mut();
+    let mut strips = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+    let strip = strips.single(world).expect("one active strip");
+    assert_eq!(
+        strip.len(),
+        1,
+        "after SessionRestore ends, on-screen stray tab should be folded"
+    );
+    assert!(strip.tabbed(leader));
+    assert!(strip.tabbed(background));
+}
+
 /// An app with native tabs answers "which window is focused?" with whichever
 /// member of the tab group it decided to show, so the id on a focus event can
 /// already be out of date. Paneru has to follow the app to that window; drop

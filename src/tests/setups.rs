@@ -228,3 +228,228 @@ fn test_each_display_setup_gets_its_own_layout_back() {
         assert_width(harness.world(), id, 333);
     }
 }
+
+fn setups_config() -> Config {
+    (
+        MainOptions {
+            remember_display_setups: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into()
+}
+
+fn replug(harness: &mut TestHarness, moved_to_ext: &[WinID]) {
+    harness.mock_state.add_display(
+        EXT_DISPLAY_ID,
+        ext_bounds(),
+        vec![RETURNED_EXT_WORKSPACE_ID],
+    );
+    harness.world().write_message(Event::DisplayAdded {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(2));
+    for &window_id in moved_to_ext {
+        harness
+            .mock_state
+            .update_window(window_id, |w| w.workspace_id = RETURNED_EXT_WORKSPACE_ID);
+    }
+    harness.advance(SETTLE);
+}
+
+fn tab_group_ids(world: &mut World, id: WinID) -> Option<(WorkspaceId, Vec<WinID>)> {
+    let entity = find_window_entity(id, world);
+    let (space, group) = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .find_map(|strip| strip.tab_group(entity).map(|group| (strip.id(), group)))?;
+    let ids = group
+        .into_iter()
+        .filter_map(|member| world.get::<Window>(member).map(|window| window.id()))
+        .collect();
+    Some((space, ids))
+}
+
+#[test]
+fn test_setup_restore_keeps_new_native_tab_grouped_with_leader() {
+    let mut harness = TestHarness::new()
+        .with_config(setups_config())
+        .with_display(EXT_DISPLAY_ID, ext_bounds(), vec![EXT_WORKSPACE_ID])
+        .with_windows(1)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {});
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(SETTLE);
+
+    let dual = current_key(harness.world());
+    assert!(saved(harness.world(), &dual).is_some());
+
+    // Unplug to laptop so the next dock replays the dual snapshot (which only
+    // recorded `Single(0)`, before tab 1 existed).
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    harness
+        .mock_state
+        .update_window(100, |w| w.workspace_id = TEST_WORKSPACE_ID);
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(SETTLE);
+
+    // Open native tab 1 inside window 0's tab group on the laptop.
+    let leader_frame = {
+        let world = harness.world();
+        let leader = find_window_entity(0, world);
+        world.get::<Window>(leader).expect("leader").frame()
+    };
+    let tab = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, leader_frame);
+    harness.mock_state.window_visible(0, false);
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![tab]));
+    harness.advance(SETTLE);
+    assert_eq!(
+        tab_group_ids(harness.world(), 0),
+        Some((TEST_WORKSPACE_ID, vec![1, 0])),
+        "tab 1 must be grouped with leader 0 before re-docking"
+    );
+
+    replug(&mut harness, &[100]);
+
+    let world = harness.world();
+    assert_eq!(
+        tab_group_ids(world, 0),
+        Some((TEST_WORKSPACE_ID, vec![1, 0])),
+        "restoring an older display setup that omits tab 1 must keep the live native tab group intact and preserve its active tab"
+    );
+    assert_eq!(
+        strips_on(world, TEST_WORKSPACE_ID),
+        vec![(0, vec![1, 0])],
+        "tab 1 must not be left behind in a stray column"
+    );
+}
+
+#[test]
+fn test_setup_restore_keeps_live_native_tabs_grouped_against_stale_split_snapshot() {
+    let mut harness = TestHarness::new()
+        .with_config(setups_config())
+        .with_display(EXT_DISPLAY_ID, ext_bounds(), vec![EXT_WORKSPACE_ID])
+        .with_windows(1)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |_| {});
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(SETTLE);
+
+    // Dual setup saved window 0 on TEST_WORKSPACE_ID and window 100 on
+    // EXT_WORKSPACE_ID as separate `Single` columns across different Spaces.
+    let dual = current_key(harness.world());
+    assert!(saved(harness.world(), &dual).is_some());
+
+    unplug(&mut harness);
+
+    // Merge 0 and 100 into a single live native tab group (active tab 100) on row 0.
+    {
+        let world = harness.world();
+        let e0 = find_window_entity(0, world);
+        let e100 = find_window_entity(100, world);
+        for mut strip in world.query::<&mut LayoutStrip>().iter_mut(world) {
+            if strip.contains(e100) {
+                strip.remove(e100);
+            }
+        }
+        let mut strips = world.query::<&mut LayoutStrip>();
+        let mut row0 = strips
+            .iter_mut(world)
+            .find(|strip| strip.contains(e0))
+            .expect("strip holding window 0");
+        row0.convert_to_tabs(e0, e100)
+            .expect("group 100 into 0's native tab column");
+    }
+    harness.advance(SETTLE);
+    assert_eq!(
+        tab_group_ids(harness.world(), 0),
+        Some((TEST_WORKSPACE_ID, vec![100, 0]))
+    );
+
+    replug(&mut harness, &[101]);
+
+    let world = harness.world();
+    let group = tab_group_ids(world, 0)
+        .expect("live native tab group [100, 0] must not be split by stale Single entries");
+    assert_eq!(group.1, vec![100, 0], "live active tab order stays intact");
+    assert_eq!(
+        tab_group_ids(world, 100),
+        Some(group),
+        "both tabs must remain in the exact same column and workspace"
+    );
+    let e0 = find_window_entity(0, world);
+    let e100 = find_window_entity(100, world);
+    let occurrences: usize = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .flat_map(LayoutStrip::all_windows)
+        .filter(|&e| e == e0 || e == e100)
+        .count();
+    assert_eq!(occurrences, 2, "neither tab may be duplicated or dropped");
+}
+
+#[test]
+fn test_setup_restore_does_not_fuse_detached_windows_from_stale_tabs_snapshot() {
+    let mut harness = TestHarness::new()
+        .with_config(setups_config())
+        .with_display(EXT_DISPLAY_ID, ext_bounds(), vec![EXT_WORKSPACE_ID])
+        .with_windows(2)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |_| {});
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+
+    // Capture the dual setup while 0 and 1 are a native tab group.
+    {
+        let world = harness.world();
+        let e0 = find_window_entity(0, world);
+        let e1 = find_window_entity(1, world);
+        let mut strips = world.query::<&mut LayoutStrip>();
+        let mut row0 = strips
+            .iter_mut(world)
+            .find(|strip| strip.contains(e0))
+            .expect("strip holding window 0");
+        row0.convert_to_tabs(e0, e1).expect("group 1 into 0");
+    }
+    harness.advance(SETTLE);
+    let dual = current_key(harness.world());
+    assert!(saved(harness.world(), &dual).is_some());
+
+    unplug(&mut harness);
+
+    // Detach window 1 into its own standalone `Single` column on the laptop.
+    {
+        let world = harness.world();
+        let e1 = find_window_entity(1, world);
+        let mut strips = world.query::<&mut LayoutStrip>();
+        let mut row0 = strips
+            .iter_mut(world)
+            .find(|strip| strip.contains(e1))
+            .expect("strip holding window 1");
+        row0.remove(e1);
+        row0.append(e1);
+    }
+    harness.advance(SETTLE);
+    assert_eq!(tab_group_ids(harness.world(), 0), None);
+    assert_eq!(tab_group_ids(harness.world(), 1), None);
+
+    replug(&mut harness, &[100, 101]);
+
+    let world = harness.world();
+    assert_eq!(
+        tab_group_ids(world, 0),
+        None,
+        "stale SavedColumn::Tabs in a display setup must not fuse separate live windows"
+    );
+    assert_eq!(tab_group_ids(world, 1), None);
+    assert_eq!(
+        strips_on(world, TEST_WORKSPACE_ID),
+        vec![(0, vec![1, 0])],
+        "both detached windows stay on the restored strip in separate Single columns"
+    );
+}

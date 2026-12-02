@@ -619,6 +619,27 @@ fn resize_staging_origin(
     })
 }
 
+/// Returns whether a vertically constrained AX resize should be retried at `target_origin`.
+/// Handles both partial growth and partial shrink (e.g., when stacking moves a tall window
+/// across a vertical display boundary before shrinking its height).
+fn should_retry_vertical_resize(
+    previous_frame: IRect,
+    previous_observed_frame: IRect,
+    actual_frame: IRect,
+    target_origin: Origin,
+    target_height: i32,
+) -> bool {
+    let growing = target_height > previous_frame.height()
+        && actual_frame.height() < target_height
+        && (actual_frame.min.y > target_origin.y
+            || actual_frame.height() > previous_observed_frame.height());
+    let shrinking = target_height < previous_frame.height()
+        && actual_frame.height() > target_height
+        && (actual_frame.min.y != target_origin.y
+            || actual_frame.height() < previous_observed_frame.height());
+    growing || shrinking
+}
+
 #[derive(Debug)]
 pub enum WindowPadding {
     Vertical(i32),
@@ -1202,21 +1223,30 @@ impl WindowApi for WindowOS {
                 previous_observed_frame = actual_frame;
                 self.set_ax_position(staging_origin);
                 self.set_ax_size(size);
-            } else if size.y > previous_frame.height()
-                && actual_frame.height() < size.y
-                && (actual_frame.min.y > target_origin.y
-                    || actual_frame.height() > previous_observed_frame.height())
-            {
+            } else if should_retry_vertical_resize(
+                previous_frame,
+                previous_observed_frame,
+                actual_frame,
+                target_origin,
+                size.y,
+            ) {
+                let retry_origin = if size.y < previous_frame.height() {
+                    staged = true;
+                    target_origin.with_y(target_origin.y - (actual_frame.height() - size.y))
+                } else {
+                    target_origin
+                };
                 debug!(
                     attempt,
                     requested_height = size.y,
                     actual_height = actual_frame.height(),
                     actual_y = actual_frame.min.y,
                     target_y = target_origin.y,
-                    "retrying vertically constrained AX resize at target origin"
+                    retry_y = retry_origin.y,
+                    "retrying vertically constrained AX resize"
                 );
                 previous_observed_frame = actual_frame;
-                self.set_ax_position(target_origin);
+                self.set_ax_position(retry_origin);
                 self.set_ax_size(size);
             } else {
                 break;
@@ -2124,5 +2154,39 @@ mod tests {
         assert_eq!(drained[0], 999);
         assert_eq!(drained[1], 5);
         assert_eq!(*drained.last().unwrap(), MAX_ORDERED_RAISES + 4);
+    }
+
+    #[test]
+    fn retries_partially_applied_vertical_shrink() {
+        let previous = IRect::new(1436, 551, 2070, 1606);
+        let partial = IRect::new(1436, 551, 2070, 1140);
+        let target_origin = Origin::new(1436, 551);
+
+        assert!(should_retry_vertical_resize(
+            previous,
+            previous,
+            partial,
+            target_origin,
+            528,
+        ));
+
+        // Stops retrying once height stops shrinking at target origin (min-height floor).
+        assert!(!should_retry_vertical_resize(
+            previous,
+            partial,
+            partial,
+            target_origin,
+            528,
+        ));
+
+        // Stops retrying once target height is reached.
+        let completed = IRect::new(1436, 551, 2070, 1079);
+        assert!(!should_retry_vertical_resize(
+            previous,
+            partial,
+            completed,
+            target_origin,
+            528,
+        ));
     }
 }

@@ -213,12 +213,16 @@ pub struct FrameActivity<'w, 's> {
     scrolling: Query<'w, 's, (), With<Scrolling>>,
     flash_messages: Query<'w, 's, (), With<FlashMessage>>,
     overview: Option<bevy::ecs::system::NonSend<'w, crate::overview::view::OverviewManager>>,
+    drag: Option<Res<'w, crate::ecs::drag::WindowDrag>>,
     pending_desktop_ops: Option<Res<'w, crate::ecs::desktop::PendingDesktopOps>>,
 }
 
 impl FrameActivity<'_, '_> {
     pub fn has_layout_motion(&self) -> bool {
-        !self.repositioning.is_empty() || !self.resizing.is_empty() || !self.scrolling.is_empty()
+        !self.repositioning.is_empty()
+            || !self.resizing.is_empty()
+            || !self.scrolling.is_empty()
+            || self.drag.as_ref().is_some_and(|drag| drag.edge_scrolling())
     }
 
     /// Returns `true` while any window is being moved, resized or scrolled, or

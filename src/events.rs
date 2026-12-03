@@ -173,7 +173,9 @@ pub enum Event {
     /// A single scroll wheel tick for vertical workspace switching (fires immediately).
     VerticalScrollTick { delta: f64 },
 
-    /// A mouse scroll has been detected.
+    /// A modifier-assisted scroll has been detected, normalized to the same
+    /// horizontal sign convention as [`Event::Swipe`] (positive = fingers left /
+    /// forward through the strip).
     Scroll { delta: f64 },
 
     /// Fingers have been placed on the touchpad.
@@ -264,6 +266,12 @@ pub enum Event {
     /// A structured state query has been issued by a client.
     StateQuery {
         kind: StateQueryKind,
+        respond_to: Reply,
+    },
+
+    /// A client wants ordered outcomes for a layout batch.
+    Apply {
+        ops: Vec<crate::types::windowset::LayoutOp>,
         respond_to: Reply,
     },
 

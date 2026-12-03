@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use bevy::ecs::entity::Entity;
+use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::observer::On;
 use bevy::ecs::query::Has;
@@ -12,7 +12,7 @@ use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{Level, info, instrument, warn};
 
 use crate::config::{Config, MissingWindowBehavior};
-use crate::ecs::layout::{LayoutStrip, PARKED_STRIP_SLIVER};
+use crate::ecs::layout::{Column, LayoutStrip, PARKED_STRIP_SLIVER, StackItem};
 use crate::ecs::params::{WindowCtx, Windows};
 use crate::ecs::state::{
     PaneruState, SavedColumn, SavedStackItem, SavedStrip, SavedWindow, SavedWorkspace,
@@ -141,6 +141,23 @@ pub(crate) enum PlannedStackItem {
     Tabs(Vec<Entity>),
 }
 
+impl PlannedStackItem {
+    fn contains(&self, entity: Entity) -> bool {
+        match self {
+            Self::Single(member) => *member == entity,
+            Self::Tabs(tabs) => tabs.contains(&entity),
+        }
+    }
+}
+
+enum WindowMatch {
+    Matched(Entity),
+    /// Already pulled into the plan when a sibling in the same live native tab
+    /// group matched an earlier saved entry.
+    AlreadyGrouped(Entity),
+    Unmatched,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlannedStrip {
     pub workspace_id: WorkspaceId,
@@ -161,6 +178,8 @@ pub(crate) struct RestorePlan {
 pub(crate) struct RestorePlanner<'a> {
     state: &'a PaneruState,
     saved_hard_keys: HashSet<WindowHardMatchKey>,
+    live_tab_groups: EntityHashMap<Vec<Entity>>,
+    trust_saved_tabs: bool,
 }
 
 impl<'a> RestorePlanner<'a> {
@@ -168,14 +187,35 @@ impl<'a> RestorePlanner<'a> {
         Self {
             state,
             saved_hard_keys: saved_hard_match_keys(state),
+            live_tab_groups: EntityHashMap::default(),
+            trust_saved_tabs: true,
         }
+    }
+
+    /// Configures live native-tab awareness.
+    ///
+    /// Any matched window belonging to `live_tab_groups` carries its entire
+    /// live tab group atomically (preserving active tab order). Setting
+    /// `trust_saved_tabs` to `false` (used for live display-setup restores)
+    /// prevents stale `SavedColumn::Tabs` / `SavedStackItem::Tabs` snapshots
+    /// from fusing windows that are no longer tabbed together in the live world.
+    pub(crate) fn with_live_tabs(
+        mut self,
+        live_tab_groups: EntityHashMap<Vec<Entity>>,
+        trust_saved_tabs: bool,
+    ) -> Self {
+        self.live_tab_groups = live_tab_groups;
+        self.trust_saved_tabs = trust_saved_tabs;
+        self
     }
 
     pub(crate) fn plan(&self, current: &[CurrentWindowIdentity]) -> RestorePlan {
         let mut plan = RestorePlan::default();
+        let mut expanded_siblings = EntityHashSet::default();
 
         for workspace in &self.state.workspaces {
-            let surviving_strips = self.plan_workspace(workspace, current, &mut plan);
+            let surviving_strips =
+                self.plan_workspace(workspace, current, &mut plan, &mut expanded_siblings);
             Self::record_active_virtual(workspace, &surviving_strips, &mut plan);
             plan.strips.extend(surviving_strips);
         }
@@ -188,6 +228,7 @@ impl<'a> RestorePlanner<'a> {
         workspace: &SavedWorkspace,
         current: &[CurrentWindowIdentity],
         plan: &mut RestorePlan,
+        expanded_siblings: &mut EntityHashSet,
     ) -> Vec<PlannedStrip> {
         // A window already on another Space stays there; unknown Space matches as before.
         let on_workspace = current
@@ -198,7 +239,9 @@ impl<'a> RestorePlanner<'a> {
         workspace
             .strips
             .iter()
-            .filter_map(|strip| self.plan_strip(workspace, strip, &on_workspace, plan))
+            .filter_map(|strip| {
+                self.plan_strip(workspace, strip, &on_workspace, plan, expanded_siblings)
+            })
             .collect()
     }
 
@@ -208,12 +251,12 @@ impl<'a> RestorePlanner<'a> {
         strip: &SavedStrip,
         current: &[CurrentWindowIdentity],
         plan: &mut RestorePlan,
+        expanded_siblings: &mut EntityHashSet,
     ) -> Option<PlannedStrip> {
-        let columns = strip
-            .columns
-            .iter()
-            .filter_map(|column| self.plan_column(column, current, plan))
-            .collect::<Vec<_>>();
+        let mut columns = Vec::new();
+        for column in &strip.columns {
+            self.plan_column(column, current, plan, expanded_siblings, &mut columns);
+        }
 
         (!columns.is_empty()).then_some(PlannedStrip {
             workspace_id: workspace.workspace_id,
@@ -228,34 +271,81 @@ impl<'a> RestorePlanner<'a> {
         column: &SavedColumn,
         current: &[CurrentWindowIdentity],
         plan: &mut RestorePlan,
-    ) -> Option<PlannedColumn> {
+        expanded_siblings: &mut EntityHashSet,
+        out: &mut Vec<PlannedColumn>,
+    ) {
         match column {
-            SavedColumn::Single(saved) => self
-                .match_window(saved, current, plan)
-                .map(PlannedColumn::Single),
-            SavedColumn::Fullscreen(saved) => self
-                .match_window(saved, current, plan)
-                .map(PlannedColumn::Fullscreen),
-            SavedColumn::Tabs(tabs) => compact_entities(
-                tabs.iter()
-                    .filter_map(|saved| self.match_window(saved, current, plan))
-                    .collect(),
-            ),
-            SavedColumn::Stack(items, active) => {
-                let mut active_entity = None;
-                let planned_items = items
+            SavedColumn::Single(saved) => {
+                self.push_live_group_column(saved, current, plan, expanded_siblings, out);
+            }
+            SavedColumn::Fullscreen(saved) => {
+                if let WindowMatch::Matched(entity) =
+                    self.match_window(saved, current, plan, expanded_siblings)
+                {
+                    let group = self.expand_tab_group(entity, plan, expanded_siblings);
+                    match group.as_slice() {
+                        [only] => out.push(PlannedColumn::Fullscreen(*only)),
+                        _ => out.push(PlannedColumn::Tabs(group)),
+                    }
+                }
+            }
+            SavedColumn::Tabs(tabs) if self.trust_saved_tabs => {
+                let entities = tabs
                     .iter()
-                    .filter_map(|item| {
-                        let (planned, matched_active) =
-                            self.plan_stack_item(item, active.as_ref(), current, plan);
-                        if matched_active.is_some() {
-                            active_entity = matched_active;
+                    .flat_map(|saved| {
+                        match self.match_window(saved, current, plan, expanded_siblings) {
+                            WindowMatch::Matched(entity) => {
+                                self.expand_tab_group(entity, plan, expanded_siblings)
+                            }
+                            WindowMatch::AlreadyGrouped(_) | WindowMatch::Unmatched => Vec::new(),
                         }
-                        planned
                     })
                     .collect();
-                compact_stack_items(planned_items, active_entity)
+                if let Some(planned) = compact_entities(entities) {
+                    out.push(planned);
+                }
             }
+            SavedColumn::Tabs(tabs) => {
+                for saved in tabs {
+                    self.push_live_group_column(saved, current, plan, expanded_siblings, out);
+                }
+            }
+            SavedColumn::Stack(items, active) => {
+                let mut active_entity = None;
+                let mut planned_items = Vec::new();
+                for item in items {
+                    if let Some(matched_active) = self.plan_stack_item(
+                        item,
+                        active.as_ref(),
+                        current,
+                        plan,
+                        expanded_siblings,
+                        &mut planned_items,
+                    ) {
+                        active_entity = Some(matched_active);
+                    }
+                }
+                if let Some(planned) = compact_stack_items(planned_items, active_entity) {
+                    out.push(planned);
+                }
+            }
+        }
+    }
+
+    fn push_live_group_column(
+        &self,
+        saved: &SavedWindow,
+        current: &[CurrentWindowIdentity],
+        plan: &mut RestorePlan,
+        expanded_siblings: &mut EntityHashSet,
+        out: &mut Vec<PlannedColumn>,
+    ) {
+        if let WindowMatch::Matched(entity) =
+            self.match_window(saved, current, plan, expanded_siblings)
+            && let Some(planned) =
+                compact_entities(self.expand_tab_group(entity, plan, expanded_siblings))
+        {
+            out.push(planned);
         }
     }
 
@@ -267,27 +357,109 @@ impl<'a> RestorePlanner<'a> {
         saved_active: Option<&SavedWindow>,
         current: &[CurrentWindowIdentity],
         plan: &mut RestorePlan,
-    ) -> (Option<PlannedStackItem>, Option<Entity>) {
+        expanded_siblings: &mut EntityHashSet,
+        out: &mut Vec<PlannedStackItem>,
+    ) -> Option<Entity> {
+        let mut matched_active = None;
         match item {
             SavedStackItem::Single(saved) => {
-                let entity = self.match_window(saved, current, plan);
-                let matched_active = entity.filter(|_| saved_active == Some(saved));
-                (entity.map(PlannedStackItem::Single), matched_active)
+                matched_active = self.push_live_group_stack_item(
+                    saved,
+                    saved_active,
+                    current,
+                    plan,
+                    expanded_siblings,
+                    out,
+                );
+            }
+            SavedStackItem::Tabs(tabs) if self.trust_saved_tabs => {
+                let mut entities = Vec::new();
+                for saved in tabs {
+                    match self.match_window(saved, current, plan, expanded_siblings) {
+                        WindowMatch::Matched(entity) => {
+                            if saved_active == Some(saved) {
+                                matched_active = Some(entity);
+                            }
+                            entities.extend(self.expand_tab_group(entity, plan, expanded_siblings));
+                        }
+                        WindowMatch::AlreadyGrouped(entity) => {
+                            if saved_active == Some(saved) && entities.contains(&entity) {
+                                matched_active = Some(entity);
+                            }
+                        }
+                        WindowMatch::Unmatched => {}
+                    }
+                }
+                if let Some(planned) = compact_stack_tabs(entities) {
+                    out.push(planned);
+                }
             }
             SavedStackItem::Tabs(tabs) => {
-                let mut matched_active = None;
-                let entities = tabs
-                    .iter()
-                    .filter_map(|saved| {
-                        let entity = self.match_window(saved, current, plan)?;
-                        if saved_active == Some(saved) {
-                            matched_active = Some(entity);
-                        }
-                        Some(entity)
-                    })
-                    .collect();
-                (compact_stack_tabs(entities), matched_active)
+                for saved in tabs {
+                    if let Some(active) = self.push_live_group_stack_item(
+                        saved,
+                        saved_active,
+                        current,
+                        plan,
+                        expanded_siblings,
+                        out,
+                    ) {
+                        matched_active = Some(active);
+                    }
+                }
             }
+        }
+        matched_active
+    }
+
+    fn push_live_group_stack_item(
+        &self,
+        saved: &SavedWindow,
+        saved_active: Option<&SavedWindow>,
+        current: &[CurrentWindowIdentity],
+        plan: &mut RestorePlan,
+        expanded_siblings: &mut EntityHashSet,
+        out: &mut Vec<PlannedStackItem>,
+    ) -> Option<Entity> {
+        match self.match_window(saved, current, plan, expanded_siblings) {
+            WindowMatch::Matched(entity) => {
+                let active = (saved_active == Some(saved)).then_some(entity);
+                if let Some(planned) =
+                    compact_stack_tabs(self.expand_tab_group(entity, plan, expanded_siblings))
+                {
+                    out.push(planned);
+                }
+                active
+            }
+            WindowMatch::AlreadyGrouped(entity) => (saved_active == Some(saved)
+                && out.iter().any(|planned| planned.contains(entity)))
+            .then_some(entity),
+            WindowMatch::Unmatched => None,
+        }
+    }
+
+    fn expand_tab_group(
+        &self,
+        matched: Entity,
+        plan: &mut RestorePlan,
+        expanded_siblings: &mut EntityHashSet,
+    ) -> Vec<Entity> {
+        let Some(group) = self.live_tab_groups.get(&matched) else {
+            return vec![matched];
+        };
+        let mut expanded = Vec::with_capacity(group.len());
+        for &member in group {
+            if member == matched {
+                expanded.push(member);
+            } else if plan.consumed_entities.insert(member) {
+                expanded_siblings.insert(member);
+                expanded.push(member);
+            }
+        }
+        if expanded.is_empty() {
+            vec![matched]
+        } else {
+            expanded
         }
     }
 
@@ -296,36 +468,49 @@ impl<'a> RestorePlanner<'a> {
         saved: &SavedWindow,
         current: &[CurrentWindowIdentity],
         plan: &mut RestorePlan,
-    ) -> Option<Entity> {
+        expanded_siblings: &mut EntityHashSet,
+    ) -> WindowMatch {
         if let Some(window) = current.iter().find(|window| {
             !plan.consumed_entities.contains(&window.entity)
                 && saved.hard_match(window.window_id, window.pid, &window.bundle_id)
         }) {
             plan.consumed_entities.insert(window.entity);
-            return Some(window.entity);
+            return WindowMatch::Matched(window.entity);
+        }
+
+        if let Some(window) = current.iter().find(|window| {
+            expanded_siblings.contains(&window.entity)
+                && saved.hard_match(window.window_id, window.pid, &window.bundle_id)
+        }) {
+            expanded_siblings.remove(&window.entity);
+            return WindowMatch::AlreadyGrouped(window.entity);
         }
 
         let fallback_matches = current
             .iter()
             .filter(|window| {
-                !plan.consumed_entities.contains(&window.entity)
+                (!plan.consumed_entities.contains(&window.entity)
+                    || expanded_siblings.contains(&window.entity))
                     && saved.fallback_match(window)
                     && !self.current_window_has_saved_hard_match(window)
             })
             .collect::<Vec<_>>();
 
         match fallback_matches.as_slice() {
+            [window] if expanded_siblings.remove(&window.entity) => {
+                WindowMatch::AlreadyGrouped(window.entity)
+            }
             [window] => {
                 plan.consumed_entities.insert(window.entity);
-                Some(window.entity)
+                WindowMatch::Matched(window.entity)
             }
             [] => {
                 plan.ignored_missing_windows += 1;
-                None
+                WindowMatch::Unmatched
             }
             _ => {
                 plan.skipped_ambiguous_matches += 1;
-                None
+                WindowMatch::Unmatched
             }
         }
     }
@@ -472,7 +657,8 @@ pub(super) fn restore_window_state(
             strip.window_iter().map(move |entity| (entity, id))
         })
         .collect::<HashMap<_, _>>();
-    let planner = RestorePlanner::new(restoration);
+    let live_tab_groups = collect_live_tab_groups(workspaces.iter().map(|(_, strip, _, _)| strip));
+    let planner = RestorePlanner::new(restoration).with_live_tabs(live_tab_groups, !cross_space);
     let current = current_window_identities(
         &ctx.windows,
         &apps,
@@ -775,12 +961,39 @@ fn apply_planned_columns(strip: &mut LayoutStrip, columns: &[PlannedColumn]) {
     }
 }
 
+fn collect_live_tab_groups<'a>(
+    strips: impl IntoIterator<Item = &'a LayoutStrip>,
+) -> EntityHashMap<Vec<Entity>> {
+    let mut groups = EntityHashMap::default();
+    let mut record = |tabs: &[Entity]| {
+        if tabs.len() > 1 {
+            let members = tabs.to_vec();
+            for &entity in tabs {
+                groups.insert(entity, members.clone());
+            }
+        }
+    };
+    for strip in strips {
+        for column in strip.columns() {
+            match column {
+                Column::Tabs(tabs) => record(tabs),
+                Column::Stack(items) => {
+                    for item in items {
+                        if let StackItem::Tabs(tabs) = item {
+                            record(tabs);
+                        }
+                    }
+                }
+                Column::Single(_) | Column::Fullscren(_) => {}
+            }
+        }
+    }
+    groups
+}
+
 fn append_tabs(strip: &mut LayoutStrip, entities: &[Entity]) -> Option<Entity> {
     let leader = *entities.first()?;
-    strip.append(leader);
-    for follower in &entities[1..] {
-        _ = strip.convert_to_tabs(leader, *follower);
-    }
+    strip.append_tab_group(entities);
     Some(leader)
 }
 

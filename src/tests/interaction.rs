@@ -483,9 +483,9 @@ fn swipe_frame_moves_only_by_finger_displacement() {
         .expect("active strip is scrolling");
     assert!(scroll.is_user_swiping);
     // The raw touchpad calibration makes 0.04 of a 1024px viewport at the
-    // default 0.35 sensitivity about 72px of direct finger movement.
+    // default 0.35 sensitivity 71.68px of direct finger movement.
     assert!(
-        (scroll.position - f64::from(initial_x) + 72.0).abs() < 0.1,
+        (scroll.position - f64::from(initial_x) + 71.68).abs() < 0.01,
         "expected about -72px from the finger, got {}px",
         scroll.position - f64::from(initial_x)
     );
@@ -1162,7 +1162,7 @@ fn test_scrolling_stop() {
     harness.run(vec![Event::MenuOpened { window_id: 0 }]);
     let world = harness.world();
     world.write_message::<Event>(Event::Swipe {
-        delta: 0.3,
+        delta: 0.025,
         fingers: 3,
         distance_cm: 0.0,
         elapsed_secs: Some(0.02),
@@ -1969,6 +1969,126 @@ fn test_regroup_stray_native_tabs_skips_os_queries_without_overlapping_columns()
 
     // Advance past the 1-second CLOSED_WINDOW_CHECK_FREQ timer.
     harness.advance(Duration::from_millis(1100));
+}
+
+/// Separate off-screen columns of the same app and width are clamped onto the
+/// same edge sliver; if one is absent from `windows_on_screen` (for example on
+/// another macOS Space after a cross-space setup restore), `regroup_stray_native_tabs`
+/// must not fold them into a fake native tab group.
+#[test]
+fn test_regroup_stray_native_tabs_ignores_offscreen_sliver_overlap() {
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    use crate::ecs::{Bounds, Position};
+    use crate::manager::{Origin, Size};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    for _ in 0..3 {
+        harness.app.update();
+    }
+
+    harness.mock_state.update_window(1, |window| {
+        window.visible = false;
+    });
+
+    let sliver = harness.app.world().resource::<Config>().sliver_width();
+    let right_sliver = Origin::new(TEST_DISPLAY_WIDTH - sliver, TEST_MENUBAR_HEIGHT);
+    let left_sliver = Origin::new(-TEST_WINDOW_WIDTH + sliver, TEST_MENUBAR_HEIGHT);
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+
+    for edge in [right_sliver, left_sliver] {
+        let world = harness.app.world_mut();
+        let w0 = find_window_entity(0, world);
+        let w1 = find_window_entity(1, world);
+        world.entity_mut(w0).insert((Position(edge), Bounds(size)));
+        world.entity_mut(w1).insert((Position(edge), Bounds(size)));
+
+        world
+            .run_system_once(crate::ecs::systems::regroup_stray_native_tabs)
+            .expect("the regrouping system runs");
+
+        let mut strips = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+        let strip = strips.single(world).expect("one active strip");
+        assert_eq!(
+            strip.len(),
+            2,
+            "off-screen sliver overlap at {edge:?} must not merge unrelated windows"
+        );
+        assert!(!strip.tabbed(w0));
+        assert!(!strip.tabbed(w1));
+    }
+}
+
+/// While a `SessionRestore` grace period is active, scheduled
+/// `regroup_stray_native_tabs` must wait before folding overlapping windows.
+#[test]
+fn test_regroup_stray_native_tabs_skips_during_session_restore() {
+    use std::time::Duration;
+
+    use crate::ecs::restore::SessionRestore;
+    use crate::ecs::state::PaneruState;
+    use crate::ecs::{Bounds, Position};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_millis(100));
+
+    harness.mock_state.update_window(1, |window| {
+        window.visible = false;
+    });
+
+    let world = harness.app.world_mut();
+    let leader = find_window_entity(0, world);
+    let background = find_window_entity(1, world);
+    let position = world.get::<Position>(leader).expect("a position").clone();
+    assert_eq!(
+        world.get::<Bounds>(leader).map(|b| b.0),
+        world.get::<Bounds>(background).map(|b| b.0),
+        "test windows share bounds before overlapping"
+    );
+    // Avoid touching `Bounds`, which would trigger `position_layout_windows` to
+    // re-place column 1 next to column 0 before the periodic timer fires.
+    world.entity_mut(background).insert(position.clone());
+    world.insert_resource(SessionRestore::for_setup(
+        PaneruState {
+            version: 3,
+            timestamp: 0,
+            active_display_id: None,
+            displays: Vec::new(),
+            workspaces: Vec::new(),
+        },
+        Duration::from_secs(3),
+    ));
+
+    // Advance past the 1-second CLOSED_WINDOW_CHECK_FREQ timer while SessionRestore is active.
+    harness.advance(Duration::from_millis(1200));
+    {
+        let world = harness.app.world_mut();
+        assert_eq!(
+            world.get::<Position>(background).map(|p| p.0),
+            Some(position.0),
+            "windows must still overlap so suppression is actually exercised"
+        );
+        let mut strips = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+        let strip = strips.single(world).expect("one active strip");
+        assert_eq!(
+            strip.len(),
+            2,
+            "regroup_stray_native_tabs must stay suppressed during SessionRestore"
+        );
+    }
+
+    // Once SessionRestore finishes, the next periodic check folds the genuine on-screen stray tab.
+    harness.advance(Duration::from_secs(3));
+    let world = harness.app.world_mut();
+    let mut strips = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+    let strip = strips.single(world).expect("one active strip");
+    assert_eq!(
+        strip.len(),
+        1,
+        "after SessionRestore ends, on-screen stray tab should be folded"
+    );
+    assert!(strip.tabbed(leader));
+    assert!(strip.tabbed(background));
 }
 
 /// An app with native tabs answers "which window is focused?" with whichever
@@ -5621,7 +5741,7 @@ fn swipe_ignores_stale_entity_at_strip_end() {
 }
 
 #[test]
-fn swipe_clamps_to_second_live_column_with_stale_leading_or_second_entry() {
+fn swipe_uses_second_live_column_as_the_right_bound_with_stale_leading_or_second_entry() {
     use crate::ecs::LayoutPosition;
 
     for insert_index in [0usize, 1] {
@@ -5670,16 +5790,16 @@ fn swipe_clamps_to_second_live_column_with_stale_leading_or_second_entry() {
         harness.advance(Duration::from_millis(20));
 
         let world = harness.world();
-        let strip_x = world
-            .query_filtered::<&Position, With<ActiveWorkspaceMarker>>()
+        let (_, right) = world
+            .query_filtered::<&crate::ecs::Scrolling, With<ActiveWorkspaceMarker>>()
             .single(world)
-            .expect("active strip")
-            .0
-            .x;
-        let expected = TEST_DISPLAY_WIDTH - second_live_x;
-        assert_eq!(
-            strip_x, expected,
-            "stale entity at index {insert_index} must clamp continuous swipe to the second live column"
+            .expect("active scroll")
+            .ends
+            .expect("layout bounds");
+        let expected = f64::from(TEST_DISPLAY_WIDTH - second_live_x);
+        assert!(
+            (right - expected).abs() < f64::EPSILON,
+            "stale entity at index {insert_index} must leave the bound at the second live column"
         );
     }
 }
@@ -5739,16 +5859,15 @@ fn swipe_non_continuous_ignores_stale_entity_at_strip_end() {
     harness.advance(Duration::from_millis(20));
 
     let world = harness.world();
-    let strip_x = world
-        .query_filtered::<&Position, With<ActiveWorkspaceMarker>>()
+    let (left, _) = world
+        .query_filtered::<&crate::ecs::Scrolling, With<ActiveWorkspaceMarker>>()
         .single(world)
-        .expect("active strip")
-        .0
-        .x;
-    assert_eq!(
-        strip_x,
-        TEST_DISPLAY_WIDTH - total_live_width,
-        "non-continuous swipe must clamp to the last live column width past a trailing stale entry"
+        .expect("active scroll")
+        .ends
+        .expect("layout bounds");
+    assert!(
+        (left - f64::from(TEST_DISPLAY_WIDTH - total_live_width)).abs() < f64::EPSILON,
+        "non-continuous swipe must use the last live column width past a trailing stale entry"
     );
 }
 
@@ -5816,7 +5935,7 @@ fn swipe_prefers_active_tab_over_narrower_parked_tab() {
     harness.advance(Duration::from_millis(20));
 
     // Simulate macOS undershooting a parked off-screen tab's width.
-    // `UpdateSet::Input` clamps using `clamp_viewport_offset` before
+    // `UpdateSet::Input` computes the strip bounds before
     // `UpdateSet::Layout` reconciles sizes in this frame.
     {
         let world = harness.world();
@@ -5835,15 +5954,14 @@ fn swipe_prefers_active_tab_over_narrower_parked_tab() {
     harness.app.update();
 
     let world = harness.world();
-    let strip_x = world
-        .query_filtered::<&Position, With<ActiveWorkspaceMarker>>()
+    let (left, _) = world
+        .query_filtered::<&crate::ecs::Scrolling, With<ActiveWorkspaceMarker>>()
         .single(world)
-        .expect("active strip")
-        .0
-        .x;
-    assert_eq!(
-        strip_x,
-        TEST_DISPLAY_WIDTH - expected_total_width,
+        .expect("active scroll")
+        .ends
+        .expect("layout bounds");
+    assert!(
+        (left - f64::from(TEST_DISPLAY_WIDTH - expected_total_width)).abs() < f64::EPSILON,
         "tabbed column scroll bounds must prefer the active tab over a narrower parked tab"
     );
 }
@@ -5905,15 +6023,14 @@ fn swipe_falls_back_past_stale_stack_top() {
     harness.advance(Duration::from_millis(20));
 
     let world = harness.world();
-    let strip_x = world
-        .query_filtered::<&Position, With<ActiveWorkspaceMarker>>()
+    let (left, _) = world
+        .query_filtered::<&crate::ecs::Scrolling, With<ActiveWorkspaceMarker>>()
         .single(world)
-        .expect("active strip")
-        .0
-        .x;
-    assert_eq!(
-        strip_x,
-        TEST_DISPLAY_WIDTH - expected_total_width,
+        .expect("active scroll")
+        .ends
+        .expect("layout bounds");
+    assert!(
+        (left - f64::from(TEST_DISPLAY_WIDTH - expected_total_width)).abs() < f64::EPSILON,
         "stack with a stale top entry must fall back to its surviving member for scroll bounds"
     );
 }
@@ -6266,4 +6383,338 @@ fn test_snap_keeps_strip_height_for_shorter_window() {
         top,
         "sibling column must remain aligned at top={top}"
     );
+}
+
+#[test]
+fn a_trackpad_pull_stretches_past_the_edge_and_springs_back_on_lift() {
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            continuous_swipe: Some(false),
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+    let x = |harness: &mut TestHarness| harness.world().get::<Position>(strip).expect("strip").x;
+    assert_eq!(x(&mut harness), 0);
+
+    harness.world().write_message(Event::TouchpadDown);
+    let mut positions = Vec::new();
+    for _ in 0..8 {
+        harness.world().write_message(Event::Swipe {
+            delta: -0.025,
+            fingers: 3,
+            distance_cm: 0.0,
+            elapsed_secs: Some(0.02),
+        });
+        harness.advance(Duration::from_millis(20));
+        positions.push(x(&mut harness));
+    }
+    assert!(
+        positions[0] > 0 && positions[7] > positions[0],
+        "{positions:?}"
+    );
+    assert!(
+        positions[7] - positions[6] < positions[1] - positions[0],
+        "{positions:?}"
+    );
+
+    harness.advance(Duration::from_millis(150));
+    assert_eq!(x(&mut harness), positions[7]);
+
+    harness.world().write_message(Event::TouchpadUp);
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(x(&mut harness), 0);
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_fast_single_frame_flick_into_the_edge_is_capped_and_springs_back() {
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            continuous_swipe: Some(false),
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+    let x = |harness: &mut TestHarness| harness.world().get::<Position>(strip).expect("strip").x;
+    assert_eq!(x(&mut harness), 0);
+
+    // Swipe + TouchpadUp in the same frame creates a high-speed release on
+    // frame 1; bounds must already be populated so MAX_SPEED_PAST_END caps it.
+    harness.world().write_message(Event::Swipe {
+        delta: -0.05,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.004),
+    });
+    harness.world().write_message(Event::TouchpadUp);
+
+    let mut peak = 0;
+    for _ in 0..50 {
+        harness.advance(Duration::from_millis(20));
+        peak = peak.max(x(&mut harness));
+    }
+    assert!(
+        peak > 0 && peak < 160,
+        "single-frame edge flick should bounce moderately under MAX_SPEED_PAST_END, peaked at {peak}px"
+    );
+    assert_eq!(x(&mut harness), 0);
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none()
+    );
+}
+
+#[test]
+fn auto_center_snap_force_never_stretches_past_non_continuous_bounds() {
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            continuous_swipe: Some(false),
+            auto_center: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    // 2 × 400px on 1024px gives scroll bounds [0, 224], while window 0's
+    // centered target (+312) lies outside the right bound (224).
+    let right_bound = TEST_DISPLAY_WIDTH - 2 * TEST_WINDOW_WIDTH;
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+    let x = |harness: &mut TestHarness| harness.world().get::<Position>(strip).expect("strip").x;
+
+    // Move inside [0, 224] closer to window 0's center (+312) than window 1's (-88),
+    // so apply_snap_force pulls toward +312 while inside the scroll bounds.
+    harness.world().write_message(Event::TouchpadDown);
+    harness.world().write_message(Event::Swipe {
+        delta: 0.08,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.1),
+    });
+    harness.advance(Duration::from_millis(20));
+    assert!(
+        (120..=right_bound).contains(&x(&mut harness)),
+        "strip should start inside bounds on window 0's side of the midpoint, got {}",
+        x(&mut harness)
+    );
+    harness.world().write_message(Event::Swipe {
+        delta: -0.002,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.05),
+    });
+    harness.world().write_message(Event::TouchpadUp);
+
+    let mut max_x = i32::MIN;
+    for _ in 0..40 {
+        harness.advance(Duration::from_millis(20));
+        max_x = max_x.max(x(&mut harness));
+    }
+    assert!(
+        max_x <= right_bound,
+        "auto_center snap force must not rubber-band past right_bound={right_bound}, reached {max_x}"
+    );
+}
+
+#[test]
+fn stretched_swipe_recovers_on_timeout_and_programmatic_reposition() {
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            continuous_swipe: Some(false),
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+    let x = |harness: &mut TestHarness| harness.world().get::<Position>(strip).expect("strip").x;
+
+    // 1. Lost TouchpadUp recovers once STRETCHED_GESTURE_TIMEOUT (2s) elapses.
+    harness.world().write_message(Event::TouchpadDown);
+    harness.world().write_message(Event::Swipe {
+        delta: -0.05,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.02),
+    });
+    harness.advance(Duration::from_millis(20));
+    assert!(x(&mut harness) > 0, "strip should be stretched");
+
+    harness.advance(Duration::from_millis(2100));
+    assert_eq!(x(&mut harness), 0, "timeout must restore the resting bound");
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none()
+    );
+
+    // 2. A programmatic strip command (Snap) stops an active stretch immediately.
+    harness.world().write_message(Event::TouchpadDown);
+    harness.world().write_message(Event::Swipe {
+        delta: -0.05,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.02),
+    });
+    harness.advance(Duration::from_millis(20));
+    assert!(x(&mut harness) > 0, "strip should be stretched again");
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Snap),
+    });
+    harness.advance(Duration::from_millis(400));
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none(),
+        "programmatic RepositionMarker must cancel active Scrolling"
+    );
+    assert_eq!(x(&mut harness), 0);
+}
+
+#[test]
+fn stretched_swipe_interrupted_by_workspace_switch_restores_bound_on_return() {
+    let config = Config::try_from(
+        "default_workspaces = 2\n[options]\nswipe_gesture_fingers = 3\ncontinuous_swipe = false\nauto_center = false\n",
+    )
+    .expect("valid config");
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+    let x = |harness: &mut TestHarness| harness.world().get::<Position>(strip).expect("strip").x;
+
+    harness.world().write_message(Event::TouchpadDown);
+    harness.world().write_message(Event::Swipe {
+        delta: -0.05,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.02),
+    });
+    harness.advance(Duration::from_millis(20));
+    assert!(x(&mut harness) > 0, "strip should be stretched");
+
+    // Switch away to workspace 2 while still stretched, then switch back.
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::VirtualNumber(1)),
+    });
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none()
+    );
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::VirtualNumber(0)),
+    });
+    harness.advance(Duration::from_millis(300));
+    assert_eq!(
+        x(&mut harness),
+        0,
+        "returning to the workspace must restore the resting bound, not the stretched offset"
+    );
+}
+
+#[test]
+fn modifier_scroll_and_swipe_move_strip_in_the_same_direction() {
+    use crate::config::swipe::SwipeGestureDirection;
+
+    for direction in [
+        SwipeGestureDirection::Natural,
+        SwipeGestureDirection::Reversed,
+    ] {
+        let make_harness = || {
+            let config: Config = (
+                MainOptions {
+                    swipe_gesture_fingers: Some(3),
+                    swipe_gesture_direction: Some(direction.clone()),
+                    continuous_swipe: Some(true),
+                    auto_center: Some(false),
+                    ..Default::default()
+                },
+                vec![],
+            )
+                .into();
+            let mut harness = TestHarness::new().with_config(config).with_windows(3);
+            harness.advance(Duration::from_millis(100));
+            harness
+        };
+
+        let mut swipe_harness = make_harness();
+        let swipe_strip = active_strip_entity(swipe_harness.world());
+        let swipe_start = swipe_harness
+            .world()
+            .get::<Position>(swipe_strip)
+            .expect("strip")
+            .x;
+        swipe_harness.world().write_message(Event::TouchpadDown);
+        swipe_harness.world().write_message(Event::Swipe {
+            delta: 0.05,
+            fingers: 3,
+            distance_cm: 0.0,
+            elapsed_secs: Some(0.02),
+        });
+        swipe_harness.advance(Duration::from_millis(20));
+        let swipe_dx = swipe_harness
+            .world()
+            .get::<Position>(swipe_strip)
+            .expect("strip")
+            .x
+            - swipe_start;
+
+        let mut scroll_harness = make_harness();
+        let scroll_strip = active_strip_entity(scroll_harness.world());
+        let scroll_start = scroll_harness
+            .world()
+            .get::<Position>(scroll_strip)
+            .expect("strip")
+            .x;
+        scroll_harness
+            .world()
+            .write_message(Event::Scroll { delta: 5.0 });
+        scroll_harness.advance(Duration::from_millis(20));
+        let scroll_dx = scroll_harness
+            .world()
+            .get::<Position>(scroll_strip)
+            .expect("strip")
+            .x
+            - scroll_start;
+
+        assert_ne!(swipe_dx, 0, "swipe should move strip ({direction:?})");
+        assert_ne!(scroll_dx, 0, "scroll should move strip ({direction:?})");
+        assert_eq!(
+            swipe_dx.signum(),
+            scroll_dx.signum(),
+            "direction={direction:?}: swipe moved by {swipe_dx}px while scroll moved by {scroll_dx}px"
+        );
+    }
 }

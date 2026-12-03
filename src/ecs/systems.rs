@@ -26,7 +26,7 @@ use super::{
 use crate::commands::Command;
 use crate::config::{Config, decorations::BorderRadiusOption};
 use crate::ecs::display::FloatingLayer;
-use crate::ecs::layout::{Column, LayoutStrip, StackItem};
+use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, StackItem};
 use crate::ecs::params::{ActiveDisplay, FrameActivity, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
@@ -1843,50 +1843,51 @@ impl ColumnTopCandidate {
     }
 }
 
-/// Folds a background native tab that ended up in a column of its own back into
-/// the column of the tab that is actually showing.
-///
-/// [`detect_tabbed_windows`] catches this when the tab window is created, but
-/// only when the app has already stopped showing the sibling by then. Ghostty
-/// does not always oblige, and the leftover column is a slot in the strip that
-/// can never show anything: focus lands in it, the strip scrolls to it, and
-/// there is nothing there.
-///
-/// Deliberately narrow. Two managed windows of one app share a frame exactly
-/// only when they share a column, which is what this is repairing, and
-/// [`app_shows_window`] is what tells a background tab from a window the user
-/// can see.
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn regroup_stray_native_tabs(
-    windows: SettledWindows,
-    apps: Query<&Application>,
-    mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
-    window_manager: Res<WindowManager>,
-    mission_control: Res<MissionControlActive>,
-    mut last_snapshot: Local<Vec<ColumnTopCandidate>>,
-    mut commands: Commands,
-) {
-    if mission_control.0 {
-        return;
-    }
-    let Some(mut strip) = workspaces
-        .iter_mut()
-        .find_map(|(strip, active)| active.then_some(strip))
-    else {
-        return;
-    };
+/// Whether a window frame sits clamped on an off-screen display sliver or the
+/// bottom parked row, where unrelated same-size columns collide intentionally.
+fn is_offscreen_sliver(
+    position: Origin,
+    bounds: Size,
+    h_pad: i32,
+    viewport: IRect,
+    config: &Config,
+) -> bool {
+    let sliver = config.sliver_width();
+    let (_, pad_right, _, pad_left) = config.edge_padding();
+    let right_sliver_x = viewport.max.x - sliver + pad_right - h_pad;
+    let left_sliver_max_x = viewport.min.x + sliver - pad_left + h_pad;
+    let park_row = viewport.max.y - PARKED_STRIP_SLIVER;
+    position.x >= right_sliver_x - 1
+        || position.x + bounds.x <= left_sliver_max_x + 1
+        || position.y >= park_row - 1
+}
 
+fn collect_onscreen_column_tops(
+    strip: &LayoutStrip,
+    windows: &SettledWindows,
+    viewport: IRect,
+    config: &Config,
+) -> Vec<ColumnTopCandidate> {
     // Column tops only: a window sharing a column is already grouped, and
     // stacked siblings never share a frame. Only a column of its own can be a
     // stray: pulling a window out of a stack or an existing tab group would
     // break a grouping the user set up.
-    let candidates = strip
+    strip
         .columns()
         .filter_map(|column| {
             let is_single = matches!(column, Column::Single(_));
             let entity = column.top()?;
             let (_, window, Position(position), Bounds(bounds), child) =
                 windows.get(entity).ok()?;
+            if is_offscreen_sliver(
+                *position,
+                *bounds,
+                window.horizontal_padding(),
+                viewport,
+                config,
+            ) {
+                return None;
+            }
             Some(ColumnTopCandidate {
                 entity,
                 window_id: window.id(),
@@ -1896,7 +1897,56 @@ pub(crate) fn regroup_stray_native_tabs(
                 is_single,
             })
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// Folds a background native tab that ended up in a column of its own back into
+/// the column of the tab that is actually showing.
+///
+/// [`detect_tabbed_windows`] catches this when the tab window is created, but
+/// only when the app has already stopped showing the sibling by then. Ghostty
+/// does not always oblige, and the leftover column is a slot in the strip that
+/// can never show anything: focus lands in it, the strip scrolls to it, and
+/// there is nothing there.
+///
+/// Deliberately narrow. Two on-screen managed windows of one app share a frame
+/// exactly only when they share a column (off-screen slivers are skipped
+/// because unrelated columns of equal size pile onto the same edge sliver), and
+/// [`app_shows_window`] is what tells a background tab from a window the user
+/// can see.
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub(crate) fn regroup_stray_native_tabs(
+    windows: SettledWindows,
+    apps: Query<&Application>,
+    mut workspaces: Query<(
+        &mut LayoutStrip,
+        Option<&ChildOf>,
+        Has<ActiveWorkspaceMarker>,
+    )>,
+    displays: DisplayViewports,
+    config: Res<Config>,
+    window_manager: Res<WindowManager>,
+    mission_control: Res<MissionControlActive>,
+    mut last_snapshot: Local<Vec<ColumnTopCandidate>>,
+    mut commands: Commands,
+) {
+    if mission_control.0 {
+        return;
+    }
+    let Some((mut strip, parent)) = workspaces
+        .iter_mut()
+        .find_map(|(strip, parent, active)| active.then_some((strip, parent)))
+    else {
+        return;
+    };
+    let Some(viewport) = parent
+        .and_then(|parent| displays.get(parent.parent()).ok())
+        .map(|(display, dock)| display.actual_display_bounds(dock, &config))
+    else {
+        return;
+    };
+
+    let candidates = collect_onscreen_column_tops(&strip, &windows, viewport, &config);
 
     if *last_snapshot == candidates {
         return;

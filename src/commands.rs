@@ -67,9 +67,17 @@ type StripsWithVisibility<'w, 's> = Query<
     ),
 >;
 
-/// Current position and any pending reposition target for each `LayoutStrip`.
-type StripPositions<'w, 's> =
-    Query<'w, 's, (&'static Position, Option<&'static RepositionMarker>), With<LayoutStrip>>;
+/// Current position, any pending reposition target, and scroll state for each `LayoutStrip`.
+type StripPositions<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Position,
+        Option<&'static RepositionMarker>,
+        Option<&'static Scrolling>,
+    ),
+    With<LayoutStrip>,
+>;
 
 #[derive(SystemParam)]
 struct PagingFocusParams<'w, 's> {
@@ -88,7 +96,7 @@ fn strip_target_y(strip_entity: Entity, strips: &StripPositions) -> Option<i32> 
     strips
         .get(strip_entity)
         .ok()
-        .map(|(position, moving)| moving.map_or(position.0.y, |RepositionMarker(to)| to.y))
+        .map(|(position, moving, _)| moving.map_or(position.0.y, |RepositionMarker(to)| to.y))
 }
 
 pub fn register_commands(app: &mut bevy::app::App) {
@@ -106,12 +114,14 @@ pub fn register_commands(app: &mut bevy::app::App) {
                 .run_if(resource_changed::<crate::menubar::MenuBarVisibility>),
         );
     // Registered here (not with the Lua systems) and in every build: an IPC
-    // client's `Request::WindowSetApply` needs no embedded interpreter, and the
-    // mock harness exercises it without one.
+    // client's `Request::WindowSetApply` / `Request::Apply` needs no embedded
+    // interpreter, and the mock harness exercises it without one.
     app.add_message::<crate::ecs::layout_ops::LayoutOpsProcessed>();
     app.add_systems(
         PreUpdate,
-        crate::ecs::layout_ops::apply_layout_ops.in_set(crate::ecs::PreUpdateSet::Dispatch),
+        crate::ecs::layout_ops::apply_layout_ops
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .run_if(on_message::<Event>),
     );
 
     query::register_query_commands(app);
@@ -190,9 +200,18 @@ fn cancel_resize_intent(
     }
     let focused_id = focused.single().ok().map(|window| window.id());
     let mut interrupted = false;
+    let layout_ops_interrupt = |ops: &[crate::types::windowset::LayoutOp]| {
+        ops.iter().any(|op| {
+            !matches!(
+                op,
+                crate::types::windowset::LayoutOp::SetWidth { window, .. }
+                    if Some(*window) == focused_id
+            )
+        })
+    };
     for event in messages.read() {
-        if let Event::Command { command } = event {
-            interrupted |= match command {
+        interrupted |= match event {
+            Event::Command { command } => match command {
                 Command::Window(
                     Operation::Resize(_)
                     | Operation::ResizeStep(_)
@@ -203,16 +222,12 @@ fn cancel_resize_intent(
                 )
                 | Command::PrintState
                 | Command::Lua(_) => false,
-                Command::Layout(ops) => ops.iter().any(|op| {
-                    !matches!(
-                        op,
-                        crate::types::windowset::LayoutOp::SetWidth { window, .. }
-                            if Some(*window) == focused_id
-                    )
-                }),
+                Command::Layout(ops) => layout_ops_interrupt(ops),
                 _ => true,
-            };
-        }
+            },
+            Event::Apply { ops, .. } => layout_ops_interrupt(ops),
+            _ => false,
+        };
     }
     let mouse_resize = config.mouse_resize_modifier();
     for InputEvent(event) in inputs.read() {
@@ -1925,6 +1940,16 @@ fn snap_strip_position(
 ) -> Option<Origin> {
     let layout_position = windows.layout_position(entity)?;
     let mut frame = windows.moving_frame(entity)?;
+    let strip_entity = active_display.active_strip_entity();
+    // If the strip is currently rubber-band stretched past a bound, snap from
+    // its resting bound rather than freezing the temporary stretch offset.
+    if let Ok((_, None, Some(scroll))) = strips.get(strip_entity)
+        && let Some(end) = scroll.past_end()
+    {
+        let width = frame.width();
+        frame.min.x = layout_position.0.x + round_px(end);
+        frame.max.x = frame.min.x + width;
+    }
 
     let display_bounds = active_display.actual_bounds(config);
 
@@ -1935,7 +1960,7 @@ fn snap_strip_position(
     let mut strip_position = frame.min - layout_position.0;
     // Snapping is horizontal only. Keep the strip's target y so snapping a
     // shorter or vertically displaced window does not move the strip vertically.
-    if let Some(target_y) = strip_target_y(active_display.active_strip_entity(), strips) {
+    if let Some(target_y) = strip_target_y(strip_entity, strips) {
         strip_position.y = target_y;
     }
     Some(strip_position)
@@ -1976,7 +2001,7 @@ fn reveal_clipped_page(
     ) else {
         return false;
     };
-    let Ok((position, reposition)) = paging
+    let Ok((position, reposition, _)) = paging
         .strip_positions
         .get(active_display.active_strip_entity())
     else {

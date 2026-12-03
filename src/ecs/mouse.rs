@@ -633,6 +633,95 @@ impl WarpDesk {
     }
 }
 
+fn select_horizontal_warp_target<'a>(
+    current_display: &Display,
+    pointer_y: i32,
+    on_left_edge: bool,
+    warp_direction: i16,
+    desk: Option<&WarpDesk>,
+    displays: impl IntoIterator<Item = &'a Display>,
+    config: &Config,
+) -> Option<(&'a Display, i32)> {
+    let current_bounds = current_display.bounds();
+    if pointer_y < current_bounds.min.y || pointer_y > current_bounds.max.y {
+        return None;
+    }
+    if desk.is_some_and(|desk| desk.is_lowest(current_display)) {
+        return None;
+    }
+    let warp_to = displays
+        .into_iter()
+        .filter(|display| desk.is_none_or(|desk| !desk.is_lowest(display)))
+        .filter(|display| {
+            let above = display.bounds().min.y < current_bounds.min.y;
+            let below = display.bounds().min.y > current_bounds.min.y;
+            if on_left_edge {
+                if warp_direction > 0 { below } else { above }
+            } else if warp_direction > 0 {
+                above
+            } else {
+                below
+            }
+        })
+        .min_by_key(|display| (display.bounds().min.y - current_bounds.min.y).abs())?;
+    let target = warp_to.bounds();
+    // Preserve relative Y offset from the source display's top so vertical
+    // motion feels continuous (matches macOS's behavior for side-by-side
+    // displays). Apply the configured offset signed by warp direction:
+    // positive offset pushes the cursor lower when warping downward, and
+    // raises it when warping upward — matching the user's physical desk
+    // arrangement (e.g. monitor sitting below the laptop).
+    // If the equivalent position falls outside the target's Y range (e.g. a
+    // tall portrait monitor's bottom region maps off a shorter laptop's
+    // bottom), skip the warp — matches macOS native side-by-side behavior
+    // where the cursor can only cross at Y values where both displays exist.
+    let relative_y = pointer_y - current_bounds.min.y;
+    let direction_sign = if target.min.y > current_bounds.min.y {
+        1
+    } else {
+        -1
+    };
+    let signed_offset = config.horizontal_mouse_warp_offset() * direction_sign;
+    let target_y = target.min.y + relative_y + signed_offset;
+    (target_y >= target.min.y && target_y < target.max.y).then_some((warp_to, target_y))
+}
+
+/// True when `horizontal_mouse_warp` connects `current_display`'s left or right
+/// edge at `pointer_y` to another display, making that edge a virtual crossing
+/// seam rather than an outer edge.
+pub(super) fn has_horizontal_warp_neighbor<'a>(
+    current_display: &Display,
+    pointer_y: i32,
+    on_left_edge: bool,
+    displays: impl IntoIterator<Item = &'a Display>,
+    config: &Config,
+) -> bool {
+    let Some(warp_direction) = config.horizontal_mouse_warp() else {
+        return false;
+    };
+    let all: Vec<&'a Display> = displays.into_iter().collect();
+    if all.len() < 2 {
+        return false;
+    }
+    let desk = config
+        .horizontal_mouse_warp_lowest_below()
+        .then(|| {
+            let frames: Vec<IRect> = all.iter().map(|display| display.frame()).collect();
+            WarpDesk::new(&frames, warp_direction)
+        })
+        .flatten();
+    select_horizontal_warp_target(
+        current_display,
+        pointer_y,
+        on_left_edge,
+        warp_direction,
+        desk.as_ref(),
+        all,
+        config,
+    )
+    .is_some()
+}
+
 fn horizontal_warp_mouse_trigger(
     mut messages: MessageReader<InputEvent>,
     displays: Query<&Display>,
@@ -712,22 +801,15 @@ fn horizontal_warp_mouse_trigger(
             continue;
         }
 
-        let Some(warp_to) = displays
-            .iter()
-            .filter(|display| desk.is_none_or(|desk| !desk.is_lowest(display)))
-            .filter(|display| {
-                let above = display.bounds().min.y < current_display.bounds().min.y;
-                let below = display.bounds().min.y > current_display.bounds().min.y;
-                if on_left_edge {
-                    if warp_direction > 0 { below } else { above }
-                } else if warp_direction > 0 {
-                    above
-                } else {
-                    below
-                }
-            })
-            .min_by_key(|display| (display.bounds().min.y - current_display.bounds().min.y).abs())
-        else {
+        let Some((warp_to, target_y)) = select_horizontal_warp_target(
+            current_display,
+            point.y,
+            on_left_edge,
+            warp_direction,
+            desk,
+            displays.iter(),
+            &config,
+        ) else {
             continue;
         };
         let target = warp_to.bounds();
@@ -748,28 +830,6 @@ fn horizontal_warp_mouse_trigger(
             // the left edge of the target.
             (target.min.x + LANDING_INSET + carry).clamp(target.min.x + 1, target.max.x - 1)
         };
-
-        // Preserve relative Y offset from the source display's top so vertical
-        // motion feels continuous (matches macOS's behavior for side-by-side
-        // displays). Apply the configured offset signed by warp direction:
-        // positive offset pushes the cursor lower when warping downward, and
-        // raises it when warping upward — matching the user's physical desk
-        // arrangement (e.g. monitor sitting below the laptop).
-        // If the equivalent position falls outside the target's Y range (e.g. a
-        // tall portrait monitor's bottom region maps off a shorter laptop's
-        // bottom), skip the warp — matches macOS native side-by-side behavior
-        // where the cursor can only cross at Y values where both displays exist.
-        let relative_y = point.y - current_display.bounds().min.y;
-        let direction_sign = if target.min.y > current_display.bounds().min.y {
-            1
-        } else {
-            -1
-        };
-        let signed_offset = config.horizontal_mouse_warp_offset() * direction_sign;
-        let target_y = target.min.y + relative_y + signed_offset;
-        if target_y < target.min.y || target_y >= target.max.y {
-            continue;
-        }
 
         let landing = Origin::new(target_x, target_y);
         window_manager.warp_mouse(landing);

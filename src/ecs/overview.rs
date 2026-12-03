@@ -319,6 +319,7 @@ type WindowQuery<'w, 's> = Query<
 struct Scene<'w, 's> {
     displays: Query<'w, 's, (Entity, &'static Display, Option<&'static DockPosition>)>,
     strips: StripQuery<'w, 's>,
+    scrolling: Query<'w, 's, (Entity, &'static Scrolling)>,
     windows: WindowQuery<'w, 's>,
     config: Res<'w, Config>,
     window_manager: Res<'w, WindowManager>,
@@ -345,7 +346,7 @@ fn overview_handler(
                 command: Command::Overview,
             } => match *phase {
                 OverviewPhase::Closed => {
-                    if let Some(entries) = open_displays(&mut manager, &scene) {
+                    if let Some(entries) = open_displays(&mut manager, &scene, &mut commands) {
                         let active = session.activate(
                             &mut phase,
                             OverviewPhase::Opening,
@@ -392,7 +393,7 @@ fn overview_handler(
                     if *delta <= 0.0 {
                         continue;
                     }
-                    let Some(entries) = open_displays(&mut manager, &scene) else {
+                    let Some(entries) = open_displays(&mut manager, &scene, &mut commands) else {
                         continue;
                     };
                     session.activate(
@@ -468,7 +469,7 @@ fn overview_handler(
             Event::OverviewTouchDown if *phase == OverviewPhase::Closed => {
                 // Build now, at progress 0 (identical to the real screen), so
                 // the first movement only has to move layers.
-                if let Some(entries) = open_displays(&mut manager, &scene) {
+                if let Some(entries) = open_displays(&mut manager, &scene, &mut commands) {
                     session.activate(
                         &mut phase,
                         OverviewPhase::Scrubbing,
@@ -890,8 +891,10 @@ fn keep_pans(
                     .ok()
                     .map(|strip| strip_signature(strip.1, windows));
                 if let Ok(mut strip_cmds) = commands.get_entity(entity) {
-                    strip_cmds.try_insert(Position(origin));
+                    // Remove Scrolling before writing Position so `scroll_stopped`
+                    // cannot overwrite overview's committed pan with a bound edge.
                     strip_cmds.try_remove::<(RepositionMarker, Scrolling)>();
+                    strip_cmds.try_insert(Position(origin));
                     if let Some(signature) = signature {
                         strip_cmds.try_insert(ManualStripOffset { signature });
                     }
@@ -922,6 +925,7 @@ fn show_row(
     commands: &mut Commands,
 ) {
     if let Ok(mut old_cmds) = commands.get_entity(old) {
+        old_cmds.try_remove::<(RepositionMarker, Scrolling, ManualStripOffset)>();
         old_cmds.try_insert((
             Position(parked),
             PreviousStripPosition {
@@ -929,7 +933,6 @@ fn show_row(
                 focus: None,
             },
         ));
-        old_cmds.try_remove::<(RepositionMarker, Scrolling, ManualStripOffset)>();
     }
     if let Ok(mut new_cmds) = commands.get_entity(new) {
         new_cmds.try_insert((Position(new_origin), SelectedVirtualMarker));
@@ -1193,7 +1196,11 @@ fn overview_follow_layout(
 /// Snapshots the ECS into per-display layouts and builds the panels at
 /// progress 0. Returns `None` when Mission Control is active or there is
 /// nothing to show.
-fn open_displays(manager: &mut OverviewManager, scene: &Scene) -> Option<Vec<DisplayEntry>> {
+fn open_displays(
+    manager: &mut OverviewManager,
+    scene: &Scene,
+    commands: &mut Commands,
+) -> Option<Vec<DisplayEntry>> {
     if scene
         .mission_control
         .as_ref()
@@ -1205,6 +1212,13 @@ fn open_displays(manager: &mut OverviewManager, scene: &Scene) -> Option<Vec<Dis
     let entries = gather(scene, Some(&info));
     if entries.is_empty() {
         return None;
+    }
+    // Overview owns the trackpad while active; stop any ongoing swipe or
+    // rubber-band stretch right away, mirroring `mission_control_trigger`.
+    for (entity, _) in &scene.scrolling {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<Scrolling>();
+        }
     }
     manager.set_live_limits(
         scene.config.overview_live_previews(),
@@ -1319,13 +1333,13 @@ fn gather_inner(
                     |(index, (entity, strip, position, reposition, previous, _, _, _))| {
                         let active = index == shown;
                         let strip_origin = if active {
-                            shown_origin(
-                                scene,
-                                display,
-                                strip,
-                                reposition.map_or(position.0, |t| t.0),
-                            )
-                            .unwrap_or(viewport.min)
+                            let mut base = reposition.map_or(position.0, |t| t.0);
+                            if let Ok((_, scroll)) = scene.scrolling.get(entity)
+                                && let Some(end) = scroll.past_end()
+                            {
+                                base.x = crate::util::round_px(end);
+                            }
+                            shown_origin(scene, display, strip, base).unwrap_or(viewport.min)
                         } else {
                             previous.map_or(viewport.min, |previous| previous.origin)
                         };

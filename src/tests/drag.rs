@@ -984,3 +984,253 @@ fn tap_flag_tracks_drag_lifecycle_and_resets_on_drop() {
         "releasing the drag must clear the tap flag"
     );
 }
+
+// The strip of `three` is 1200 wide on a 1024-wide display: it scrolls as far
+// as x -176, its right end at the display's right edge.
+
+#[test]
+fn at_the_edge_the_strip_scrolls_to_the_columns_beyond() {
+    let mut h = three_gliding();
+    let start = title_bar(&mut h, 2);
+    press(&mut h, start);
+    let at = drag(&mut h, 2, start, &[10, 10]);
+    assert!(at.x >= 1024 - 48);
+    h.advance(SETTLE);
+    assert_eq!(strip_x(&mut h), -176);
+    assert_eq!(order(&mut h), [0, 1, 2]);
+    assert_eq!(x(&mut h, 2), 820);
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert!(!held(&mut h));
+    assert_eq!(x(&mut h, 2), 800 - 176);
+}
+
+#[test]
+fn the_columns_not_passed_move_with_the_strip() {
+    let mut h = three_gliding();
+    let start = title_bar(&mut h, 2);
+    press(&mut h, start);
+    let at = drag(&mut h, 2, start, &[10, 10]);
+    for _ in 0..10 {
+        h.advance(Duration::from_millis(20));
+        let strip = strip_x(&mut h);
+        assert_eq!(x(&mut h, 0), strip);
+        assert_eq!(x(&mut h, 1), strip + 400);
+    }
+    // Under way, not at its end.
+    let strip = strip_x(&mut h);
+    assert!(-176 < strip && strip < 0, "{strip}");
+    release(&mut h, at);
+}
+
+#[test]
+fn a_press_at_the_edge_scrolls_nothing() {
+    let mut h = three_gliding();
+    let at = Origin::new(1020, 30);
+    press(&mut h, at);
+    h.advance(SETTLE);
+    assert_eq!(strip_x(&mut h), 0);
+    release(&mut h, at);
+}
+
+#[test]
+fn at_the_strips_end_the_edge_scrolls_nothing() {
+    let mut h = three_gliding();
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    let at = drag(&mut h, 0, start, &[-50; 4]);
+    assert!(at.x < 48);
+    h.advance(SETTLE);
+    assert_eq!(strip_x(&mut h), 0);
+    assert_eq!(order(&mut h), [0, 1, 2]);
+    release(&mut h, at);
+}
+
+#[test]
+fn leaving_the_edge_stops_the_scroll() {
+    let mut h = three_gliding();
+    let start = title_bar(&mut h, 2);
+    press(&mut h, start);
+    let at = drag(&mut h, 2, start, &[10, 10]);
+    h.advance(Duration::from_millis(200));
+    let at = drag(&mut h, 2, at, &[-100]);
+    let left_at = strip_x(&mut h);
+    assert!(-176 < left_at && left_at < 0, "{left_at}");
+    h.advance(SETTLE);
+    assert_eq!(strip_x(&mut h), left_at);
+    release(&mut h, at);
+}
+
+#[test]
+fn a_release_at_the_edge_lands_the_window_in_its_slot() {
+    let mut h = three_gliding();
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    // Past both neighbours, its left edge at 800.
+    let at = drag(&mut h, 0, start, &[50; 16]);
+    assert!(at.x >= 1024 - 48);
+    h.advance(Duration::from_millis(200));
+    assert_eq!(order(&mut h), [1, 2, 0]);
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert!(!held(&mut h));
+    assert_eq!(order(&mut h), [1, 2, 0]);
+    let strip = strip_x(&mut h);
+    assert_eq!(x(&mut h, 0), strip + 800);
+    assert_eq!(x(&mut h, 1), strip);
+}
+
+#[test]
+fn escape_after_edge_scroll_restores_strip_and_keeps_window_on_screen() {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(10.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    // 5 windows x 400px = 2000px on a 1024px display; scrolls down to x = -976,
+    // which pushes slot 0 completely off-screen to the left.
+    let mut h = TestHarness::new().with_config(config).with_windows(5);
+    h.advance(SETTLE);
+    assert_eq!(order(&mut h), [0, 1, 2, 3, 4]);
+    let original_frame = os_frame(&mut h, 0);
+
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    let at = drag(&mut h, 0, start, &[50; 16]);
+    assert!(at.x >= TEST_DISPLAY_WIDTH - 48);
+    h.advance(Duration::from_secs(3));
+    assert_eq!(strip_x(&mut h), -976);
+    assert_eq!(order(&mut h), [1, 2, 3, 4, 0]);
+
+    send(&mut h, Event::CancelDrag);
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert!(!held(&mut h));
+    assert_eq!(order(&mut h), [0, 1, 2, 3, 4]);
+    assert_eq!(strip_x(&mut h), 0);
+    assert_eq!(
+        os_frame(&mut h, 0),
+        original_frame,
+        "canceling after edge-scroll must restore the strip and bring the window back on-screen"
+    );
+}
+
+#[test]
+fn edge_scroll_clears_manual_strip_offset() {
+    use crate::ecs::ManualStripOffset;
+
+    let mut h = three_gliding();
+    send(
+        &mut h,
+        Event::Command {
+            command: Command::Window(Operation::Center),
+        },
+    );
+    h.advance(SETTLE);
+    let has_manual = |h: &mut TestHarness| {
+        let world = h.world();
+        world
+            .query_filtered::<Has<ManualStripOffset>, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+            .single(world)
+            .expect("one active strip")
+    };
+    assert!(
+        has_manual(&mut h),
+        "Operation::Center must set ManualStripOffset"
+    );
+
+    // Drag window 2 to the right edge so edge_scroll moves the strip.
+    let start = title_bar(&mut h, 2);
+    press(&mut h, start);
+    let to_right = (TEST_DISPLAY_WIDTH - 10) - start.x;
+    let at = drag(&mut h, 2, start, &[to_right / 2, to_right - to_right / 2]);
+    assert!(at.x >= TEST_DISPLAY_WIDTH - 48);
+    h.advance(SETTLE);
+    assert!(
+        !has_manual(&mut h),
+        "edge-scrolling the strip must clear stale ManualStripOffset"
+    );
+    release(&mut h, at);
+    h.advance(SETTLE);
+}
+
+#[test]
+fn shared_display_seam_does_not_edge_scroll() {
+    let mut h = three_beside_two();
+    // Drag window 2 into the 48pt edge zone on display 1's right seam, which
+    // physically borders display 2.
+    let start = title_bar(&mut h, 2);
+    press(&mut h, start);
+    let at = drag(&mut h, 2, start, &[10, 10]);
+    assert!(at.x >= TEST_DISPLAY_WIDTH - 48 && at.x < TEST_DISPLAY_WIDTH);
+    h.advance(SETTLE);
+    assert_eq!(
+        strip_x(&mut h),
+        0,
+        "a shared physical seam with a neighbouring display must not edge-scroll"
+    );
+    release(&mut h, at);
+}
+
+#[test]
+fn horizontal_mouse_warp_edge_does_not_edge_scroll() {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(10.0),
+            horizontal_mouse_warp: Some(1),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    // Display 2 stacked vertically above display 1: with `horizontal_mouse_warp = 1`,
+    // display 1's right edge warps up to display 2, while display 1's left edge is
+    // an outer edge with no warp target below.
+    let above = IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0);
+    let mut h = TestHarness::new()
+        .with_config(config)
+        .with_display(EXT_DISPLAY_ID, above, vec![EXT_WORKSPACE_ID])
+        .with_windows(3);
+    h.advance(SETTLE);
+
+    // Hold window 2 inside display 1's right 48pt zone (past the 3pt warp
+    // threshold): must NOT edge-scroll because that edge is a warp seam.
+    let start = title_bar(&mut h, 2);
+    press(&mut h, start);
+    let at = drag(&mut h, 2, start, &[10, 10]);
+    assert!(at.x >= TEST_DISPLAY_WIDTH - 48 && at.x < TEST_DISPLAY_WIDTH - 3);
+    h.advance(SETTLE);
+    assert_eq!(
+        strip_x(&mut h),
+        0,
+        "a virtual horizontal_mouse_warp edge must not edge-scroll"
+    );
+    release(&mut h, at);
+    h.advance(SETTLE);
+
+    // Scroll display 1 to the right end (focusing window 2), then drag window 2
+    // to display 1's *outer* left edge (no warp target below): MUST still scroll.
+    send(
+        &mut h,
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        },
+    );
+    h.advance(SETTLE);
+    assert_eq!(strip_x(&mut h), -176);
+
+    let start = title_bar(&mut h, 2);
+    press(&mut h, start);
+    let at = drag(&mut h, 2, start, &[-100; 8]);
+    assert!(at.x < 48);
+    h.advance(SETTLE);
+    assert_eq!(
+        strip_x(&mut h),
+        0,
+        "outer edge with no horizontal_mouse_warp target must still edge-scroll"
+    );
+    release(&mut h, at);
+}

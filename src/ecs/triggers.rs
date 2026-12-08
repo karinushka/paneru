@@ -1482,7 +1482,7 @@ pub(super) fn apply_window_defaults(
             window.resize(Size::new(new_width, height));
             // `WindowOS::resize` already reads back the post-clamp AX frame
             // (including any app-enforced minimum width), so reuse `window.frame()`
-            // instead of issuing another IPC or racing WindowServer bounds.
+            // instead of issuing a redundant AX IPC round-trip.
             let frame = window.frame();
             position.0 = frame.min;
             bounds.bypass_change_detection().0 = frame.size();
@@ -2034,9 +2034,7 @@ pub(super) fn settle_refused_resize(
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_remove::<AwaitResize>();
         }
-        if destination_x(position, reposition) != wait.x {
-            continue;
-        }
+        let stayed_in_place = destination_x(position, reposition) == wait.x;
         let Some(column) = column else {
             continue;
         };
@@ -2063,7 +2061,7 @@ pub(super) fn settle_refused_resize(
             if member == entity {
                 refused = !sizes_match(size, wait.requested);
             }
-            if focused && destination_x(position, reposition) == wait.x {
+            if stayed_in_place && focused && destination_x(position, reposition) == wait.x {
                 owner = Some(member);
             }
         }

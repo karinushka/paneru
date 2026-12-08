@@ -3046,6 +3046,50 @@ fn test_window_resize_lua_width_on_unfocused_window_cancels_pending_recovery() {
 }
 
 #[test]
+fn test_settle_refused_resize_reconciles_bounds_after_strip_moves_without_recentering() {
+    let mut harness = focused_middle_window_with_min_width(400);
+    harness.run(vec![shrink()]);
+    harness.advance(Duration::from_millis(100));
+
+    // Shift the strip during the `AwaitResize` grace period so `destination_x != wait.x`.
+    let moved_x = {
+        let world = harness.world();
+        let entity = find_window_entity(1, world);
+        assert!(
+            world.get::<crate::ecs::AwaitResize>(entity).is_some(),
+            "test setup: window 1 should be awaiting delayed resize"
+        );
+        let mut strip_pos = world
+            .query_filtered::<&mut crate::ecs::Position, With<LayoutStrip>>()
+            .single_mut(world)
+            .expect("one strip");
+        strip_pos.0.x -= 60;
+        strip_pos.0.x + 400
+    };
+    harness.advance(Duration::from_millis(50));
+
+    // Slow app settles asynchronously to a narrower width without emitting `WindowResized`.
+    harness.mock_state.update_window(1, |window| {
+        window.min_width = 0;
+        window.frame.max.x = window.frame.min.x + 320;
+    });
+
+    // Advance past the 1-second `RESIZE_REFUSAL_TIMEOUT`.
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    let entity = find_window_entity(1, world);
+    assert!(world.get::<crate::ecs::AwaitResize>(entity).is_none());
+    assert_eq!(
+        world.get::<crate::ecs::Bounds>(entity).expect("bounds").0.x,
+        320
+    );
+    assert_window_size!(world, 1, 320, 748);
+    assert_window_at!(world, 1, moved_x, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 2, moved_x + 320, TEST_MENUBAR_HEIGHT);
+}
+
+#[test]
 #[cfg(feature = "lua")]
 fn test_window_resize_lua_callback_invocation_preserves_pending_recovery() {
     let mut harness = focused_middle_window_with_min_width(400);

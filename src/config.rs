@@ -398,17 +398,16 @@ impl Config {
         self.inner().options.clone()
     }
 
-    // Exponential ease-out decay rate (per second) consumed by the animation
-    // systems as `t = 1 - e^(-rate*dt)`. Higher values feel snappier; very large
-    // values collapse to an instant snap.
-    // Suggested range: 8..20 for a fluid feel. Unset = instant (no animation),
+    /// Exponential ease-out decay rate (per second) consumed by the animation
+    /// systems as `t = 1 - e^(-rate*dt)`. Higher values feel snappier; unset,
+    /// `<= 0.0`, or non-finite values collapse to an instant snap.
+    /// Suggested range: 8..20 for a fluid feel.
     pub fn animation_speed(&self) -> f64 {
+        const INSTANT_ANIMATION_SPEED: f64 = 1_000_000.0;
         self.options()
             .animation_speed
-            // If unset, set it to something high, so the move happens immediately,
-            // effectively disabling animation.
-            .unwrap_or(1_000_000.0)
-            .max(0.0)
+            .filter(|speed| speed.is_finite() && *speed > 0.0)
+            .unwrap_or(INSTANT_ANIMATION_SPEED)
     }
 
     /// Finds a keybinding matching the given `keycode` and `modifier` mask.
@@ -1438,7 +1437,8 @@ pub struct MainOptions {
     /// a window vertically inside a stack.
     #[serde(default = "default_preset_stack_heights")]
     pub preset_stack_heights: Vec<f64>,
-    /// The animation speed for window movements in pixels per second.
+    /// Exponential ease-out decay rate (per second) for window animations.
+    /// Unset, `<= 0.0`, or non-finite values disable animation (instant snap).
     pub animation_speed: Option<f64>,
     /// Automatically center the window when switching focus with keyboard.
     pub auto_center: Option<bool>,
@@ -3588,4 +3588,32 @@ live_margin = 0.5
     assert_eq!(config.overview_live_margin(), 0.5);
     let negative = Config::try_from("[overview]\nlive_margin = -1.0\n").expect("parses");
     assert_eq!(negative.overview_live_margin(), 0.0);
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn test_animation_speed_nonpositive_and_nonfinite_snap_instantly() {
+    let instant = Config::try_from("")
+        .expect("empty config parses")
+        .animation_speed();
+    assert_eq!(instant, 1_000_000.0);
+
+    for value in [0.0, -0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let config: Config = (
+            MainOptions {
+                animation_speed: Some(value),
+                ..Default::default()
+            },
+            vec![],
+        )
+            .into();
+        assert_eq!(
+            config.animation_speed(),
+            instant,
+            "animation_speed {value:?} should snap instantly instead of stalling"
+        );
+    }
+
+    let smooth = Config::try_from("[options]\nanimation_speed = 12.5\n").expect("parses");
+    assert_eq!(smooth.animation_speed(), 12.5);
 }

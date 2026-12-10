@@ -40,7 +40,7 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResize, kCAGravityResizeAspectFill};
 use tracing::{debug, warn};
 
@@ -50,7 +50,7 @@ use super::capture::{
 pub use super::capture::{WindowServerInfo, window_server_info};
 use super::layers::{
     Animated, CARD_RADIUS, SearchBar, SearchLabel, add_tile, color, fade_key, fade_out_at_end,
-    match_color, row_label, search_bar, set_contents,
+    row_label, search_bar, set_contents,
 };
 use super::live::{Live, Wanted};
 use super::{DisplayLayout, Rect, Spring};
@@ -540,55 +540,31 @@ impl OverviewManager {
         CATransaction::setDisableActions(self.search.is_none());
         for panel in &mut self.panels {
             match &self.search {
-                Some(view) => {
-                    let bar = &panel.search;
-                    let (text, alpha) = if view.query.is_empty() {
-                        ("Search windows by title or app".to_owned(), 0.55)
-                    } else {
-                        (view.query.clone(), 1.0)
-                    };
-                    let count = match (view.query.is_empty(), view.matched.len()) {
-                        (true, _) => String::new(),
-                        (false, 0) => "No matches".to_owned(),
-                        (false, 1) => "1 match".to_owned(),
-                        (false, n) => format!("{n} matches"),
-                    };
-                    unsafe {
-                        bar.text.setString(Some(&NSString::from_str(&text)));
-                        bar.count.setString(Some(&NSString::from_str(&count)));
-                    }
-                    bar.text
-                        .setForegroundColor(Some(&color(1.0, 1.0, 1.0, alpha)));
-                    bar.place_caret(&view.query);
-                    // Red edge when nothing matches, blue otherwise.
-                    let edge = if !view.query.is_empty() && view.matched.is_empty() {
-                        color(1.0, 0.45, 0.45, 1.0)
-                    } else {
-                        match_color()
-                    };
-                    bar.bar.setBorderColor(Some(&edge));
-                    bar.set_visible(true);
-                }
-                None => panel.search.set_visible(false),
+                Some(view) => panel.search.show(&view.query, view.matched.len()),
+                None => panel.search.hide(),
             }
             for card in &mut panel.cards {
                 let dim = self
                     .search
                     .as_ref()
                     .is_some_and(|view| !view.matched.contains(&card.window_id));
-                card.content.setOpacity(if dim { 0.25 } else { 1.0 });
+                let opacity = if dim { 0.25 } else { 1.0 };
+                if (card.content.opacity() - opacity).abs() > f32::EPSILON {
+                    card.content.setOpacity(opacity);
+                }
                 let label = self
                     .search
                     .as_ref()
                     .and_then(|view| view.labels.get(&card.window_id));
-                match (label, &card.search_label) {
+                match (label, &mut card.search_label) {
                     (Some(label), Some(layers)) => layers.show(label),
                     (Some(label), None) => {
-                        let layers = SearchLabel::new(&card.animated, &card.content, panel.scale);
+                        let mut layers =
+                            SearchLabel::new(&card.animated, &card.content, panel.scale);
                         layers.show(label);
                         card.search_label = Some(layers);
                     }
-                    (None, Some(layers)) => layers.bar.setHidden(true),
+                    (None, Some(layers)) => layers.hide(),
                     (None, None) => {}
                 }
             }

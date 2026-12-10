@@ -46,9 +46,9 @@ use crate::overview::view::{
 };
 use crate::overview::{
     Direction, DisplayLayout, FloatingInput, Hit, Metrics, OVERVIEW_ACCEPTS_KEYS, OVERVIEW_OPEN,
-    Rect, SPRING_RESPONSE, Spring, StripInput, WindowInput, exposing_shift, hit_test,
-    layout_display, middle_row, neighbour_across_displays, overview_move, reanchor, release_opens,
-    rubber_band, same_geometry,
+    Rect, SPRING_RESPONSE, Spring, StripInput, WindowInput, hit_test, layout_display, middle_row,
+    neighbour_across_displays, overview_move, reanchor, release_opens, rubber_band, same_geometry,
+    shown_middle_row,
 };
 use crate::screen_capture;
 
@@ -990,20 +990,21 @@ fn write_back_display(
 ) -> (Option<Anchor>, bool, bool) {
     let picked = pick.filter(|pick| pick.display == index);
     let (shown, target) = close_rows(&entry.layout, picked);
+    let explicit_row = picked.and_then(|pick| pick.virtual_index).is_some();
+    let picked_row = explicit_row.then_some(target).flatten();
     // A picked window out of view (or off-centre under `auto_center`): the
     // strip goes straight to where the cards land, rather than paneru
     // animating a scroll once the focus arrives.
     let expose = picked
         .and_then(|pick| Some((target?, pick.focus?)))
         .map(|(row, key)| (row, entry.layout.focus_shift_points(row, &key)));
-    let panned = keep_pans(entry, index, strips, windows, commands, expose);
+    let panned = keep_pans(entry, index, strips, windows, commands, expose, picked_row);
     let Some(target) = target else {
         return (None, panned, false);
     };
     let virtual_index = entry.layout.strips[target].virtual_index;
     let holds_focus = holds_focus(entry, shown, strips);
     let picked_focus = picked.and_then(|pick| pick.focus);
-    let explicit_row = picked.and_then(|pick| pick.virtual_index).is_some();
     let (focus, switched, issued_focus) = if !explicit_row
         && Some(target) != shown
         && let (Some(old), Some(&new)) = (shown, entry.strips.get(target))
@@ -1061,7 +1062,7 @@ fn write_back_display(
         (picked_focus, false, false)
     };
     (
-        Some((virtual_index, focus, picked.is_some())),
+        Some((virtual_index, focus, explicit_row)),
         panned || switched,
         issued_focus,
     )
@@ -1145,6 +1146,7 @@ fn keep_pans(
     windows: &Windows,
     commands: &mut Commands,
     expose: Option<(usize, f64)>,
+    picked_row: Option<usize>,
 ) -> bool {
     entry
         .layout
@@ -1152,7 +1154,9 @@ fn keep_pans(
         .iter()
         .enumerate()
         .filter_map(|(row, strip)| {
-            let pan_dx = entry.layout.pan_points(row);
+            let pan_dx = entry
+                .layout
+                .committed_pan_points(row, picked_row == Some(row));
             let extra = expose
                 .filter(|(at, _)| *at == row)
                 .map_or(0.0, |(_, dx)| dx);
@@ -1501,6 +1505,19 @@ fn overview_follow_layout(
     // strip's own scrolling, which the new layout already reflects.
     for (new, old) in entries.iter_mut().zip(&active.displays) {
         new.layout.scroll_by(old.layout.scroll);
+        if let Some(view_scroll) = old.layout.view_scroll {
+            let (min, max) = new.layout.scroll_range();
+            new.layout.view_scroll = Some(view_scroll.clamp(min, max));
+        }
+    }
+    if let Some(selection) = active.selection
+        && let Some(found) = locate(&entries, selection.key)
+        && active.displays.get(selection.display).is_some_and(|old| {
+            old.layout.view_scroll.is_some()
+                || old.layout.strips.iter().any(|s| s.view_pan.is_some())
+        })
+    {
+        entries[found.display].layout.center_window(&found.key);
     }
     let layouts: Vec<_> = entries.iter().map(|e| &e.layout).collect();
     let spring = Spring::new(0.0, 1.0, 0.0, SPRING_RESPONSE);
@@ -1670,7 +1687,7 @@ fn locate(displays: &[DisplayEntry], key: Entity) -> Option<Match> {
 }
 
 /// Puts the keyboard selection on `selection` (`None`: back to the focused
-/// window's ring) and, with `reveal`, scrolls it into view if it moved.
+/// window's ring) and, with `reveal`, smoothly centres it in the overview.
 fn set_selection(
     active: &mut ActiveSession,
     manager: &mut OverviewManager,
@@ -1680,14 +1697,17 @@ fn set_selection(
     let moved = selection.map(|m| m.key) != active.selection.map(|m| m.key);
     active.selection = selection;
     manager.set_selection(selection.map(|m| m.window_id));
-    if !moved {
+    if !moved && !reveal {
+        return;
+    }
+    if !reveal {
+        active.reveal_on_open = false;
         return;
     }
     // The offset update applies the fully open geometry. Wait until the
     // opening spring lands so keyboard navigation won't snap the panels.
-    active.reveal_on_open = reveal && !matches!(active.motion, Motion::Settled);
-    if reveal
-        && !active.reveal_on_open
+    active.reveal_on_open = selection.is_some() && !matches!(active.motion, Motion::Settled);
+    if !active.reveal_on_open
         && let Some(selection) = selection
     {
         reveal_window(&mut active.displays, manager, selection);
@@ -1716,7 +1736,7 @@ fn fallback_tiled_selection(
         let Some(entry) = displays.get(display) else {
             continue;
         };
-        let active_row = middle_row(&entry.layout)
+        let active_row = shown_middle_row(&entry.layout)
             .or_else(|| entry.layout.strips.iter().position(|strip| strip.active));
         let row_order = active_row
             .into_iter()
@@ -1909,36 +1929,17 @@ fn refresh_search(active: &mut ActiveSession, manager: &mut OverviewManager, sce
     set_selection(active, manager, selection, reveal);
 }
 
-/// Scrolls the overview so `target`'s row sits in the middle of the screen,
-/// and pans the row so its card is in view.
+/// Smoothly springs the overview so `target`'s row sits in the middle of the
+/// screen vertically and `target`'s card sits in the middle of its viewport
+/// horizontally.
 ///
 /// The floating shelf is pinned in view, so a window on it needs neither.
 fn reveal_window(displays: &mut [DisplayEntry], manager: &mut OverviewManager, target: Match) {
     let Some(entry) = displays.get_mut(target.display) else {
         return;
     };
-    let layout = &mut entry.layout;
-    let Some((row, window)) = layout.strips.iter().enumerate().find_map(|(row, strip)| {
-        let window = strip.windows.iter().find(|w| w.key == target.key)?;
-        Some((row, window.clone()))
-    }) else {
-        return;
-    };
-    let strip = &layout.strips[row];
-    // The row's screen centred between the margins, as far as the stack
-    // scrolls (the same middle `scroll_range` brings the first and last row
-    // to). Steps within a row don't move it.
-    let (top, bottom) = layout.margins;
-    let middle = top + (layout.size.1 - top - bottom) / 2.0;
-    let viewport = &strip.viewport_overview;
-    let dy = viewport.y + viewport.h / 2.0 - layout.scroll - middle;
-    let shown = window.overview.offset(strip.pan, 0.0);
-    let ribbon = &strip.ribbon;
-    let dx = exposing_shift(&shown, (ribbon.x, ribbon.x + ribbon.w));
-    let scrolled = layout.scroll_by(dy);
-    let panned = layout.pan_by(row, dx);
-    if scrolled || panned {
-        manager.apply_offsets(target.display, layout);
+    if entry.layout.center_window(&target.key) {
+        manager.animate_offsets(target.display, &entry.layout);
     }
 }
 

@@ -1570,3 +1570,151 @@ fn floating_fallback_prefers_floating_displays_active_row() {
     assert_eq!(picked.window_id, 3);
     assert_eq!(picked.virtual_index, Some(1));
 }
+
+#[test]
+fn keyboard_centering_is_preview_only_on_toggle_close_and_clean_on_return() {
+    let harness = TestHarness::new();
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    // Five 400pt columns on a 1024pt display: column 0 is at x=0, column 4 is off-screen right.
+    for i in 0..5 {
+        let origin = Origin::new(i * TEST_WINDOW_WIDTH, TEST_MENUBAR_HEIGHT);
+        harness.mock_state.spawn_window(
+            TEST_PROCESS_ID,
+            TEST_WORKSPACE_ID,
+            100 + i,
+            IRect::from_corners(origin, origin + size),
+        );
+    }
+    let x_of = |world: &mut World, id: i32| window_origin(world, id).expect("the window").x;
+    harness
+        .on_iteration(0, move |world, _| {
+            let initial_x = x_of(world, 100);
+            world
+                .run_system_once(|scene: Scene, windows: Windows, mut commands: Commands| {
+                    let mut entries = gather(&scene, None);
+                    let row = entries[0]
+                        .layout
+                        .strips
+                        .iter()
+                        .position(|strip| strip.active)
+                        .expect("shown row");
+                    let key_last = entries[0].layout.strips[row]
+                        .windows
+                        .iter()
+                        .find(|w| w.window_id == 104)
+                        .map(|w| w.key)
+                        .expect("window 104");
+                    // Keyboard selection visually centres window 104, leaving committed pan 0.
+                    assert!(entries[0].layout.center_window(&key_last));
+                    assert_eq!(entries[0].layout.strips[row].pan, 0.0);
+                    assert!(entries[0].layout.strips[row].view_pan.is_some());
+
+                    // Toggle-close (`pick: None`) must NOT write back keyboard preview pan.
+                    let result = write_back(&entries, &scene.strips, &windows, &mut commands, None);
+                    assert!(!result.wrote, "toggle-close ignores keyboard preview pan");
+                    assert!(!result.focused);
+                })
+                .expect("toggle-close check runs");
+            assert_eq!(x_of(world, 100), initial_x);
+        })
+        .on_iteration(1, move |world, _| {
+            assert_eq!(
+                focused_ids(world),
+                [100],
+                "toggle-close kept original focus"
+            );
+            // Now simulate pressing Return on keyboard-centred window 104.
+            world
+                .run_system_once(|scene: Scene, windows: Windows, mut commands: Commands| {
+                    let mut entries = gather(&scene, None);
+                    let row = entries[0]
+                        .layout
+                        .strips
+                        .iter()
+                        .position(|strip| strip.active)
+                        .expect("shown row");
+                    let key_last = entries[0].layout.strips[row]
+                        .windows
+                        .iter()
+                        .find(|w| w.window_id == 104)
+                        .map(|w| w.key)
+                        .expect("window 104");
+                    assert!(entries[0].layout.center_window(&key_last));
+                    let pick = Pick {
+                        display: 0,
+                        virtual_index: Some(entries[0].layout.strips[row].virtual_index),
+                        focus: Some(key_last),
+                    };
+                    write_back(
+                        &entries,
+                        &scene.strips,
+                        &windows,
+                        &mut commands,
+                        Some(&pick),
+                    );
+                    commands.focus_entity(key_last, true);
+                })
+                .expect("accept check runs");
+        })
+        .on_iteration(2, move |world, _| {
+            assert_eq!(focused_ids(world), [104], "Return focused window 104");
+            // With auto_center off, window 104 lands flush against the right edge of the display,
+            // and no spurious ManualStripOffset is attached.
+            assert_eq!(x_of(world, 104), TEST_DISPLAY_WIDTH - TEST_WINDOW_WIDTH);
+            let mut manual = world.query::<&ManualStripOffset>();
+            assert_eq!(
+                manual.iter(world).count(),
+                0,
+                "keyboard centering + Return must not attach ManualStripOffset"
+            );
+        })
+        .run(vec![tick(); 3]);
+}
+
+#[test]
+fn keyboard_row_jump_is_preview_only_on_toggle_close() {
+    use crate::commands::Direction as Compass;
+
+    let commands = vec![
+        tick(),
+        // Put window 100 onto row 1 while keeping focus on row 0 (window 101).
+        Event::Command {
+            command: Command::Window(Operation::VirtualMove(Compass::South, MoveFocus::Stay)),
+        },
+        tick(),
+        tick(),
+    ];
+    dual_display_row_harness()
+        .on_iteration(2, |world, _| {
+            world
+                .run_system_once(|scene: Scene, windows: Windows, mut commands: Commands| {
+                    let mut entries = gather(&scene, None);
+                    let laptop = entries
+                        .iter_mut()
+                        .find(|entry| entry.cg_bounds.y >= 0.0)
+                        .expect("laptop display");
+                    assert_eq!(middle_row(&laptop.layout), Some(0));
+                    let row1_key = laptop.layout.strips[1].windows[0].key;
+                    assert!(laptop.layout.center_window(&row1_key));
+                    assert_eq!(shown_middle_row(&laptop.layout), Some(1));
+                    assert_eq!(
+                        middle_row(&laptop.layout),
+                        Some(0),
+                        "committed scroll stays on row 0"
+                    );
+
+                    let result = write_back(&entries, &scene.strips, &windows, &mut commands, None);
+                    assert!(
+                        !result.wrote && !result.focused,
+                        "toggle-close ignores keyboard preview row scroll"
+                    );
+                })
+                .expect("row jump toggle-close runs");
+        })
+        .on_iteration(3, |world, _| {
+            let rows = laptop_rows(world);
+            let selected: Vec<u32> = rows.iter().filter(|r| r.2).map(|r| r.0).collect();
+            assert_eq!(selected, [0], "laptop stays on virtual row 0: {rows:?}");
+        })
+        .run(commands);
+}

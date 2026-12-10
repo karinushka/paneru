@@ -398,7 +398,7 @@ pub struct CardLabel {
 
 fn container_frames<K>(layout: &DisplayLayout<K>) -> (Rect, Rect) {
     let full = Rect::new(0.0, 0.0, layout.size.0, layout.size.1);
-    (full, full.offset(0.0, -layout.scroll))
+    (full, full.offset(0.0, -layout.shown_scroll()))
 }
 
 fn pan_frames(size: (f64, f64), pan: f64) -> (Rect, Rect) {
@@ -1069,7 +1069,7 @@ impl OverviewManager {
             container.layer.addSublayer(&viewport.layer);
             viewport.set(0.0);
 
-            let (pan_rest, pan_open) = pan_frames(size, strip.pan);
+            let (pan_rest, pan_open) = pan_frames(size, strip.shown_pan());
             let pan = Animated::new(CALayer::new(), pan_rest, pan_open, (1.0, 1.0));
             container.layer.addSublayer(&pan.layer);
             pan.set(0.0);
@@ -1235,7 +1235,7 @@ impl OverviewManager {
         self.live.set(share(per_display, self.max_live));
     }
 
-    pub fn apply_offsets<K>(&mut self, index: usize, layout: &DisplayLayout<K>) {
+    fn update_visible_for_offsets<K>(&mut self, index: usize, layout: &DisplayLayout<K>) {
         let visible = visible_set(layout, self.live_margin);
         if let Some(old) = self.visible.get_mut(index)
             && *old != visible
@@ -1243,6 +1243,10 @@ impl OverviewManager {
             *old = visible;
             self.live_due = Some(Instant::now() + LIVE_SETTLE);
         }
+    }
+
+    pub fn apply_offsets<K>(&mut self, index: usize, layout: &DisplayLayout<K>) {
+        self.update_visible_for_offsets(index, layout);
         let Some(panel) = self.panels.get_mut(index) else {
             return;
         };
@@ -1252,9 +1256,31 @@ impl OverviewManager {
         panel.container.layer.removeAllAnimations();
         panel.container.set(1.0);
         for (row, strip) in panel.rows.iter_mut().zip(&layout.strips) {
-            row.pan.overview = pan_frames(layout.size, strip.pan).1;
+            row.pan.overview = pan_frames(layout.size, strip.shown_pan()).1;
             row.pan.layer.removeAllAnimations();
             row.pan.set(1.0);
+        }
+        CATransaction::commit();
+        CATransaction::flush();
+    }
+
+    /// Springs the container scroll and strip pans to `layout`'s displayed
+    /// offsets using additive spring animations so keyboard navigation and
+    /// search picks glide smoothly without snapping.
+    pub fn animate_offsets<K>(&mut self, index: usize, layout: &DisplayLayout<K>) {
+        self.update_visible_for_offsets(index, layout);
+        let Some(panel) = self.panels.get_mut(index) else {
+            return;
+        };
+        let spring = Spring::new(0.0, 1.0, 0.0, super::SPRING_RESPONSE);
+        let duration = spring.visible_duration();
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        let (rest, open) = container_frames(layout);
+        panel.container.morph(rest, open, &spring, duration);
+        for (row, strip) in panel.rows.iter_mut().zip(&layout.strips) {
+            let (rest, open) = pan_frames(layout.size, strip.shown_pan());
+            row.pan.morph(rest, open, &spring, duration);
         }
         CATransaction::commit();
         CATransaction::flush();
@@ -1290,7 +1316,7 @@ impl OverviewManager {
                     spring,
                     duration,
                 );
-                let (rest, open) = pan_frames(layout.size, strip.pan);
+                let (rest, open) = pan_frames(layout.size, strip.shown_pan());
                 row.pan.morph(rest, open, spring, duration);
                 row.label.morph(strip.label, strip.label, spring, duration);
             }

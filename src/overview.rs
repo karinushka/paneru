@@ -187,7 +187,12 @@ pub struct StripPlacement<K> {
     /// off-viewport columns stay visible on either side.
     pub ribbon: Rect,
     /// User pan of the tiled columns, in overview points (positive = right).
+    /// Committed back to the ECS strip on close.
     pub pan: f64,
+    /// Visual-only pan applied by keyboard selection centering, in overview
+    /// points. `None` when not keyboard-centered; ignored when committing to
+    /// the ECS unless superseded by a manual trackpad scroll.
+    pub view_pan: Option<f64>,
     pub windows: Vec<WindowPlacement<K>>,
 }
 
@@ -198,7 +203,11 @@ pub struct DisplayLayout<K> {
     #[allow(dead_code, reason = "useful to callers; kept for the zoom work")]
     pub scale: f64,
     /// User scroll of the whole stack, in points (positive = content up).
+    /// Committed back to the ECS on close without a pick.
     pub scroll: f64,
+    /// Visual-only vertical scroll applied by keyboard selection centering.
+    /// `None` when not keyboard-scrolled; ignored when closing without a pick.
+    pub view_scroll: Option<f64>,
     /// Vertical margins the stack scrolls within.
     pub margins: (f64, f64),
     /// Horizontal span (display-local) paneru keeps a focused window inside;
@@ -367,6 +376,7 @@ pub fn layout_display<K: Clone>(
                 viewport_overview,
                 ribbon,
                 pan: 0.0,
+                view_pan: None,
                 windows,
             }
         })
@@ -376,6 +386,7 @@ pub fn layout_display<K: Clone>(
         size,
         scale,
         scroll: 0.0,
+        view_scroll: None,
         margins: (top, bottom),
         work_area: (0.0, width),
         auto_center: false,
@@ -384,11 +395,29 @@ pub fn layout_display<K: Clone>(
     }
 }
 
+impl<K> StripPlacement<K> {
+    /// Horizontal pan currently displayed in the overview, in overview points.
+    pub fn shown_pan(&self) -> f64 {
+        self.view_pan.unwrap_or(self.pan)
+    }
+
+    /// Horizontal pan committed back to the ECS strip. When `picked` is `true`
+    /// and keyboard centering is active on this row, any earlier trackpad pan
+    /// is ignored so the picked window lands at paneru's normal strip position.
+    fn committed_pan(&self, picked: bool) -> f64 {
+        if picked && self.view_pan.is_some() {
+            0.0
+        } else {
+            self.pan
+        }
+    }
+}
+
 impl<K: PartialEq> StripPlacement<K> {
     /// Shift, in display points, that brings tiled window `focus` to where
-    /// paneru will place it on close from the user's current pan:
-    /// - When `center` is `true` and the row wasn't manually panned, centres
-    ///   `focus` on the display, clamped to `work_area`.
+    /// paneru will place it on close from the committed pan:
+    /// - When `center` is `true` and the row has no committed manual pan,
+    ///   centres `focus` on the display, clamped to `work_area`.
     /// - Otherwise, shifts by the shortfall needed to bring `focus` inside
     ///   `work_area`.
     fn focus_shift_points(
@@ -397,9 +426,10 @@ impl<K: PartialEq> StripPlacement<K> {
         scale: f64,
         work_area: (f64, f64),
         display_width: f64,
+        picked: bool,
         center: bool,
     ) -> f64 {
-        let pan = self.pan / scale;
+        let pan = self.committed_pan(picked) / scale;
         self.windows
             .iter()
             .find(|w| &w.key == focus)
@@ -415,9 +445,14 @@ impl<K: PartialEq> StripPlacement<K> {
 }
 
 impl<K> DisplayLayout<K> {
+    /// Vertical scroll currently displayed in the overview, in points.
+    pub fn shown_scroll(&self) -> f64 {
+        self.view_scroll.unwrap_or(self.scroll)
+    }
+
     /// Row index whose band contains the display-local point.
     pub fn strip_at(&self, x: f64, y: f64) -> Option<usize> {
-        let y = y + self.scroll;
+        let y = y + self.shown_scroll();
         self.strips.iter().position(|strip| {
             let band = &strip.ribbon;
             x >= 0.0 && x < self.size.0 && y >= strip.label.y && y < band.y + band.h
@@ -429,9 +464,13 @@ impl<K> DisplayLayout<K> {
     /// when the stack overflows. Returns whether anything moved.
     pub fn scroll_by(&mut self, dy: f64) -> bool {
         let (min, max) = self.scroll_range();
-        let next = (self.scroll + dy).clamp(min, max);
-        let moved = (next - self.scroll).abs() > f64::EPSILON;
-        self.scroll = next;
+        let current = self.shown_scroll();
+        let next = (current + dy).clamp(min, max);
+        let moved = (next - current).abs() > f64::EPSILON;
+        if moved {
+            self.scroll = next;
+            self.view_scroll = None;
+        }
         moved
     }
 
@@ -462,10 +501,64 @@ impl<K> DisplayLayout<K> {
         let Some(strip) = self.strips.get_mut(row) else {
             return false;
         };
-        let next = (strip.pan + dx).clamp(lo, hi);
-        let moved = (next - strip.pan).abs() > f64::EPSILON;
-        strip.pan = next;
+        let current = strip.shown_pan();
+        // When keyboard centering parked a strip outside the manual pan range
+        // (e.g. a narrow strip or the first/last column centered), ignore
+        // scrolls that have nowhere valid to pan or push further off-edge.
+        if (hi - lo).abs() <= f64::EPSILON
+            || (current > hi && dx >= 0.0)
+            || (current < lo && dx <= 0.0)
+        {
+            return false;
+        }
+        let next = (current + dx).clamp(lo, hi);
+        let moved = (next - current).abs() > f64::EPSILON;
+        if moved {
+            strip.pan = next;
+            strip.view_pan = None;
+        }
         moved
+    }
+
+    /// Visually centres `target`'s row vertically and `target`'s card
+    /// horizontally in the middle of the overview viewport without altering
+    /// the committed manual `scroll` / `pan` offsets.
+    ///
+    /// Returns whether the displayed scroll or pan changed.
+    pub fn center_window(&mut self, target: &K) -> bool
+    where
+        K: PartialEq,
+    {
+        let Some((row, card_centre_x, viewport_centre_x, viewport_centre_y)) =
+            self.strips.iter().enumerate().find_map(|(row, strip)| {
+                let window = strip.windows.iter().find(|w| &w.key == target)?;
+                Some((
+                    row,
+                    window.overview.centre().0,
+                    strip.viewport_overview.centre().0,
+                    strip.viewport_overview.centre().1,
+                ))
+            })
+        else {
+            return false;
+        };
+        let (top, bottom) = self.margins;
+        let middle_y = top + (self.size.1 - top - bottom) / 2.0;
+        let (min_scroll, max_scroll) = self.scroll_range();
+        let next_scroll = (viewport_centre_y - middle_y).clamp(min_scroll, max_scroll);
+        let scrolled = (next_scroll - self.shown_scroll()).abs() > f64::EPSILON;
+        if scrolled {
+            self.view_scroll = Some(next_scroll);
+        }
+
+        let next_pan = viewport_centre_x - card_centre_x;
+        let strip = &mut self.strips[row];
+        let panned = (next_pan - strip.shown_pan()).abs() > f64::EPSILON;
+        if panned {
+            strip.view_pan = Some(next_pan);
+        }
+
+        scrolled || panned
     }
 
     /// The `(min, max)` pan of one row, in overview points.
@@ -494,9 +587,9 @@ impl<K> DisplayLayout<K> {
     }
 
     /// How far, in points, closing into `row` with picked window `focus`
-    /// shifts it past its pan (centring when `auto_center` is enabled and the
-    /// row wasn't manually panned, else exposing by the shortfall): see
-    /// [`reanchor`].
+    /// shifts it past its committed pan (centring when `auto_center` is
+    /// enabled and the row has no committed manual pan, else exposing by the
+    /// shortfall): see [`reanchor`].
     pub fn focus_shift_points(&self, row: usize, focus: &K) -> f64
     where
         K: PartialEq,
@@ -507,16 +600,25 @@ impl<K> DisplayLayout<K> {
                 self.scale.max(f64::EPSILON),
                 self.work_area,
                 self.size.0,
+                true,
                 self.auto_center,
             )
         })
     }
 
-    /// A row's pan in display points: how far committing it moves the strip.
+    /// A row's committed manual pan in display points: how far committing it
+    /// moves the strip.
     pub fn pan_points(&self, row: usize) -> f64 {
-        self.strips
-            .get(row)
-            .map_or(0.0, |strip| strip.pan / self.scale.max(f64::EPSILON))
+        self.committed_pan_points(row, false)
+    }
+
+    /// A row's committed pan in display points; when `picked` is `true` and
+    /// the row was keyboard-centered, returns `0.0` so the picked window lands
+    /// at paneru's normal strip position.
+    pub fn committed_pan_points(&self, row: usize, picked: bool) -> f64 {
+        self.strips.get(row).map_or(0.0, |strip| {
+            strip.committed_pan(picked) / self.scale.max(f64::EPSILON)
+        })
     }
 }
 
@@ -551,10 +653,10 @@ pub fn overview_move(op: &crate::commands::Operation) -> Option<Direction> {
 }
 
 /// Centre of a row's card where it shows while open: it moves with the
-/// row's pan.
+/// row's displayed pan.
 fn shown_centre<K>(strip: &StripPlacement<K>, window: &WindowPlacement<K>) -> (f64, f64) {
     let f = &window.overview;
-    (f.x + strip.pan + f.w / 2.0, f.y + f.h / 2.0)
+    (f.x + strip.shown_pan() + f.w / 2.0, f.y + f.h / 2.0)
 }
 
 /// The window next to `from` in `direction`, as the cards sit on screen,
@@ -705,7 +807,7 @@ fn entry_window<K: Clone>(
     let row_has_allowed = |row: usize| layout.strips[row].windows.iter().any(|w| allowed(&w.key));
     let row = match direction {
         Direction::Left | Direction::Right => {
-            let anchor = middle_row(layout)
+            let anchor = shown_middle_row(layout)
                 .or_else(|| layout.strips.iter().position(|s| s.active))
                 .unwrap_or(0);
             (0..layout.strips.len())
@@ -740,11 +842,9 @@ fn entry_window<K: Clone>(
     Some((row, key))
 }
 
-/// The row whose strip sits nearest the middle of the screen at the
-/// current scroll: the one the overview closes into.
-pub fn middle_row<K>(layout: &DisplayLayout<K>) -> Option<usize> {
+fn middle_row_at<K>(layout: &DisplayLayout<K>, scroll: f64) -> Option<usize> {
     let (top, bottom) = layout.margins;
-    let middle = top + (layout.size.1 - top - bottom) / 2.0 + layout.scroll;
+    let middle = top + (layout.size.1 - top - bottom) / 2.0 + scroll;
     let distance = |s: &StripPlacement<K>| (s.viewport_overview.centre().1 - middle).abs();
     layout
         .strips
@@ -752,6 +852,18 @@ pub fn middle_row<K>(layout: &DisplayLayout<K>) -> Option<usize> {
         .enumerate()
         .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
         .map(|(row, _)| row)
+}
+
+/// The row whose strip sits nearest the middle of the screen at the
+/// committed manual scroll: the one the overview closes into without a pick.
+pub fn middle_row<K>(layout: &DisplayLayout<K>) -> Option<usize> {
+    middle_row_at(layout, layout.scroll)
+}
+
+/// The row whose strip currently sits nearest the middle of the screen,
+/// accounting for keyboard-driven preview scroll (`view_scroll`).
+pub fn shown_middle_row<K>(layout: &DisplayLayout<K>) -> Option<usize> {
+    middle_row_at(layout, layout.shown_scroll())
 }
 
 /// Whether two layouts put everything in the same place (within half a
@@ -807,7 +919,7 @@ pub fn hit_test<K: Clone>(layout: &DisplayLayout<K>, x: f64, y: f64) -> Hit<K> {
             key: window.key.clone(),
         };
     }
-    let y = y + layout.scroll;
+    let y = y + layout.shown_scroll();
     layout
         .strips
         .iter()
@@ -817,7 +929,7 @@ pub fn hit_test<K: Clone>(layout: &DisplayLayout<K>, x: f64, y: f64) -> Hit<K> {
                 .windows
                 .iter()
                 .rev()
-                .find(|w| w.overview.contains(x - strip.pan, y))
+                .find(|w| w.overview.contains(x - strip.shown_pan(), y))
                 .map_or(
                     Hit::Strip {
                         virtual_index: strip.virtual_index,
@@ -832,11 +944,11 @@ pub fn hit_test<K: Clone>(layout: &DisplayLayout<K>, x: f64, y: f64) -> Hit<K> {
 
 /// Windows whose card is on screen (or within `margin` of it, so cards just
 /// scrolled away don't stop and restart) once the overview is fully open,
-/// given the current scroll and pans.
+/// given the current displayed scroll and pans.
 pub fn visible_windows<K>(layout: &DisplayLayout<K>, margin: f64) -> Vec<i32> {
     let screen = Rect::new(
         -margin,
-        layout.scroll - margin,
+        layout.shown_scroll() - margin,
         layout.size.0 + 2.0 * margin,
         layout.size.1 + 2.0 * margin,
     );
@@ -844,10 +956,11 @@ pub fn visible_windows<K>(layout: &DisplayLayout<K>, margin: f64) -> Vec<i32> {
         .strips
         .iter()
         .flat_map(|strip| {
+            let pan = strip.shown_pan();
             strip
                 .windows
                 .iter()
-                .filter(move |w| w.overview.offset(strip.pan, 0.0).intersects(&screen))
+                .filter(move |w| w.overview.offset(pan, 0.0).intersects(&screen))
         })
         .chain(&layout.floating)
         .map(|w| w.window_id)
@@ -886,11 +999,13 @@ pub fn reanchor<K: Clone + PartialEq>(
         let was_active = strip.active;
         strip.active = row == anchor;
         strip.viewport_rest = Rect::new(0.0, row_offset, width, height);
-        // What the user panned to is where the strip is left.
-        let pan = strip.pan / scale;
+        // What the user manually panned to is where the strip is left;
+        // keyboard-only centering is visual preview and is not committed.
+        let picked_row = picked && strip.active;
+        let pan = strip.committed_pan(picked_row) / scale;
         let shift = if strip.active {
             focus.map_or(0.0, |key| {
-                strip.focus_shift_points(key, scale, work_area, width, center)
+                strip.focus_shift_points(key, scale, work_area, width, picked_row, center)
             })
         } else {
             0.0
@@ -1201,6 +1316,82 @@ mod tests {
         assert_eq!(moved(Operation::Focus(Towards::First)), None);
         assert_eq!(moved(Operation::Virtual(Towards::Last)), None);
         assert_eq!(moved(Operation::Swap(Towards::West)), None);
+    }
+
+    #[test]
+    fn center_window_centres_narrow_and_edge_cards_without_mutating_committed_offsets() {
+        let strips = [
+            StripInput {
+                virtual_index: 0,
+                active: true,
+                // Narrow strip (800pt total on a 1600pt display): pan_range is (0, 0).
+                windows: vec![window(1, 0.0, None)],
+            },
+            StripInput {
+                virtual_index: 1,
+                active: false,
+                // Wide strip: 3 windows of 800pt = 2400pt.
+                windows: vec![
+                    window(2, 0.0, None),
+                    window(3, 800.0, None),
+                    window(4, 1600.0, None),
+                ],
+            },
+        ];
+        let mut layout = layout_display(SIZE, &strips, &[], 1.0, &Metrics::default());
+
+        // Narrow strip: pan_by cannot move it, yet center_window centres card 1 visually.
+        assert!(!layout.pan_by(0, 100.0));
+        assert!(layout.center_window(&1));
+        let narrow = &layout.strips[0];
+        let card1_centre = narrow.windows[0].overview.centre().0 + narrow.shown_pan();
+        assert!((card1_centre - narrow.viewport_overview.centre().0).abs() < 1e-6);
+        assert_eq!(narrow.pan, 0.0, "manual pan stays untouched");
+        assert_eq!(layout.pan_points(0), 0.0);
+
+        // Hit-testing follows the centred visual position.
+        let card1_x = narrow.windows[0].overview.x + narrow.shown_pan() + 5.0;
+        let card1_y = narrow.windows[0].overview.y - layout.shown_scroll() + 5.0;
+        assert_eq!(
+            hit_test(&layout, card1_x, card1_y),
+            Hit::Window {
+                key: 1,
+                virtual_index: 0,
+            }
+        );
+
+        // Centering a card on row 1 scrolls visually to row 1 and centres card 4 horizontally,
+        // without changing committed `scroll` (`middle_row` still reports row 0).
+        assert!(layout.center_window(&4));
+        assert_eq!(middle_row(&layout), Some(0));
+        assert_eq!(shown_middle_row(&layout), Some(1));
+        let wide = &layout.strips[1];
+        let card4_centre = wide.windows[2].overview.centre().0 + wide.shown_pan();
+        assert!((card4_centre - wide.viewport_overview.centre().0).abs() < 1e-6);
+        assert_eq!(wide.pan, 0.0);
+
+        // Re-centering an already centred card is a no-op.
+        assert!(!layout.center_window(&4));
+
+        // Reanchoring a picked card on row 1 lands at normal edge-clamped rest frame,
+        // not the off-edge visual preview pan.
+        let mut picked_layout = layout.clone();
+        reanchor(&mut picked_layout, 1, Some(&4), true);
+        assert!((picked_layout.strips[1].windows[2].rest.x - 800.0).abs() < 1e-6);
+
+        // Reanchoring with auto_center = true centres the picked card on close even
+        // when the user had previously trackpad-panned before keyboard centering.
+        let mut auto_layout = layout.clone();
+        auto_layout.auto_center = true;
+        auto_layout.strips[1].pan = -100.0;
+        reanchor(&mut auto_layout, 1, Some(&4), true);
+        assert!((auto_layout.strips[1].windows[2].rest.x - 400.0).abs() < 1e-6);
+
+        // Manual trackpad pan after keyboard centering adopts valid pan bounds and clears view_pan.
+        assert!(!layout.pan_by(0, -10.0), "narrow strip stays put on scroll");
+        assert!(layout.strips[0].view_pan.is_some());
+        assert!(layout.pan_by(1, 20.0));
+        assert!(layout.strips[1].view_pan.is_none());
     }
 
     #[test]

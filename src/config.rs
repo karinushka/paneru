@@ -1237,7 +1237,7 @@ fn resolve_menubar_color(hex: &str) -> (f64, f64, f64) {
 
 fn parse_hex_color(hex: &str) -> (f64, f64, f64) {
     let hex = hex.strip_prefix('#').unwrap_or(hex);
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return (1.0, 1.0, 1.0);
     }
     let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(255);
@@ -2857,6 +2857,7 @@ fn test_parse_hex_color_malformed_hex() {
     // Non-hex digits fall back to 255 per channel.
     assert_eq!(parse_hex_color("ZZZZZZ"), (1.0, 1.0, 1.0));
     assert_eq!(parse_hex_color("GG0000"), (1.0, 0.0, 0.0));
+    assert_eq!(parse_hex_color("#€€"), (1.0, 1.0, 1.0));
 }
 
 #[test]

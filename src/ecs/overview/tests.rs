@@ -1221,7 +1221,7 @@ fn a_picked_window_out_of_view_snaps_into_view() {
 }
 
 #[test]
-fn window_commands_do_nothing_while_the_overview_is_open() {
+fn window_commands_wait_for_the_overview_to_start_closing() {
     use std::sync::{Arc, Mutex};
 
     use crate::commands::{Direction as Compass, ResizeDirection};
@@ -1250,8 +1250,8 @@ fn window_commands_do_nothing_while_the_overview_is_open() {
     ];
     let before = Arc::new(Mutex::new(None));
     let (record, check) = (before.clone(), before);
-    let closed = Arc::new(Mutex::new(Vec::new()));
-    let (record_closed, check_closed) = (closed.clone(), closed);
+    let closing = Arc::new(Mutex::new(Vec::new()));
+    let (record_closing, check_closing) = (closing.clone(), closing);
     TestHarness::new()
         .with_windows(3)
         .on_iteration(0, move |world, _| {
@@ -1267,14 +1267,43 @@ fn window_commands_do_nothing_while_the_overview_is_open() {
                 before,
                 "nothing behind the open overview moved"
             );
-            world.insert_resource(OverviewPhase::Closed);
+            world.insert_resource(OverviewPhase::Closing);
         })
         .on_iteration(5, move |world, _| {
-            *record_closed.lock().unwrap() = frames(world);
+            *record_closing.lock().unwrap() = frames(world);
         })
         .on_iteration(6, move |world, _| {
-            let closed = check_closed.lock().unwrap().clone();
-            assert_ne!(frames(world), closed, "once closed, a resize works again");
+            let closing = check_closing.lock().unwrap().clone();
+            assert_ne!(frames(world), closing, "resize works while closing");
         })
         .run(commands);
+}
+
+#[test]
+fn mouse_display_commands_respect_overview_keyboard_ownership() {
+    let move_mouse = || Event::Command {
+        command: Command::Mouse(MouseMove::ToDisplay(EXT_DISPLAY_ID)),
+    };
+    dual_display_row_harness()
+        .on_iteration(0, |world, _| {
+            world.insert_resource(OverviewPhase::Open);
+        })
+        .on_iteration(1, |world, state| {
+            assert!(!focused_ids(world).contains(&200));
+            assert!(state.cursor_position().y >= 0);
+            world.insert_resource(OverviewSession(Some(ActiveSession {
+                displays: Vec::new(),
+                motion: Motion::Scrub(prebuilt()),
+                committed: false,
+                search: None,
+                selection: None,
+                reveal_on_open: false,
+            })));
+            world.insert_resource(OverviewPhase::Scrubbing);
+        })
+        .on_iteration(2, |world, state| {
+            assert_eq!(focused_ids(world), [200]);
+            assert!(state.cursor_position().y < 0);
+        })
+        .run(vec![tick(), move_mouse(), move_mouse()]);
 }

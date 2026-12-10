@@ -30,6 +30,7 @@ use crate::ecs::layout::{
     LayoutStrip, PARKED_STRIP_SLIVER, compensate_left_removal, origin_exposing,
     remove_left_column_width,
 };
+use crate::ecs::overview::OverviewInput;
 use crate::ecs::params::{ActiveDisplay, WindowCtx, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, Initializing, ManualStripOffset,
@@ -147,7 +148,8 @@ impl Plugin for WorkspaceEventsPlugin {
         app.add_systems(
             PreUpdate,
             (switch_virtual_workspace_bind, move_virtual_workspace_bind)
-                .in_set(super::PreUpdateSet::Dispatch),
+                .in_set(super::PreUpdateSet::Dispatch)
+                .after(OverviewInput),
         );
         app.add_systems(
             PreUpdate,

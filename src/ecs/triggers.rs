@@ -1226,8 +1226,8 @@ pub(super) fn window_destroyed_trigger(
 
 /// Drops a window's cached title when its app reports the title changed.
 ///
-/// Must run before the broadcast handler reads titles in `PostUpdate`, so a
-/// subscriber sees the new title in the same frame it changed.
+/// Runs before overview search and the broadcast handler read titles, so
+/// they see the new title in the same frame it changed.
 pub(super) fn invalidate_window_title(mut messages: MessageReader<Event>, windows: Windows) {
     for event in messages.read() {
         let Event::WindowTitleChanged { window_id } = &event else {

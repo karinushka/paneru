@@ -4,9 +4,8 @@
 //!
 //! The real windows are only touched through the regular paths: selecting
 //! a window focuses it, and focusing a window in a hidden row already
-//! activates that row (see `focus::virtual_strip_activated`). While the
-//! overview is open, hotkeys keep driving the real layout and the overview
-//! follows it (`overview_follow_layout`).
+//! activates that row (see `focus::virtual_strip_activated`). Directional
+//! hotkeys move the overview's selection while it owns keyboard input.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -20,8 +19,8 @@ use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Added, Changed, Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
-use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::on_message;
+use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemSet};
 use bevy::ecs::system::{Commands, Local, NonSend, NonSendMut, Query, Res, ResMut, SystemParam};
 use objc2_core_foundation::CGPoint;
 use tracing::debug;
@@ -156,6 +155,7 @@ struct ActiveSession {
     /// `None` until an arrow key, Tab or the search moves it: then the
     /// focused window carries the ring.
     selection: Option<Match>,
+    reveal_on_open: bool,
 }
 
 /// The window search: typed with the overview open, it dims every window
@@ -167,6 +167,13 @@ struct Search {
     matches: Vec<Match>,
     /// Where the selection goes on the next refresh.
     pick: SearchPick,
+    /// Cache failed title reads too, so typing never retries AX for each key.
+    labels: HashMap<i32, SearchLabel>,
+}
+
+struct SearchLabel {
+    title: Arc<str>,
+    app: Arc<str>,
 }
 
 /// Where a search refresh puts the selection.
@@ -221,20 +228,21 @@ impl ActiveSession {
     }
 }
 
-/// Synchronizes the lock-free event-tap flags ([`OVERVIEW_OPEN`] for trackpad
-/// scroll capture and [`OVERVIEW_ACCEPTS_KEYS`] for bare `Escape` / `Return`
-/// interception) with the current [`OverviewPhase`] and session motion.
-fn sync_tap_flags(phase: OverviewPhase, session: Option<&ActiveSession>) {
-    let open = phase.is_active();
-    let accepts_keys = match phase {
+/// Whether the overview has taken keyboard input from the real windows.
+fn accepts_keys(phase: OverviewPhase, session: Option<&ActiveSession>) -> bool {
+    match phase {
         OverviewPhase::Opening | OverviewPhase::Open => true,
         OverviewPhase::Scrubbing => session.is_some_and(|active| {
             !matches!(&active.motion, Motion::Scrub(scrub) if scrub.prebuilt_down_travel.is_some())
         }),
         OverviewPhase::Closed | OverviewPhase::Closing => false,
-    };
-    OVERVIEW_OPEN.store(open, Ordering::Relaxed);
-    OVERVIEW_ACCEPTS_KEYS.store(accepts_keys, Ordering::Relaxed);
+    }
+}
+
+/// Mirrors the current phase and session motion into the event tap.
+fn sync_tap_flags(phase: OverviewPhase, session: Option<&ActiveSession>) {
+    OVERVIEW_OPEN.store(phase.is_active(), Ordering::Relaxed);
+    OVERVIEW_ACCEPTS_KEYS.store(accepts_keys(phase, session), Ordering::Relaxed);
 }
 
 /// Session state for an active overview, kept separate from [`OverviewPhase`]
@@ -243,6 +251,27 @@ fn sync_tap_flags(phase: OverviewPhase, session: Option<&ActiveSession>) {
 /// [`OVERVIEW_ACCEPTS_KEYS`] synchronization.
 #[derive(Resource, Default)]
 struct OverviewSession(Option<ActiveSession>);
+
+/// Reads ownership from the current ECS session, including touch-down prebuilds.
+#[derive(SystemParam)]
+pub(crate) struct OverviewKeyboard<'w> {
+    phase: Option<Res<'w, OverviewPhase>>,
+    session: Option<Res<'w, OverviewSession>>,
+}
+
+impl OverviewKeyboard<'_> {
+    pub(crate) fn owns_input(&self) -> bool {
+        self.phase.as_ref().is_some_and(|phase| {
+            accepts_keys(
+                **phase,
+                self.session.as_ref().and_then(|session| session.0.as_ref()),
+            )
+        })
+    }
+}
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct OverviewInput;
 
 impl OverviewSession {
     fn activate(
@@ -260,6 +289,7 @@ impl OverviewSession {
             committed: false,
             search: None,
             selection: None,
+            reveal_on_open: false,
         });
         sync_tap_flags(*phase, Some(active));
         active
@@ -292,7 +322,9 @@ pub fn register_overview(app: &mut App) {
         .add_systems(
             PreUpdate,
             overview_handler
+                .in_set(OverviewInput)
                 .in_set(PreUpdateSet::Dispatch)
+                .after(super::triggers::invalidate_window_title)
                 .run_if(on_message::<OverviewEvent>),
         )
         .add_systems(Update, overview_tick.run_if(overview_tick_needed))
@@ -495,6 +527,9 @@ fn overview_handler(
                 let Some(active) = session.0.as_mut() else {
                     continue;
                 };
+                if *delta < 0.0 {
+                    dismiss_search(active, &mut manager);
+                }
                 let Motion::Scrub(scrub) = &mut active.motion else {
                     continue;
                 };
@@ -585,15 +620,21 @@ fn overview_handler(
             }
 
             Event::OverviewDismiss
-                if session
-                    .0
-                    .as_ref()
-                    .is_some_and(|active| active.search.is_some()) =>
+                if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening)
+                    && session
+                        .0
+                        .as_ref()
+                        .is_some_and(|active| active.search.is_some()) =>
             {
                 if let Some(active) = session.0.as_mut() {
-                    active.search = None;
+                    dismiss_search(active, &mut manager);
                 }
-                manager.set_search(None);
+            }
+
+            Event::WindowTitleChanged { window_id } => {
+                if let Some(search) = session.0.as_mut().and_then(|active| active.search.as_mut()) {
+                    search.labels.remove(window_id);
+                }
             }
 
             Event::OverviewAccept
@@ -724,6 +765,11 @@ fn overview_handler(
                         OverviewPhase::Opening => {
                             *phase = OverviewPhase::Open;
                             active.motion = Motion::Settled;
+                            if std::mem::take(&mut active.reveal_on_open)
+                                && let Some(selection) = active.selection
+                            {
+                                reveal_window(&mut active.displays, &mut manager, selection);
+                            }
                         }
                         _ => {}
                     }
@@ -1149,6 +1195,10 @@ fn settle(
     target: f64,
     scrub_velocity: f64,
 ) {
+    if target < 0.5 {
+        dismiss_search(active, manager);
+        active.reveal_on_open = false;
+    }
     let (from, current_velocity) = active.current_progress_and_velocity();
     let velocity = if matches!(active.motion, Motion::Scrub(_)) {
         scrub_velocity
@@ -1335,10 +1385,8 @@ fn overview_follow_needed(
     }
 }
 
-/// While open, re-snapshots the layout whenever paneru changed it (a hotkey
-/// scrolled a strip, switched rows, moved focus, or closed a window) and
-/// springs the cards to their new places, so the overview never shows stale
-/// positions.
+/// Springs the cards to their new positions when the underlying layout or
+/// focus changes while the overview is open.
 fn overview_follow_layout(
     mut session: ResMut<OverviewSession>,
     manager: Option<NonSendMut<OverviewManager>>,
@@ -1369,6 +1417,9 @@ fn overview_follow_layout(
         build_scenes(&mut manager, &scene, &entries, &info, 1.0);
     }
     active.displays = entries;
+    if let Some(search) = active.search.as_mut() {
+        search.labels.clear();
+    }
     // Windows may have come, gone or moved: find the selection again (or
     // drop it), and match again.
     if let Some(selection) = active.selection {
@@ -1507,11 +1558,23 @@ fn set_selection(
     let moved = selection.map(|m| m.key) != active.selection.map(|m| m.key);
     active.selection = selection;
     manager.set_selection(selection.map(|m| m.window_id));
+    if !moved {
+        return;
+    }
+    // The offset update applies the fully open geometry. Wait until the
+    // opening spring lands so keyboard navigation won't snap the panels.
+    active.reveal_on_open = reveal && !matches!(active.motion, Motion::Settled);
     if reveal
-        && moved
+        && !active.reveal_on_open
         && let Some(selection) = selection
     {
         reveal_window(&mut active.displays, manager, selection);
+    }
+}
+
+fn dismiss_search(active: &mut ActiveSession, manager: &mut OverviewManager) {
+    if active.search.take().is_some() {
+        manager.set_search(None);
     }
 }
 
@@ -1637,9 +1700,14 @@ fn refresh_search(active: &mut ActiveSession, manager: &mut OverviewManager, sce
                 if is_focused {
                     focused = Some(window.key);
                 }
-                let title = win.title().unwrap_or_default();
-                let app = app_name(scene, window.key);
-                let fields = [title.as_str(), app.as_str(), workspace.as_str()];
+                let label = search
+                    .labels
+                    .entry(window.window_id)
+                    .or_insert_with(|| SearchLabel {
+                        title: win.title().unwrap_or_default().into(),
+                        app: app_name(scene, window.key).into(),
+                    });
+                let fields = [&*label.title, &*label.app, workspace.as_str()];
                 if let Some(found) = search::find(&search.query, &fields) {
                     let at = Match {
                         display,
@@ -1651,8 +1719,8 @@ fn refresh_search(active: &mut ActiveSession, manager: &mut OverviewManager, sce
                     let label = CardMatch {
                         title_hits: hits.next().unwrap_or_default(),
                         app_hits: hits.next().unwrap_or_default(),
-                        title,
-                        app,
+                        title: label.title.clone(),
+                        app: label.app.clone(),
                     };
                     scored.push((found.score, at, label));
                 }

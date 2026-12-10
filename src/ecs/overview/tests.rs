@@ -162,6 +162,10 @@ fn overview_keys_search_edit_and_move() {
         key(&mut state, 126, "\u{F700}", NONE),
         KeyAction::Move(Direction::Up)
     );
+    // Modified arrows don't move the selection.
+    assert_eq!(key(&mut state, 123, "\u{F702}", CMD), KeyAction::None);
+    assert_eq!(key(&mut state, 125, "\u{F701}", OPT), KeyAction::None);
+    assert_eq!(key(&mut state, 124, "\u{F703}", SHIFT), KeyAction::None);
     // `/` starts an empty search; Tab, punctuation, shortcuts and
     // Option's symbols do nothing until then.
     assert_eq!(key(&mut state, 48, "\t", NONE), KeyAction::None);
@@ -171,6 +175,11 @@ fn overview_keys_search_edit_and_move() {
     assert_eq!(key(&mut state, 44, "/", CMD), KeyAction::None);
     assert!(state.is_none());
     assert_eq!(key(&mut state, 44, "/", NONE), KeyAction::Query);
+    // Deleting from an empty query is a no-op (no unnecessary search refresh).
+    assert_eq!(key(&mut state, 51, "\u{7f}", NONE), KeyAction::None);
+    assert_eq!(key(&mut state, 51, "\u{7f}", CMD), KeyAction::None);
+    assert_eq!(key(&mut state, 51, "\u{7f}", OPT), KeyAction::None);
+    assert_eq!(key(&mut state, 0, "\u{17}", CTRL), KeyAction::None);
     // Once searching, `/` is text (URLs have it).
     for text in ["g", "h", "/"] {
         assert_eq!(key(&mut state, 0, text, NONE), KeyAction::Query);
@@ -199,21 +208,25 @@ fn overview_keys_search_edit_and_move() {
         key(&mut state, 48, "\t", SHIFT),
         KeyAction::Step { forward: false }
     );
-    key(&mut state, 51, "\u{7f}", NONE);
+    assert_eq!(key(&mut state, 48, "\t", CMD), KeyAction::None);
+    assert_eq!(key(&mut state, 48, "\t", CTRL), KeyAction::None);
+    assert_eq!(key(&mut state, 48, "\t", OPT), KeyAction::None);
+    assert_eq!(key(&mut state, 51, "\u{7f}", NONE), KeyAction::Query);
     assert_eq!(query(&state), "gh");
-    key(&mut state, 51, "\u{7f}", CMD);
+    assert_eq!(key(&mut state, 51, "\u{7f}", CMD), KeyAction::Query);
     assert_eq!(query(&state), "", "Cmd-Backspace clears");
 
     for text in ["brave", " ", "git", "-", "hub"] {
         key(&mut state, 0, text, NONE);
     }
-    key(&mut state, 51, "\u{7f}", CTRL);
+    assert_eq!(key(&mut state, 51, "\u{7f}", CTRL), KeyAction::Query);
     assert_eq!(query(&state), "brave git-", "Control-Backspace: a word");
-    key(&mut state, 51, "\u{7f}", OPT);
+    assert_eq!(key(&mut state, 51, "\u{7f}", OPT), KeyAction::Query);
     assert_eq!(query(&state), "brave git", "Option-Backspace: the symbols");
-    key(&mut state, 13, "\u{17}", CTRL);
+    // Layout-independent Control-W (keycode differs on non-QWERTY layouts).
+    assert_eq!(key(&mut state, 6, "\u{17}", CTRL), KeyAction::Query);
     assert_eq!(query(&state), "brave ", "Control-W: a word");
-    key(&mut state, 13, "\u{17}", CTRL);
+    assert_eq!(key(&mut state, 13, "\u{17}", CTRL), KeyAction::Query);
     assert_eq!(query(&state), "", "and the space before the next one");
 }
 
@@ -787,7 +800,7 @@ fn session_lifecycle_and_drop_own_overview_open_flag() {
         // While closing, scroll stays captured (`OVERVIEW_OPEN`), while Escape
         // and Return pass straight through to the newly focused app.
         phase = OverviewPhase::Closing;
-        sync_tap_flags(phase, session.0.as_ref());
+        sync_tap_flags(phase, session.active.as_ref());
         assert!(OVERVIEW_OPEN.load(Ordering::Relaxed));
         assert!(!crate::overview::OVERVIEW_ACCEPTS_KEYS.load(Ordering::Relaxed));
 
@@ -1291,14 +1304,17 @@ fn mouse_display_commands_respect_overview_keyboard_ownership() {
         .on_iteration(1, |world, state| {
             assert!(!focused_ids(world).contains(&200));
             assert!(state.cursor_position().y >= 0);
-            world.insert_resource(OverviewSession(Some(ActiveSession {
-                displays: Vec::new(),
-                motion: Motion::Scrub(prebuilt()),
-                committed: false,
-                search: None,
-                selection: None,
-                reveal_on_open: false,
-            })));
+            world.insert_resource(OverviewSession {
+                active: Some(ActiveSession {
+                    displays: Vec::new(),
+                    motion: Motion::Scrub(prebuilt()),
+                    committed: false,
+                    search: None,
+                    selection: None,
+                    reveal_on_open: false,
+                }),
+                relinquished_input: false,
+            });
             world.insert_resource(OverviewPhase::Scrubbing);
         })
         .on_iteration(2, |world, state| {
@@ -1306,4 +1322,121 @@ fn mouse_display_commands_respect_overview_keyboard_ownership() {
             assert!(state.cursor_position().y < 0);
         })
         .run(vec![tick(), move_mouse(), move_mouse()]);
+}
+
+#[test]
+fn same_frame_close_suppresses_window_commands_until_next_frame() {
+    use crate::commands::Direction as Compass;
+
+    let commands = vec![
+        tick(),
+        // Iteration 1: overview relinquishes input in this frame while Focus(East)
+        // is also queued; WindowCommands must stay suppressed for the rest of the frame.
+        Event::Command {
+            command: Command::Window(Operation::Focus(Compass::East)),
+        },
+        // Iteration 2: `Last` cleared `relinquished_input`, so Focus(East) runs
+        // normally while `OverviewPhase::Closing`.
+        Event::Command {
+            command: Command::Window(Operation::Focus(Compass::East)),
+        },
+    ];
+    let focused_at_0 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (record, check) = (focused_at_0.clone(), focused_at_0);
+    let mut harness = TestHarness::new().with_windows(3);
+    register_overview(&mut harness.app);
+    harness
+        .on_iteration(0, move |world, _| {
+            let initial = focused_ids(world);
+            assert_eq!(initial, [0]);
+            *record.lock().unwrap() = initial;
+            // Simulate `overview_handler` transitioning Open -> Closing in `OverviewInput`.
+            world.insert_resource(OverviewPhase::Closing);
+            world.insert_resource(OverviewSession {
+                active: None,
+                relinquished_input: true,
+            });
+        })
+        .on_iteration(1, move |world, _| {
+            assert_eq!(
+                focused_ids(world),
+                *check.lock().unwrap(),
+                "Focus(East) must not double-dispatch in the same frame overview closed"
+            );
+            assert!(
+                !world.resource::<OverviewSession>().relinquished_input,
+                "Last must clear relinquished_input after the closing frame"
+            );
+        })
+        .on_iteration(2, move |world, _| {
+            assert_eq!(
+                focused_ids(world),
+                [1],
+                "focus command succeeds on the following closing frame"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn retain_live_search_labels_keeps_surviving_entries_and_drops_closed_ones() {
+    let e1 = Entity::from_raw_u32(1).unwrap();
+    let e2 = Entity::from_raw_u32(2).unwrap();
+    let layout = layout_display(
+        (1600.0, 1000.0),
+        &[StripInput {
+            virtual_index: 0,
+            active: true,
+            windows: vec![WindowInput {
+                key: e1,
+                window_id: 10,
+                layout_frame: Rect::new(0.0, 0.0, 800.0, 900.0),
+                real_frame: None,
+                focused: true,
+            }],
+        }],
+        &[FloatingInput {
+            key: e2,
+            window_id: 20,
+            frame: Rect::new(100.0, 100.0, 400.0, 300.0),
+            focused: false,
+        }],
+        1.0,
+        &Metrics::default(),
+    );
+    let displays = vec![DisplayEntry {
+        display_id: 1,
+        cg_bounds: Rect::new(0.0, 0.0, 1600.0, 1000.0),
+        layout,
+        strips: Vec::new(),
+        origins: Vec::new(),
+        parked: bevy::math::IVec2::ZERO,
+        rejected_floating: Arc::default(),
+    }];
+    let mut search = Search::default();
+    search.labels.insert(
+        10,
+        SearchLabel {
+            title: "".into(),
+            app: "HungApp".into(),
+        },
+    );
+    search.labels.insert(
+        20,
+        SearchLabel {
+            title: "Float".into(),
+            app: "FloatApp".into(),
+        },
+    );
+    search.labels.insert(
+        99,
+        SearchLabel {
+            title: "Closed".into(),
+            app: "Gone".into(),
+        },
+    );
+    retain_live_search_labels(&mut search, &displays);
+    assert!(search.labels.contains_key(&10));
+    assert!(search.labels.contains_key(&20));
+    assert!(!search.labels.contains_key(&99));
 }

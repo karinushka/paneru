@@ -2156,24 +2156,29 @@ mod tests {
             })
         ));
 
-        // Bare Escape -> OverviewDismiss, bare Return -> OverviewAccept.
+        // Bare Escape -> OverviewDismiss, bare Return / keypad Enter -> OverviewAccept.
         assert!(handler.handle_keypress(53, CGEventFlags(0)));
         assert!(matches!(receiver.try_recv(), Ok(Event::OverviewDismiss)));
 
         assert!(handler.handle_keypress(36, CGEventFlags(0)));
         assert!(matches!(receiver.try_recv(), Ok(Event::OverviewAccept)));
 
-        // Modified Escape / Return (e.g. Cmd+Escape) must NOT trigger dismiss/accept.
+        assert!(handler.handle_keypress(0x4C, CGEventFlags(0)));
+        assert!(matches!(receiver.try_recv(), Ok(Event::OverviewAccept)));
+
+        // Modified Escape / Return / keypad Enter (e.g. Cmd+Escape) must NOT trigger dismiss/accept.
         assert!(!handler.handle_keypress(53, CGEventFlags(0x0000_0008)));
         assert!(!handler.handle_keypress(36, CGEventFlags(0x0000_0008)));
+        assert!(!handler.handle_keypress(0x4C, CGEventFlags(0x0000_0008)));
         assert!(receiver.try_recv().is_err());
 
         // During touch-down prebuild or closing (`OVERVIEW_OPEN == true`,
-        // `OVERVIEW_ACCEPTS_KEYS == false`), bare Escape / Return pass through
-        // to the focused app instead of being swallowed.
+        // `OVERVIEW_ACCEPTS_KEYS == false`), bare Escape / Return / keypad Enter
+        // pass through to the focused app instead of being swallowed.
         crate::overview::OVERVIEW_ACCEPTS_KEYS.store(false, Ordering::Relaxed);
         assert!(!handler.handle_keypress(53, CGEventFlags(0)));
         assert!(!handler.handle_keypress(36, CGEventFlags(0)));
+        assert!(!handler.handle_keypress(0x4C, CGEventFlags(0)));
         assert!(receiver.try_recv().is_err());
     }
 }

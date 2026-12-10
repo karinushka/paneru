@@ -245,12 +245,30 @@ fn sync_tap_flags(phase: OverviewPhase, session: Option<&ActiveSession>) {
     OVERVIEW_ACCEPTS_KEYS.store(accepts_keys(phase, session), Ordering::Relaxed);
 }
 
+fn sync_keyboard_ownership(
+    phase: OverviewPhase,
+    session: Option<&ActiveSession>,
+    manager: &mut OverviewManager,
+) {
+    let accepts = accepts_keys(phase, session);
+    OVERVIEW_OPEN.store(phase.is_active(), Ordering::Relaxed);
+    OVERVIEW_ACCEPTS_KEYS.store(accepts, Ordering::Relaxed);
+    manager.set_wants_key(accepts);
+}
+
 /// Session state for an active overview, kept separate from [`OverviewPhase`]
 /// so pointer/gesture run conditions only inspect the 1-byte phase resource
 /// while `activate` / `close` / `Drop` own [`OVERVIEW_OPEN`] and
 /// [`OVERVIEW_ACCEPTS_KEYS`] synchronization.
 #[derive(Resource, Default)]
-struct OverviewSession(Option<ActiveSession>);
+struct OverviewSession {
+    active: Option<ActiveSession>,
+    /// Set when `overview_handler` relinquishes keyboard ownership midway
+    /// through a frame so `WindowCommands` and `mouse_to_next_display` running
+    /// `.after(OverviewInput)` in the same frame do not double-dispatch events
+    /// that arrived before the close trigger. Cleared in `Last`.
+    relinquished_input: bool,
+}
 
 /// Reads ownership from the current ECS session, including touch-down prebuilds.
 #[derive(SystemParam)]
@@ -261,12 +279,17 @@ pub(crate) struct OverviewKeyboard<'w> {
 
 impl OverviewKeyboard<'_> {
     pub(crate) fn owns_input(&self) -> bool {
-        self.phase.as_ref().is_some_and(|phase| {
-            accepts_keys(
-                **phase,
-                self.session.as_ref().and_then(|session| session.0.as_ref()),
-            )
-        })
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.relinquished_input)
+            || self.phase.as_ref().is_some_and(|phase| {
+                accepts_keys(
+                    **phase,
+                    self.session
+                        .as_ref()
+                        .and_then(|session| session.active.as_ref()),
+                )
+            })
     }
 }
 
@@ -283,7 +306,7 @@ impl OverviewSession {
     ) -> &mut ActiveSession {
         debug_assert!(next_phase.is_active());
         *phase = next_phase;
-        let active = self.0.insert(ActiveSession {
+        let active = self.active.insert(ActiveSession {
             displays,
             motion,
             committed: false,
@@ -298,7 +321,7 @@ impl OverviewSession {
     fn close(&mut self, phase: &mut OverviewPhase) -> Option<ActiveSession> {
         *phase = OverviewPhase::Closed;
         sync_tap_flags(*phase, None);
-        self.0.take()
+        self.active.take()
     }
 }
 
@@ -315,6 +338,10 @@ pub fn overview_inactive(phase: Option<Res<OverviewPhase>>) -> bool {
     phase.is_none_or(|phase| !phase.is_active())
 }
 
+fn clear_relinquished_input(mut session: ResMut<OverviewSession>) {
+    session.relinquished_input = false;
+}
+
 pub fn register_overview(app: &mut App) {
     app.add_message::<OverviewEvent>()
         .init_resource::<OverviewPhase>()
@@ -329,7 +356,14 @@ pub fn register_overview(app: &mut App) {
         )
         .add_systems(Update, overview_tick.run_if(overview_tick_needed))
         // After every layout system has written this frame's targets.
-        .add_systems(Last, configure_overview_follow(overview_follow_layout));
+        .add_systems(
+            Last,
+            (
+                configure_overview_follow(overview_follow_layout),
+                clear_relinquished_input
+                    .run_if(|session: Res<OverviewSession>| session.relinquished_input),
+            ),
+        );
 }
 
 fn configure_overview_follow<M>(
@@ -359,7 +393,7 @@ fn overview_tick(
         return;
     };
     if *phase == OverviewPhase::Scrubbing
-        && let Some(active) = session.0.as_mut()
+        && let Some(active) = session.active.as_mut()
         && matches!(&active.motion, Motion::Scrub(scrub) if scrub.timed_out(Instant::now()))
     {
         debug!("overview: scrub went quiet, releasing");
@@ -434,6 +468,7 @@ fn overview_handler(
         messages.clear();
         return;
     };
+    let owned_before = accepts_keys(*phase, session.active.as_ref());
     for OverviewEvent(event) in messages.read() {
         match event {
             Event::Command {
@@ -457,14 +492,14 @@ fn overview_handler(
                     }
                 }
                 OverviewPhase::Closing => {
-                    if let Some(active) = session.0.as_mut()
+                    if let Some(active) = session.active.as_mut()
                         && !active.committed
                     {
                         settle(&mut phase, active, &mut manager, 1.0, 0.0);
                     }
                 }
                 OverviewPhase::Open | OverviewPhase::Opening | OverviewPhase::Scrubbing => {
-                    if let Some(active) = session.0.as_mut() {
+                    if let Some(active) = session.active.as_mut() {
                         close(
                             &mut phase,
                             active,
@@ -503,7 +538,7 @@ fn overview_handler(
                         }),
                     );
                 } else {
-                    let Some(active) = session.0.as_mut() else {
+                    let Some(active) = session.active.as_mut() else {
                         continue;
                     };
                     if active.committed {
@@ -524,7 +559,7 @@ fn overview_handler(
                         });
                     }
                 }
-                let Some(active) = session.0.as_mut() else {
+                let Some(active) = session.active.as_mut() else {
                     continue;
                 };
                 if *delta < 0.0 {
@@ -536,10 +571,6 @@ fn overview_handler(
                 match scrub.downward_cancel(*delta) {
                     Some(true) => {
                         debug!("overview: swipe went down from closed, cancelling");
-                        // The panel may already have taken key focus.
-                        if let Some((_, entity)) = windows.focused() {
-                            commands.focus_entity(entity, true);
-                        }
                         finish_close(&mut phase, &mut session, &mut manager);
                         continue;
                     }
@@ -583,7 +614,7 @@ fn overview_handler(
             }
 
             Event::OverviewSwipeEnd if *phase == OverviewPhase::Scrubbing => {
-                if let Some(active) = session.0.as_mut() {
+                if let Some(active) = session.active.as_mut() {
                     release(
                         &mut phase,
                         active,
@@ -598,7 +629,7 @@ fn overview_handler(
             Event::OverviewClick { point }
                 if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening) =>
             {
-                if let Some(active) = session.0.as_mut() {
+                if let Some(active) = session.active.as_mut() {
                     select(
                         &mut phase,
                         active,
@@ -614,7 +645,8 @@ fn overview_handler(
             Event::OverviewScroll { point, dx, dy }
                 if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening) =>
             {
-                if let Some(active) = session.0.as_mut() {
+                if let Some(active) = session.active.as_mut() {
+                    active.reveal_on_open = false;
                     scroll(active, &mut manager, *point, *dx, *dy);
                 }
             }
@@ -622,27 +654,31 @@ fn overview_handler(
             Event::OverviewDismiss
                 if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening)
                     && session
-                        .0
+                        .active
                         .as_ref()
                         .is_some_and(|active| active.search.is_some()) =>
             {
-                if let Some(active) = session.0.as_mut() {
+                if let Some(active) = session.active.as_mut() {
                     dismiss_search(active, &mut manager);
                 }
             }
 
             Event::WindowTitleChanged { window_id } => {
-                if let Some(search) = session.0.as_mut().and_then(|active| active.search.as_mut()) {
+                if let Some(search) = session
+                    .active
+                    .as_mut()
+                    .and_then(|active| active.search.as_mut())
+                {
                     search.labels.remove(window_id);
                 }
             }
 
             Event::OverviewAccept
-                if session.0.as_ref().is_some_and(|active| {
+                if session.active.as_ref().is_some_and(|active| {
                     active.selection.is_some() || active.search.is_some()
                 }) =>
             {
-                let Some(active) = session.0.as_mut() else {
+                let Some(active) = session.active.as_mut() else {
                     continue;
                 };
                 // Searching with nothing matching: nothing to go to.
@@ -680,7 +716,7 @@ fn overview_handler(
                 // The focus commands move the selection while open; the
                 // usual handlers drop every window command meanwhile (see
                 // `commands::WindowCommands`).
-                if let Some(active) = session.0.as_mut()
+                if let Some(active) = session.active.as_mut()
                     && !active.committed
                     && let Some(direction) = overview_move(op)
                 {
@@ -695,7 +731,8 @@ fn overview_handler(
                 text,
                 modifiers,
             } if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening) => {
-                let Some(active) = session.0.as_mut().filter(|active| !active.committed) else {
+                let Some(active) = session.active.as_mut().filter(|active| !active.committed)
+                else {
                     continue;
                 };
                 match overview_key(&mut active.search, *code, text, *modifiers) {
@@ -723,11 +760,10 @@ fn overview_handler(
                     OverviewPhase::Open | OverviewPhase::Opening | OverviewPhase::Scrubbing
                 ) =>
             {
-                // The panel took key focus; hand it back.
-                if let Some((_, entity)) = windows.focused() {
-                    commands.focus_entity(entity, true);
+                if accepts_keys(*phase, session.active.as_ref()) {
+                    restore_key_focus(&windows, &mut commands);
                 }
-                if let Some(active) = session.0.as_mut() {
+                if let Some(active) = session.active.as_mut() {
                     restore_rests(&active.displays, &mut manager);
                     settle(&mut phase, active, &mut manager, 0.0, 0.0);
                 }
@@ -739,7 +775,7 @@ fn overview_handler(
                     OverviewPhase::Open | OverviewPhase::Opening | OverviewPhase::Scrubbing
                 ) =>
             {
-                if let Some(active) = session.0.as_mut()
+                if let Some(active) = session.active.as_mut()
                     && !active.committed
                 {
                     close(
@@ -755,7 +791,7 @@ fn overview_handler(
             }
 
             Event::OverviewTransitionDone { generation } => {
-                if let Some(active) = session.0.as_mut()
+                if let Some(active) = session.active.as_mut()
                     && matches!(active.motion, Motion::Spring { generation: g, .. } if g == *generation)
                 {
                     match *phase {
@@ -783,7 +819,10 @@ fn overview_handler(
 
             _ => {}
         }
-        sync_tap_flags(*phase, session.0.as_ref());
+        sync_keyboard_ownership(*phase, session.active.as_ref(), &mut manager);
+    }
+    if owned_before && !accepts_keys(*phase, session.active.as_ref()) {
+        session.relinquished_input = true;
     }
 }
 
@@ -809,6 +848,14 @@ fn finish_close(
     }
 }
 
+/// Hands macOS key focus back to the currently focused window when closing the
+/// overview without focusing a different one.
+fn restore_key_focus(windows: &Windows, commands: &mut Commands) {
+    if let Some((_, entity)) = windows.focused() {
+        commands.focus_entity(entity, true);
+    }
+}
+
 /// Ends a scrub: open or close depending on where and how fast it was let go.
 fn release(
     phase: &mut OverviewPhase,
@@ -825,13 +872,14 @@ fn release(
     let prebuilt = scrub.prebuilt_down_travel.is_some();
     scrub.last_sample = None;
     if prebuilt {
-        // Lifted without ever moving up: nothing was looked at, so
-        // nothing to commit.
+        // Lifted without ever moving up: never took key focus, nothing to commit.
         settle(phase, active, manager, 0.0, 0.0);
     } else if release_opens(p, v) {
         settle(phase, active, manager, 1.0, v);
     } else {
-        commit(active, manager, strips, windows, commands, None);
+        if !commit(active, manager, strips, windows, commands, None) {
+            restore_key_focus(windows, commands);
+        }
         settle(phase, active, manager, 0.0, v);
     }
 }
@@ -847,7 +895,9 @@ fn close(
     commands: &mut Commands,
     pick: Option<Pick>,
 ) {
-    commit(active, manager, strips, windows, commands, pick);
+    if !commit(active, manager, strips, windows, commands, pick) {
+        restore_key_focus(windows, commands);
+    }
     settle(phase, active, manager, 0.0, 0.0);
 }
 
@@ -863,6 +913,12 @@ struct Pick {
     focus: Option<Entity>,
 }
 
+struct WriteBack {
+    anchors: Vec<Option<Anchor>>,
+    wrote: bool,
+    focused: bool,
+}
+
 /// What you see is what you get: every strip the user panned is left where
 /// it shows, on every display, and the close animation lands there.
 ///
@@ -871,6 +927,8 @@ struct Pick {
 /// keeps it; a hidden row's remembered origin moves, for when it is shown
 /// again. When the pan took the focused window out of view, focus moves to
 /// the window nearest the middle, so paneru has nothing to scroll back for.
+///
+/// Returns whether `write_back` already issued a `focus_entity` command.
 fn commit(
     active: &mut ActiveSession,
     manager: &mut OverviewManager,
@@ -878,15 +936,16 @@ fn commit(
     windows: &Windows,
     commands: &mut Commands,
     pick: Option<Pick>,
-) {
-    let (anchors, wrote) = write_back(&active.displays, strips, windows, commands, pick.as_ref());
-    active.committed = wrote || pick.is_some();
-    for (entry, anchor) in active.displays.iter_mut().zip(anchors) {
+) -> bool {
+    let result = write_back(&active.displays, strips, windows, commands, pick.as_ref());
+    active.committed = result.wrote || pick.is_some();
+    for (entry, anchor) in active.displays.iter_mut().zip(result.anchors) {
         if let Some((virtual_index, focus)) = anchor {
             reanchor(&mut entry.layout, virtual_index, focus.as_ref());
         }
     }
     restore_rests(&active.displays, manager);
+    result.focused
 }
 
 /// The ECS half of [`commit`]: shows on each display the row the user left
@@ -899,15 +958,21 @@ fn write_back(
     windows: &Windows,
     commands: &mut Commands,
     pick: Option<&Pick>,
-) -> (Vec<Option<Anchor>>, bool) {
+) -> WriteBack {
     let focused = windows.focused().map(|(_, entity)| entity);
     displays.iter().enumerate().fold(
-        (Vec::with_capacity(displays.len()), false),
-        |(mut anchors, wrote), (index, entry)| {
-            let (anchor, row_wrote) =
+        WriteBack {
+            anchors: Vec::with_capacity(displays.len()),
+            wrote: false,
+            focused: false,
+        },
+        |mut acc, (index, entry)| {
+            let (anchor, row_wrote, row_focused) =
                 write_back_display(index, entry, focused, pick, strips, windows, commands);
-            anchors.push(anchor);
-            (anchors, wrote || row_wrote)
+            acc.anchors.push(anchor);
+            acc.wrote |= row_wrote;
+            acc.focused |= row_focused;
+            acc
         },
     )
 }
@@ -920,7 +985,7 @@ fn write_back_display(
     strips: &StripQuery,
     windows: &Windows,
     commands: &mut Commands,
-) -> (Option<Anchor>, bool) {
+) -> (Option<Anchor>, bool, bool) {
     let picked = pick.filter(|pick| pick.display == index);
     let (shown, target) = close_rows(&entry.layout, picked);
     // A picked window out of view: the strip goes straight to where it is
@@ -931,18 +996,18 @@ fn write_back_display(
         .map(|(row, key)| (row, entry.layout.exposing_points(row, &key)));
     let panned = keep_pans(entry, index, strips, windows, commands, expose);
     let Some(target) = target else {
-        return (None, panned);
+        return (None, panned, false);
     };
     let virtual_index = entry.layout.strips[target].virtual_index;
     let holds_focus = holds_focus(entry, shown, strips);
     let picked_focus = picked.and_then(|pick| pick.focus);
     let explicit_row = picked.and_then(|pick| pick.virtual_index).is_some();
-    let (focus, switched) = if !explicit_row
+    let (focus, switched, issued_focus) = if !explicit_row
         && Some(target) != shown
         && let (Some(old), Some(&new)) = (shown, entry.strips.get(target))
     {
         debug!("overview: display {index} closes into row {virtual_index}");
-        let focus = if holds_focus && pick.is_none() {
+        let (focus, issued) = if holds_focus && pick.is_none() {
             // paneru's own switch hides the old row and restores
             // the new one; focus goes to what is in the middle.
             if let Ok(mut strip) = commands.get_entity(new) {
@@ -952,7 +1017,7 @@ fn write_back_display(
             if let Some(key) = middle {
                 commands.focus_entity(key, true);
             }
-            middle
+            (middle, middle.is_some())
         } else {
             if holds_focus && picked.is_some() {
                 // Picked a floating shelf card on this display after
@@ -979,9 +1044,9 @@ fn write_back_display(
                     commands,
                 );
             }
-            picked_focus
+            (picked_focus, false)
         };
-        (focus, true)
+        (focus, true, issued)
     } else if picked.is_none()
         && pick.is_none()
         && let Some(focus_entity) = focused
@@ -989,11 +1054,15 @@ fn write_back_display(
     {
         debug!("overview: focused window panned out of view, focusing {key}");
         commands.focus_entity(key, true);
-        (Some(key), true)
+        (Some(key), true, true)
     } else {
-        (picked_focus, false)
+        (picked_focus, false, false)
     };
-    (Some((virtual_index, focus)), panned || switched)
+    (
+        Some((virtual_index, focus)),
+        panned || switched,
+        issued_focus,
+    )
 }
 
 /// The row a display shows now, and the one it closes into: the picked
@@ -1219,7 +1288,7 @@ fn settle(
     } else {
         OverviewPhase::Closing
     };
-    sync_tap_flags(*phase, Some(active));
+    sync_keyboard_ownership(*phase, Some(active), manager);
 }
 
 /// Trackpad scroll inside the open overview: mostly-horizontal motion pans
@@ -1303,15 +1372,17 @@ fn select_hit(
         _ => None,
     };
     // Pans first: a row shown by the click starts from its panned origin.
-    commit(active, manager, strips, windows, commands, pick);
+    let mut focused_any = commit(active, manager, strips, windows, commands, pick);
     match hit {
         Some((_, Hit::Window { key, virtual_index })) => {
             debug!("overview: selected window {key} on row {virtual_index}");
             commands.focus_entity(key, true);
+            focused_any = true;
         }
         Some((_, Hit::Floating { key })) => {
             debug!("overview: selected floating window {key}");
             commands.focus_entity(key, true);
+            focused_any = true;
         }
         Some((display, Hit::Strip { virtual_index })) => {
             let strip = active.displays.get(display).and_then(|entry| {
@@ -1329,6 +1400,9 @@ fn select_hit(
             }
         }
         _ => {}
+    }
+    if !focused_any {
+        restore_key_focus(windows, commands);
     }
     settle(phase, active, manager, 0.0, 0.0);
 }
@@ -1392,7 +1466,7 @@ fn overview_follow_layout(
     manager: Option<NonSendMut<OverviewManager>>,
     scene: Scene,
 ) {
-    let (Some(mut manager), Some(active)) = (manager, session.0.as_mut()) else {
+    let (Some(mut manager), Some(active)) = (manager, session.active.as_mut()) else {
         return;
     };
     let mut entries = gather_following(&scene, &active.displays);
@@ -1418,7 +1492,7 @@ fn overview_follow_layout(
     }
     active.displays = entries;
     if let Some(search) = active.search.as_mut() {
-        search.labels.clear();
+        retain_live_search_labels(search, &active.displays);
     }
     // Windows may have come, gone or moved: find the selection again (or
     // drop it), and match again.
@@ -1429,6 +1503,24 @@ fn overview_follow_layout(
         }
     }
     refresh_search(active, &mut manager, &scene);
+}
+
+/// Drops labels of windows that are no longer in the overview while keeping
+/// cached entries (including failed AX title reads) for surviving windows.
+fn retain_live_search_labels(search: &mut Search, displays: &[DisplayEntry]) {
+    let live: HashSet<i32> = displays
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .layout
+                .strips
+                .iter()
+                .flat_map(|strip| &strip.windows)
+                .chain(&entry.layout.floating)
+                .map(|window| window.window_id)
+        })
+        .collect();
+    search.labels.retain(|id, _| live.contains(id));
 }
 
 /// What a key does, editing the query in place.
@@ -1446,7 +1538,6 @@ fn overview_key(
 ) -> KeyAction {
     const TAB: u16 = 48;
     const BACKSPACE: u16 = 51;
-    const W: u16 = 13;
     const LEFT: u16 = 123;
     const RIGHT: u16 = 124;
     const DOWN: u16 = 125;
@@ -1459,7 +1550,11 @@ fn overview_key(
         _ => None,
     };
     if let Some(direction) = arrow {
-        return KeyAction::Move(direction);
+        return if keys.any() {
+            KeyAction::None
+        } else {
+            KeyAction::Move(direction)
+        };
     }
     let Some(search) = search.as_mut() else {
         if keys.command || keys.control {
@@ -1481,16 +1576,21 @@ fn overview_key(
         }
         return KeyAction::None;
     };
+    let before_len = search.query.len();
     match code {
-        TAB => {
+        TAB if !keys.command && !keys.control && !keys.option => {
             return KeyAction::Step {
                 forward: !keys.shift,
             };
         }
+        TAB => return KeyAction::None,
         BACKSPACE if keys.command => search.query.clear(),
         BACKSPACE if keys.option || keys.control => delete_word(&mut search.query),
-        W if keys.control && !keys.command => delete_word(&mut search.query),
         BACKSPACE => _ = search.query.pop(),
+        // Control-W arrives as ASCII ETB (`\u{17}`) regardless of keyboard layout.
+        _ if keys.control && !keys.command && !keys.option && text == "\u{17}" => {
+            delete_word(&mut search.query);
+        }
         _ if keys.command || keys.control => return KeyAction::None,
         _ => {
             // Function keys come as private-use characters, Escape and the
@@ -1504,6 +1604,9 @@ fn overview_key(
             }
             search.query.push_str(text);
         }
+    }
+    if search.query.len() == before_len {
+        return KeyAction::None;
     }
     search.pick = SearchPick::Best;
     KeyAction::Query

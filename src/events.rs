@@ -67,6 +67,12 @@ pub struct KeyModifiers {
     pub option: bool,
 }
 
+impl KeyModifiers {
+    pub const fn any(self) -> bool {
+        self.shift || self.command || self.control || self.option
+    }
+}
+
 /// Several variants carry a payload used only by the Lua bridge
 /// (`src/lua/convert.rs`). The dead-code lint is suppressed only when the
 /// `lua` feature is off, so it still applies to the build that ships.
@@ -341,12 +347,13 @@ impl Event {
         )
     }
 
-    /// Maps bare `Escape` (`0x35`) and `Return` (`0x24`) virtual keycodes to
-    /// their overview actions, shared by the `CGEvent` tap and `OverviewView`.
+    /// Maps bare `Escape` (`0x35`), `Return` (`0x24`), and keypad `Enter`
+    /// (`0x4C`) virtual keycodes to their overview actions, shared by the
+    /// `CGEvent` tap and `OverviewView`.
     pub const fn from_overview_keycode(keycode: u16) -> Option<Self> {
         match keycode {
             0x35 => Some(Self::OverviewDismiss),
-            0x24 => Some(Self::OverviewAccept),
+            0x24 | 0x4C => Some(Self::OverviewAccept),
             _ => None,
         }
     }

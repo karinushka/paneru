@@ -73,9 +73,6 @@ struct Target {
     window_id: Option<i32>,
 }
 
-/// Virtual keycode of the keypad's Enter, accepted like Return.
-const KEYPAD_ENTER: u16 = 0x4C;
-
 /// How long the panels wait for gating captures before showing anyway.
 const REVEAL_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -115,12 +112,18 @@ define_class!(
         fn key_down(&self, event: &NSEvent) {
             let sender = &self.ivars().sender;
             let code = event.keyCode();
-            if let Some(overview_event) = Event::from_overview_keycode(code) {
+            let flags = event.modifierFlags();
+            let modifiers = KeyModifiers {
+                shift: flags.contains(NSEventModifierFlags::Shift),
+                command: flags.contains(NSEventModifierFlags::Command),
+                control: flags.contains(NSEventModifierFlags::Control),
+                option: flags.contains(NSEventModifierFlags::Option),
+            };
+            if !modifiers.any()
+                && let Some(overview_event) = Event::from_overview_keycode(code)
+            {
                 _ = sender.send(overview_event);
-            } else if code == KEYPAD_ENTER {
-                _ = sender.send(Event::OverviewAccept);
             } else {
-                let flags = event.modifierFlags();
                 let text = event
                     .characters()
                     .map(|s| s.to_string())
@@ -128,12 +131,7 @@ define_class!(
                 _ = sender.send(Event::OverviewKey {
                     code,
                     text,
-                    modifiers: KeyModifiers {
-                        shift: flags.contains(NSEventModifierFlags::Shift),
-                        command: flags.contains(NSEventModifierFlags::Command),
-                        control: flags.contains(NSEventModifierFlags::Control),
-                        option: flags.contains(NSEventModifierFlags::Option),
-                    },
+                    modifiers,
                 });
             }
         }
@@ -345,6 +343,9 @@ pub struct OverviewManager {
     search: Option<SearchView>,
     /// The window the keyboard selection rings, instead of the focused one.
     selected: Option<i32>,
+    /// Whether the revealed overview panels should take `AppKit` key focus
+    /// (false during touch-down prebuilds and closing animations).
+    wants_key: bool,
 }
 
 /// What the window search shows: the query in the search field, and the
@@ -492,7 +493,24 @@ impl OverviewManager {
             icons: HashMap::new(),
             search: None,
             selected: None,
+            wants_key: false,
         }
+    }
+
+    fn focus_panel_if_wanted(&self) {
+        if self.wants_key
+            && self.reveal_since.is_none()
+            && let Some(panel) = self.panels.first()
+        {
+            panel.window.makeKeyWindow();
+        }
+    }
+
+    /// Controls whether the revealed overview panel should take `AppKit` key
+    /// focus.
+    pub fn set_wants_key(&mut self, wants_key: bool) {
+        self.wants_key = wants_key;
+        self.focus_panel_if_wanted();
     }
 
     /// Rings `window_id`'s card (`None`: the focused window's again).
@@ -883,8 +901,8 @@ impl OverviewManager {
             );
             for panel in &self.panels {
                 panel.window.setAlphaValue(1.0);
-                panel.window.makeKeyWindow();
             }
+            self.focus_panel_if_wanted();
             for panel in self.retired.drain(..) {
                 panel.window.orderOut(None);
             }
@@ -1356,6 +1374,7 @@ impl OverviewManager {
         self.reveal_since = None;
         self.search = None;
         self.selected = None;
+        self.wants_key = false;
         debug!(
             "overview: teardown took {:?} (hidden after {hidden:?})",
             started.elapsed()

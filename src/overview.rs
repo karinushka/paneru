@@ -504,11 +504,8 @@ pub enum Direction {
 }
 
 /// The overview move a window command stands for while the overview is
-/// open, if any: focus west/east go left/right, focus north/south and the
-/// virtual-workspace switches go up/down (rows are the virtual
-/// workspaces). The overview takes these from the handlers that would
-/// otherwise move the real focus behind it; every other command (and
-/// focus first/last/nth) still acts on the real layout.
+/// open, if any: focus west/east go left/right, focus north/south and
+/// directional virtual-workspace switches go up/down.
 pub fn overview_move(op: &crate::commands::Operation) -> Option<Direction> {
     use crate::commands::{Direction as Towards, Operation};
     match op {
@@ -519,11 +516,10 @@ pub fn overview_move(op: &crate::commands::Operation) -> Option<Direction> {
             Towards::South => Some(Direction::Down),
             _ => None,
         },
-        Operation::Virtual(towards) | Operation::FocusOrVirtual(towards) => match towards {
-            Towards::North => Some(Direction::Up),
-            Towards::South => Some(Direction::Down),
-            _ => None,
-        },
+        Operation::Virtual(Towards::North | Towards::West)
+        | Operation::FocusOrVirtual(Towards::North) => Some(Direction::Up),
+        Operation::Virtual(Towards::South | Towards::East)
+        | Operation::FocusOrVirtual(Towards::South) => Some(Direction::Down),
         _ => None,
     }
 }
@@ -1045,16 +1041,20 @@ mod tests {
             Some(Direction::Up)
         );
         assert_eq!(
+            moved(Operation::Virtual(Towards::West)),
+            Some(Direction::Up)
+        );
+        assert_eq!(
+            moved(Operation::Virtual(Towards::East)),
+            Some(Direction::Down)
+        );
+        assert_eq!(
             moved(Operation::FocusOrVirtual(Towards::South)),
             Some(Direction::Down)
         );
         assert_eq!(moved(Operation::Focus(Towards::First)), None);
         assert_eq!(moved(Operation::Virtual(Towards::Last)), None);
-        assert_eq!(
-            moved(Operation::Swap(Towards::West)),
-            None,
-            "acts on the layout"
-        );
+        assert_eq!(moved(Operation::Swap(Towards::West)), None);
     }
 
     #[test]

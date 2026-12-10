@@ -514,13 +514,20 @@ impl Animated {
     /// Clips to `clip` instead of the layer's own bounds and draws the ring
     /// on an outline around the layer, `gap` points out when fully open, so
     /// it doesn't cover the edge of what the layer shows.
-    pub(super) fn ring_outside(&mut self, clip: Retained<CALayer>, color: &CGColor, gap: f64) {
+    pub(super) fn ring_outside(
+        &mut self,
+        clip: Retained<CALayer>,
+        color: &CGColor,
+        width: f64,
+        gap: f64,
+    ) {
         self.layer.setMasksToBounds(false);
         clip.setMasksToBounds(true);
         let outline = CALayer::new();
         outline.setPosition(CGPoint::new(self.base.0 / 2.0, self.base.1 / 2.0));
         outline.setBorderColor(Some(color));
         self.layer.addSublayer(&outline);
+        self.ring = self.open_points(width);
         self.gap = self.open_points(gap);
         self.clip = Some(clip);
         self.outline = Some(outline);
@@ -536,31 +543,24 @@ impl Animated {
         if let Some(clip) = &self.clip {
             values.push((clip, corner, 0.0, self.corner));
         }
-        match &self.outline {
-            Some(outline) => {
-                let out = if self.ring > 0.0 {
-                    self.gap + self.ring
-                } else {
-                    0.0
-                };
-                values.extend([
-                    (&**outline, border, 0.0, self.ring),
-                    (outline, corner, 0.0, self.corner + out),
-                    (
-                        outline,
-                        ns_string!("bounds.size.width"),
-                        self.base.0,
-                        2.0 * out,
-                    ),
-                    (
-                        outline,
-                        ns_string!("bounds.size.height"),
-                        self.base.1,
-                        2.0 * out,
-                    ),
-                ]);
-            }
-            None => values.push((&*self.layer, border, 0.0, self.ring)),
+        if let Some(outline) = &self.outline {
+            let out = self.gap + self.ring;
+            values.extend([
+                (&**outline, border, 0.0, self.ring),
+                (outline, corner, 0.0, self.corner + out),
+                (
+                    outline,
+                    ns_string!("bounds.size.width"),
+                    self.base.0,
+                    2.0 * out,
+                ),
+                (
+                    outline,
+                    ns_string!("bounds.size.height"),
+                    self.base.1,
+                    2.0 * out,
+                ),
+            ]);
         }
         values
     }
@@ -573,9 +573,11 @@ impl Animated {
         }
     }
 
-    /// Shows the ring `width` points wide when fully open, or hides it.
-    pub(super) fn set_ring(&mut self, on: bool, width: f64) {
-        self.ring = if on { self.open_points(width) } else { 0.0 };
+    /// Changes selection without disturbing the ring's geometry animation.
+    pub(super) fn show_ring(&self, on: bool) {
+        if let Some(outline) = &self.outline {
+            outline.setHidden(!on);
+        }
     }
 
     /// Bounds-space length that renders as `points` when fully open.
@@ -755,6 +757,23 @@ mod tests {
 
     use super::*;
     use crate::overview::SPRING_RESPONSE;
+
+    #[test]
+    fn showing_a_ring_during_opening_preserves_its_animated_geometry() {
+        let frame = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let mut card = Animated::new(CALayer::new(), frame, frame, (1.0, 1.0));
+        card.corner = 12.0;
+        card.ring_outside(CALayer::new(), &color(1.0, 1.0, 1.0, 1.0), 4.0, 2.0);
+        card.show_ring(false);
+        card.set(0.25);
+
+        let outline = card.outline.as_ref().unwrap();
+        assert!(outline.isHidden());
+        card.show_ring(true);
+        assert!(!outline.isHidden());
+        assert!((outline.borderWidth() - 1.0).abs() < 1e-6);
+        assert!((card.layer.cornerRadius() - 3.0).abs() < 1e-6);
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     struct AnimIdentity {

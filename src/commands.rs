@@ -24,6 +24,7 @@ use crate::ecs::focus::{FocusHistory, PageHapticRequest};
 use crate::ecs::layout::{
     Column, LayoutStrip, MIN_WINDOW_HEIGHT, StackItem, clamp_origin_to_viewport, strip_signature,
 };
+use crate::ecs::overview::{OverviewInput, OverviewKeyboard};
 use crate::ecs::params::{ActiveDisplay, ActiveDisplayMut, Windows};
 use crate::ecs::scroll::{PageFocusRequest, PageGestureState, PageInFlight};
 use crate::ecs::{
@@ -86,7 +87,24 @@ struct PagingFocusParams<'w, 's> {
     strip_positions: StripPositions<'w, 's>,
     haptics: MessageWriter<'w, PageHapticRequest>,
     focus_history: Option<Res<'w, FocusHistory>>,
-    overview_phase: Option<Res<'w, crate::ecs::overview::OverviewPhase>>,
+}
+
+impl PagingFocusParams<'_, '_> {
+    fn read_focus_request(&mut self, overview_owns_input: bool) -> Option<Direction> {
+        let dispatched = matches!(self.page_state.in_flight, Some(PageInFlight::Dispatched));
+        if overview_owns_input {
+            self.page_requests.clear();
+            if dispatched {
+                self.page_state.in_flight = None;
+            }
+            return None;
+        }
+        let generation = self.page_state.generation;
+        self.page_requests
+            .read()
+            .find(|request| dispatched && request.generation == generation)
+            .map(|request| request.direction.clone())
+    }
 }
 
 /// Returns a strip's target `y` coordinate: its pending `RepositionMarker`
@@ -155,7 +173,8 @@ pub fn register_commands(app: &mut bevy::app::App) {
             command_swap_focus,
             snap_window,
         )
-            .in_set(crate::ecs::PreUpdateSet::Dispatch),
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .after(OverviewInput),
     );
     // A separate registration because the tuple above is already at Bevy's
     // 20-system limit.
@@ -171,7 +190,8 @@ pub fn register_commands(app: &mut bevy::app::App) {
             consume_windows_handler,
             expel_windows_handler,
         )
-            .in_set(crate::ecs::PreUpdateSet::Dispatch),
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .after(OverviewInput),
     );
     app.add_systems(
         PreUpdate,
@@ -265,24 +285,19 @@ fn cancel_resize_intent_on_focus(
 
 /// Where the handlers of window commands (`window …`) read them from.
 ///
-/// While the overview is open, the windows behind it aren't what the user
-/// is steering: every window command is read and dropped here, so none of
-/// them centres, resizes or moves a real window. The overview reads the
-/// few it uses (the focus moves) from the messages itself.
+/// While the overview owns keyboard input, it handles directional navigation
+/// and window commands leave the underlying layout alone.
 #[derive(SystemParam)]
 pub struct WindowCommands<'w, 's> {
     messages: MessageReader<'w, 's, Event>,
-    overview: Option<Res<'w, crate::ecs::overview::OverviewPhase>>,
+    overview: OverviewKeyboard<'w>,
 }
 
 pub fn filter_window_operations<'a, F: Fn(&Operation) -> bool>(
     commands: &'a mut WindowCommands,
     filter: F,
 ) -> impl Iterator<Item = &'a Operation> {
-    let held = commands
-        .overview
-        .as_ref()
-        .is_some_and(|overview| overview.is_active());
+    let held = commands.overview.owns_input();
     commands.messages.read().filter_map(move |event| {
         if let Event::Command {
             command: Command::Window(op),
@@ -505,55 +520,6 @@ fn active_focus_candidate(
     })
 }
 
-/// Next window to focus when `focused_entity` is `Unmanaged::Floating`, paired
-/// with whether to reshuffle the active strip: prefers a floating neighbour in
-/// `direction`, and while the overview is open falls back onto the active
-/// tiled strip so navigation never gets stuck on a lone floating card.
-fn floating_focus_target(
-    direction: &Direction,
-    focused_entity: Entity,
-    windows: &Windows,
-    window_manager: &WindowManager,
-    active_display: &ActiveDisplay,
-    workspaces: &Query<(&LayoutStrip, Entity, Option<&NativeFullscreenMarker>)>,
-    paging: &PagingFocusParams,
-) -> Option<(Entity, bool)> {
-    let active_strip = active_display.active_strip();
-    if let Some(entity) = nearest_float_in_direction(
-        direction,
-        focused_entity,
-        windows,
-        window_manager,
-        active_strip.id(),
-        active_display.bounds(),
-    ) {
-        return Some((entity, false));
-    }
-    if !paging
-        .overview_phase
-        .as_ref()
-        .is_some_and(|phase| phase.is_active())
-    {
-        return None;
-    }
-    paging
-        .focus_history
-        .as_ref()
-        .and_then(|history| history.last_managed(active_strip.id()))
-        .filter(|entity| active_strip.contains(*entity))
-        .or_else(|| {
-            active_focus_candidate(
-                direction,
-                focused_entity,
-                active_strip,
-                workspaces,
-                paging.focus_history.as_deref(),
-            )
-        })
-        .or_else(|| active_strip.all_columns().into_iter().next())
-        .map(|entity| (entity, true))
-}
-
 fn command_move_focus(
     mut messages: WindowCommands,
     windows: Windows,
@@ -563,6 +529,7 @@ fn command_move_focus(
     mut paging: PagingFocusParams,
     mut commands: Commands,
 ) {
+    let overview_owns_input = messages.overview.owns_input();
     let Some((direction, is_page)) =
         filter_window_operations(&mut messages, |op| matches!(op, Operation::Focus(_)))
             .find_map(|op| match op {
@@ -570,13 +537,9 @@ fn command_move_focus(
                 _ => None,
             })
             .or_else(|| {
-                let generation = paging.page_state.generation;
-                let dispatched =
-                    matches!(paging.page_state.in_flight, Some(PageInFlight::Dispatched));
-                paging.page_requests.read().find_map(|req| {
-                    (dispatched && req.generation == generation)
-                        .then(|| (req.direction.clone(), true))
-                })
+                paging
+                    .read_focus_request(overview_owns_input)
+                    .map(|direction| (direction, true))
             })
     else {
         return;
@@ -610,14 +573,13 @@ fn command_move_focus(
     if let Some((_, _, Some(Unmanaged::Floating))) = windows.get_managed(focused_entity)
         && !matches!(direction, Direction::Nth(_))
     {
-        if let Some((entity, reshuffle)) = floating_focus_target(
+        if let Some(entity) = nearest_float_in_direction(
             direction,
             focused_entity,
             &windows,
             &window_manager,
-            &active_display,
-            &workspaces,
-            &paging,
+            active_strip.id(),
+            active_display.bounds(),
         ) {
             focus_with_verification(
                 entity,
@@ -625,9 +587,6 @@ fn command_move_focus(
                 is_page.then_some(&mut *paging.page_state),
                 &mut commands,
             );
-            if reshuffle {
-                commands.reshuffle_around(entity);
-            }
         }
         return;
     }
@@ -1694,12 +1653,17 @@ fn to_next_display(
 #[instrument(level = Level::DEBUG, skip_all)]
 fn mouse_to_next_display(
     mut messages: MessageReader<Event>,
+    overview: OverviewKeyboard,
     windows: Windows,
     layout_strips: Query<(&LayoutStrip, Entity, Has<SelectedVirtualMarker>)>,
     displays: Query<&Display>,
     window_manager: Res<WindowManager>,
     mut commands: Commands,
 ) {
+    if overview.owns_input() {
+        messages.clear();
+        return;
+    }
     let Some(target) = messages.read().find_map(|event| match &event {
         Event::Command {
             command: Command::Mouse(MouseMove::ToNextDisplay),

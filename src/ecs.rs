@@ -422,6 +422,12 @@ pub fn register_systems(app: &mut bevy::app::App) {
 pub fn register_triggers(app: &mut bevy::app::App) {
     app.init_resource::<triggers::ConfirmedAppFocus>();
     app.add_systems(
+        PreUpdate,
+        triggers::invalidate_window_title
+            .in_set(PreUpdateSet::Dispatch)
+            .run_if(on_message::<Event>),
+    );
+    app.add_systems(
         Update,
         (
             triggers::front_switched_trigger,
@@ -429,7 +435,6 @@ pub fn register_triggers(app: &mut bevy::app::App) {
             triggers::application_event_trigger,
             triggers::dispatch_application_messages,
             triggers::window_destroyed_trigger,
-            triggers::invalidate_window_title,
             triggers::refresh_configuration_trigger,
             triggers::refresh_window_padding
                 .after(triggers::refresh_configuration_trigger)

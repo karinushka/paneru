@@ -192,6 +192,11 @@ struct Card {
 }
 
 impl Card {
+    fn update_ring(&self, selected: Option<i32>) {
+        self.animated
+            .show_ring(selected.map_or(self.focused, |id| id == self.window_id));
+    }
+
     fn shot(&self) -> Shot {
         Shot::Window {
             id: self.window_id,
@@ -354,8 +359,8 @@ pub struct SearchView {
 /// A matching window's app name and title, and the characters of each the
 /// query matched (highlighted on its card).
 pub struct CardMatch {
-    pub app: String,
-    pub title: String,
+    pub app: Arc<str>,
+    pub title: Arc<str>,
     pub app_hits: Vec<usize>,
     pub title_hits: Vec<usize>,
 }
@@ -494,7 +499,12 @@ impl OverviewManager {
     pub fn set_selection(&mut self, window_id: Option<i32>) {
         if self.selected != window_id {
             self.selected = window_id;
-            self.apply_search();
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            for card in self.panels.iter().flat_map(|panel| &panel.cards) {
+                card.update_ring(window_id);
+            }
+            CATransaction::commit();
         }
     }
 
@@ -507,6 +517,8 @@ impl OverviewManager {
     fn apply_search(&mut self) {
         CATransaction::begin();
         CATransaction::setAnimationDuration(0.12);
+        // Restore undimmed window images before the close spring starts.
+        CATransaction::setDisableActions(self.search.is_none());
         for panel in &mut self.panels {
             match &self.search {
                 Some(view) => {
@@ -545,12 +557,7 @@ impl OverviewManager {
                     .search
                     .as_ref()
                     .is_some_and(|view| !view.matched.contains(&card.window_id));
-                let ring = self
-                    .selected
-                    .map_or(card.focused, |id| id == card.window_id);
                 card.content.setOpacity(if dim { 0.25 } else { 1.0 });
-                card.animated.set_ring(ring, self.ring_width);
-                card.animated.decorate(1.0);
                 let label = self
                     .search
                     .as_ref()
@@ -984,7 +991,6 @@ impl OverviewManager {
                 let mut card =
                     Animated::new(CALayer::new(), window.rest, window.overview, (1.0, 1.0));
                 card.corner = card.open_points(CARD_RADIUS);
-                card.set_ring(window.focused, self.ring_width);
                 let content = CALayer::new();
                 content.setFrame(CGRect::new(
                     CGPoint::new(0.0, 0.0),
@@ -1014,8 +1020,13 @@ impl OverviewManager {
                 }
                 card.layer.addSublayer(&content);
                 let (r, g, b) = self.ring_color;
-                card.ring_outside(content.clone(), &color(r, g, b, 1.0), self.ring_gap);
-                Card {
+                card.ring_outside(
+                    content.clone(),
+                    &color(r, g, b, 1.0),
+                    self.ring_width,
+                    self.ring_gap,
+                );
+                let card = Card {
                     animated: card,
                     focused: window.focused,
                     search_label: None,
@@ -1024,7 +1035,9 @@ impl OverviewManager {
                     floating,
                     best,
                     rank,
-                }
+                };
+                card.update_ring(self.selected);
+                card
             };
 
         let mut rows = Vec::new();
@@ -1057,12 +1070,6 @@ impl OverviewManager {
                 bar
             });
             viewport.corner = viewport.open_points(CARD_RADIUS);
-            viewport
-                .layer
-                .setBorderColor(Some(&color(0.45, 0.65, 1.0, 0.9)));
-            // The focused card carries the ring; outlining the row's "screen"
-            // as well read as a second, misplaced focus border.
-            viewport.set_ring(false, 0.0);
             container.layer.addSublayer(&viewport.layer);
             viewport.set(0.0);
 
@@ -1281,7 +1288,6 @@ impl OverviewManager {
             let (rest, open) = container_frames(layout);
             panel.container.morph(rest, open, spring, duration);
             for (row, strip) in panel.rows.iter_mut().zip(&layout.strips) {
-                row.viewport.set_ring(false, 0.0);
                 row.viewport.morph(
                     strip.viewport_rest,
                     strip.viewport_overview,
@@ -1295,7 +1301,8 @@ impl OverviewManager {
             for (card, (window, _, best, rank)) in panel.cards.iter_mut().zip(cards_of(layout)) {
                 card.best = best;
                 card.rank = rank;
-                card.animated.set_ring(window.focused, self.ring_width);
+                card.focused = window.focused;
+                card.update_ring(self.selected);
                 card.animated
                     .morph(window.rest, window.overview, spring, duration);
             }

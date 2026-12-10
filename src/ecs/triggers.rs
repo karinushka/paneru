@@ -1723,6 +1723,22 @@ pub(super) fn apply_window_positions(
     }
 }
 
+/// Whether a `notify` event kind indicates that a watched config file's
+/// content or write time changed.
+///
+/// `RecommendedWatcher` (`FSEvents`) emits `Data(Content)`, while `notify` 9's
+/// `PollWatcher` emits `Data(Any)` for content changes and
+/// `Metadata(WriteTime)` for mtime-only changes.
+fn is_config_reload_event(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Modify(
+            ModifyKind::Metadata(MetadataKind::WriteTime)
+                | ModifyKind::Data(DataChange::Content | DataChange::Any),
+        )
+    )
+}
+
 pub(super) fn refresh_configuration_trigger(
     mut messages: MessageReader<Event>,
     window_manager: Res<WindowManager>,
@@ -1741,13 +1757,8 @@ pub(super) fn refresh_configuration_trigger(
             continue;
         };
 
-        match &event.kind {
-            EventKind::Modify(
-                // When using the RecommendedWatcher, the event triggers on file data.
-                // When using PollWatcher, it triggers on modification time.
-                ModifyKind::Metadata(MetadataKind::WriteTime)
-                | ModifyKind::Data(DataChange::Content),
-            ) => (),
+        match event.kind {
+            kind if is_config_reload_event(kind) => (),
             EventKind::Remove(_) => {
                 for path in &event.paths {
                     _ = watcher.unwatch(path).inspect_err(|err| {
@@ -2108,5 +2119,33 @@ where
         Ordering::Greater
     } else {
         Ordering::Equal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{AccessKind, CreateKind, RemoveKind, RenameMode};
+
+    #[test]
+    fn config_reload_event_matches_fsevents_and_poll_watcher_notify_v9() {
+        assert!(is_config_reload_event(EventKind::Modify(ModifyKind::Data(
+            DataChange::Content
+        ))));
+        assert!(is_config_reload_event(EventKind::Modify(ModifyKind::Data(
+            DataChange::Any
+        ))));
+        assert!(is_config_reload_event(EventKind::Modify(
+            ModifyKind::Metadata(MetadataKind::WriteTime)
+        )));
+        assert!(!is_config_reload_event(EventKind::Modify(
+            ModifyKind::Metadata(MetadataKind::Permissions)
+        )));
+        assert!(!is_config_reload_event(EventKind::Modify(
+            ModifyKind::Name(RenameMode::Any)
+        )));
+        assert!(!is_config_reload_event(EventKind::Create(CreateKind::File)));
+        assert!(!is_config_reload_event(EventKind::Remove(RemoveKind::File)));
+        assert!(!is_config_reload_event(EventKind::Access(AccessKind::Any)));
     }
 }

@@ -470,7 +470,7 @@ fn overview_handler(
     };
     let owned_before = accepts_keys(*phase, session.active.as_ref());
     for OverviewEvent(event) in messages.read() {
-        match event {
+        match &event {
             Event::Command {
                 command: Command::Overview,
             } => match *phase {

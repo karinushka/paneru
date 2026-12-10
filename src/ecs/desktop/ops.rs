@@ -706,7 +706,7 @@ pub(super) fn desktop_command_handler(
             flash_unavailable_once(&mut world.bridge_state, &mut world.commands);
             continue;
         }
-        match op {
+        match &op {
             DesktopOperation::Focus(target) => handle_focus(target, &mut bridge, &mut world),
             DesktopOperation::MoveWindow { target, move_focus } => {
                 handle_move_window(target, *move_focus, &mut bridge, &mut world);

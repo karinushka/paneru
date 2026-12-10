@@ -121,7 +121,7 @@ pub fn command_lua_handler(worker: Option<Res<LuaWorker>>, mut reader: MessageRe
     };
     let ids: Vec<u32> = reader
         .read()
-        .filter_map(|event| match event {
+        .filter_map(|event| match &event {
             Event::Command {
                 command: Command::Lua(id),
             } => Some(*id),

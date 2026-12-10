@@ -229,7 +229,7 @@ fn cancel_resize_intent(
         })
     };
     for event in messages.read() {
-        interrupted |= match event {
+        interrupted |= match &event {
             Event::Command { command } => match command {
                 Command::Window(
                     Operation::Resize(_)

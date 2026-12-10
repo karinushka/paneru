@@ -87,7 +87,7 @@ mlua = { version = "0.12", default-features = false, optional = true, features =
   "serialize",
   "async",
 ] }
-notify = { version = "8.0", features = ["macos_fsevent"] }
+notify = { version = "9.0", features = ["macos_fsevent"] }
 num_enum = "0.7"
 block2 = "0.6"
 objc2 = { version = "0.6", features = ["catch-all", "exception"] }

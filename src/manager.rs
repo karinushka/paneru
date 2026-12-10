@@ -554,7 +554,7 @@ impl WindowManagerApi for WindowManagerOS {
         let symlink = symlink_target(path);
 
         let mut watcher = if let Some(symlink) = symlink {
-            setup.with_follow_symlinks(true);
+            let setup = setup.with_follow_symlinks(true).with_compare_contents(true);
             let mut watcher = notify::PollWatcher::new(config_handler, setup)?;
             debug!("watching symlink target {} for changes.", symlink.display());
             watcher.watch(&symlink, RecursiveMode::NonRecursive)?;

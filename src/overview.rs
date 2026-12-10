@@ -631,23 +631,47 @@ pub enum Direction {
     Down,
 }
 
+/// A keyboard navigation move inside the open overview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverviewMove {
+    /// Step one card (or display) in a cardinal direction.
+    Step(Direction),
+    /// Jump to the first (leftmost) card in the current row.
+    RowFirst,
+    /// Jump to the last (rightmost) card in the current row.
+    RowLast,
+    /// Jump to the first (topmost) row on the current display.
+    StripFirst,
+    /// Jump to the last (bottommost) row on the current display.
+    StripLast,
+}
+
 /// The overview move a window command stands for while the overview is
-/// open, if any: focus west/east go left/right, focus north/south and
-/// directional virtual-workspace switches go up/down.
-pub fn overview_move(op: &crate::commands::Operation) -> Option<Direction> {
+/// open, if any: focus west/east go left/right, focus first/last jump to the
+/// ends of the current row, focus north/south and directional
+/// virtual-workspace switches go up/down, and virtual first/last jump to the
+/// first/last row.
+pub fn overview_move(op: &crate::commands::Operation) -> Option<OverviewMove> {
     use crate::commands::{Direction as Towards, Operation};
     match op {
         Operation::Focus(towards) => match towards {
-            Towards::West => Some(Direction::Left),
-            Towards::East => Some(Direction::Right),
-            Towards::North => Some(Direction::Up),
-            Towards::South => Some(Direction::Down),
-            _ => None,
+            Towards::West => Some(OverviewMove::Step(Direction::Left)),
+            Towards::East => Some(OverviewMove::Step(Direction::Right)),
+            Towards::North => Some(OverviewMove::Step(Direction::Up)),
+            Towards::South => Some(OverviewMove::Step(Direction::Down)),
+            Towards::First => Some(OverviewMove::RowFirst),
+            Towards::Last => Some(OverviewMove::RowLast),
+            Towards::Nth(_) => None,
         },
-        Operation::Virtual(Towards::North | Towards::West)
-        | Operation::FocusOrVirtual(Towards::North) => Some(Direction::Up),
-        Operation::Virtual(Towards::South | Towards::East)
-        | Operation::FocusOrVirtual(Towards::South) => Some(Direction::Down),
+        Operation::Virtual(towards) => match towards {
+            Towards::North | Towards::West => Some(OverviewMove::Step(Direction::Up)),
+            Towards::South | Towards::East => Some(OverviewMove::Step(Direction::Down)),
+            Towards::First => Some(OverviewMove::StripFirst),
+            Towards::Last => Some(OverviewMove::StripLast),
+            Towards::Nth(_) => None,
+        },
+        Operation::FocusOrVirtual(Towards::North) => Some(OverviewMove::Step(Direction::Up)),
+        Operation::FocusOrVirtual(Towards::South) => Some(OverviewMove::Step(Direction::Down)),
         _ => None,
     }
 }
@@ -779,6 +803,93 @@ pub fn neighbour_across_displays<K: PartialEq + Clone>(
         })?;
     let (row, key) = entry_window(target_layout, direction, &allowed)?;
     Some((target_display, row, key))
+}
+
+/// Navigates the overview selection from `(from_display, from)` according to
+/// `movement`, skipping cards rejected by `allowed` (e.g. non-matching cards
+/// while a search is active).
+///
+/// - [`OverviewMove::Step`] moves to the neighbouring card, crossing onto an
+///   adjacent display at the outer edge.
+/// - [`OverviewMove::RowFirst`] / [`OverviewMove::RowLast`] jump to the
+///   leftmost / rightmost allowed card in the current row (top window in a
+///   stacked column, matching `LayoutStrip::first` / `last`).
+/// - [`OverviewMove::StripFirst`] / [`OverviewMove::StripLast`] jump to the
+///   first / last row on `from_display` holding an allowed card, picking the
+///   card closest horizontally to `from` (or `None` when already on that row).
+pub fn navigate_across_displays<K: PartialEq + Clone>(
+    displays: &[(Rect, &DisplayLayout<K>)],
+    from_display: usize,
+    from: &K,
+    movement: OverviewMove,
+    allowed: impl Fn(&K) -> bool,
+) -> Option<(usize, usize, K)> {
+    match movement {
+        OverviewMove::Step(direction) => {
+            neighbour_across_displays(displays, from_display, from, direction, allowed)
+        }
+        OverviewMove::RowFirst | OverviewMove::RowLast => {
+            let &(_, layout) = displays.get(from_display)?;
+            let row = layout
+                .strips
+                .iter()
+                .position(|strip| strip.windows.iter().any(|w| &w.key == from))?;
+            let strip = &layout.strips[row];
+            let first = movement == OverviewMove::RowFirst;
+            let key = strip
+                .windows
+                .iter()
+                .filter(|w| allowed(&w.key))
+                .min_by(|a, b| {
+                    let (ax, ay) = shown_centre(strip, a);
+                    let (bx, by) = shown_centre(strip, b);
+                    let x_cmp = if first {
+                        ax.total_cmp(&bx)
+                    } else {
+                        bx.total_cmp(&ax)
+                    };
+                    x_cmp.then_with(|| ay.total_cmp(&by))
+                })?
+                .key
+                .clone();
+            Some((from_display, row, key))
+        }
+        OverviewMove::StripFirst | OverviewMove::StripLast => {
+            let &(_, layout) = displays.get(from_display)?;
+            let (from_row, here) = layout.strips.iter().enumerate().find_map(|(row, strip)| {
+                let window = strip.windows.iter().find(|w| &w.key == from)?;
+                Some((row, shown_centre(strip, window)))
+            })?;
+            let row_has_allowed =
+                |row: usize| layout.strips[row].windows.iter().any(|w| allowed(&w.key));
+            let target_row = if movement == OverviewMove::StripFirst {
+                (0..layout.strips.len()).find(|&row| row_has_allowed(row))?
+            } else {
+                (0..layout.strips.len())
+                    .rev()
+                    .find(|&row| row_has_allowed(row))?
+            };
+            if target_row == from_row {
+                return None;
+            }
+            let strip = &layout.strips[target_row];
+            let key = strip
+                .windows
+                .iter()
+                .filter(|w| allowed(&w.key))
+                .min_by(|a, b| {
+                    let (ax, ay) = shown_centre(strip, a);
+                    let (bx, by) = shown_centre(strip, b);
+                    (ax - here.0)
+                        .abs()
+                        .total_cmp(&(bx - here.0).abs())
+                        .then_with(|| (ay - here.1).abs().total_cmp(&(by - here.1).abs()))
+                })?
+                .key
+                .clone();
+            Some((from_display, target_row, key))
+        }
+    }
 }
 
 fn display_step_key(from: Rect, candidate: Rect, direction: Direction) -> (bool, f64, f64) {
@@ -1291,31 +1402,130 @@ mod tests {
         let moved = |op| overview_move(&op);
         assert_eq!(
             moved(Operation::Focus(Towards::West)),
-            Some(Direction::Left)
+            Some(OverviewMove::Step(Direction::Left))
         );
         assert_eq!(
             moved(Operation::Focus(Towards::South)),
-            Some(Direction::Down)
+            Some(OverviewMove::Step(Direction::Down))
         );
         assert_eq!(
+            moved(Operation::Focus(Towards::First)),
+            Some(OverviewMove::RowFirst)
+        );
+        assert_eq!(
+            moved(Operation::Focus(Towards::Last)),
+            Some(OverviewMove::RowLast)
+        );
+        assert_eq!(moved(Operation::Focus(Towards::Nth(0))), None);
+        assert_eq!(
             moved(Operation::Virtual(Towards::North)),
-            Some(Direction::Up)
+            Some(OverviewMove::Step(Direction::Up))
         );
         assert_eq!(
             moved(Operation::Virtual(Towards::West)),
-            Some(Direction::Up)
+            Some(OverviewMove::Step(Direction::Up))
         );
         assert_eq!(
             moved(Operation::Virtual(Towards::East)),
-            Some(Direction::Down)
+            Some(OverviewMove::Step(Direction::Down))
         );
         assert_eq!(
-            moved(Operation::FocusOrVirtual(Towards::South)),
-            Some(Direction::Down)
+            moved(Operation::Virtual(Towards::First)),
+            Some(OverviewMove::StripFirst)
         );
-        assert_eq!(moved(Operation::Focus(Towards::First)), None);
-        assert_eq!(moved(Operation::Virtual(Towards::Last)), None);
+        assert_eq!(
+            moved(Operation::Virtual(Towards::Last)),
+            Some(OverviewMove::StripLast)
+        );
+        assert_eq!(moved(Operation::Virtual(Towards::Nth(0))), None);
+        assert_eq!(moved(Operation::VirtualNumber(0)), None);
+        assert_eq!(
+            moved(Operation::FocusOrVirtual(Towards::South)),
+            Some(OverviewMove::Step(Direction::Down))
+        );
         assert_eq!(moved(Operation::Swap(Towards::West)), None);
+    }
+
+    #[test]
+    fn first_and_last_jumps_cover_rows_strips_stacks_and_search_filters() {
+        let stacked = |key, x, y| WindowInput {
+            layout_frame: Rect::new(x, y, 600.0, 480.0),
+            ..window(key, x, None)
+        };
+        let strips = [
+            StripInput {
+                virtual_index: 0,
+                active: false,
+                windows: vec![window(1, 0.0, None), window(2, 800.0, None)],
+            },
+            StripInput {
+                virtual_index: 1,
+                active: true,
+                windows: vec![
+                    stacked(3, 0.0, 30.0),
+                    stacked(4, 0.0, 520.0),
+                    window(5, 600.0, None),
+                    stacked(6, 1400.0, 30.0),
+                    stacked(7, 1400.0, 520.0),
+                ],
+            },
+            StripInput {
+                virtual_index: 2,
+                active: false,
+                windows: vec![window(8, 0.0, None), window(9, 1400.0, None)],
+            },
+        ];
+        let layout = layout_display(SIZE, &strips, &[], 1.0, &Metrics::default());
+        let displays = [(Rect::new(0.0, 0.0, SIZE.0, SIZE.1), &layout)];
+        let all = |_: &u32| true;
+
+        // Focus First / Last land on the top window of the leftmost / rightmost column.
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::RowFirst, all),
+            Some((0, 1, 3))
+        );
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::RowLast, all),
+            Some((0, 1, 6))
+        );
+        // Under a search filter, jumps land on the first / last matching card in the row.
+        let matching = |k: &u32| [4, 5, 7, 8].contains(k);
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::RowFirst, matching),
+            Some((0, 1, 4))
+        );
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::RowLast, matching),
+            Some((0, 1, 7))
+        );
+
+        // Virtual First / Last jump to the first / last row and pick the horizontally closest card.
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &6, OverviewMove::StripFirst, all),
+            Some((0, 0, 2))
+        );
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &6, OverviewMove::StripLast, all),
+            Some((0, 2, 9))
+        );
+        // Already on the first / last allowed row returns None.
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &2, OverviewMove::StripFirst, all),
+            None
+        );
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &9, OverviewMove::StripLast, all),
+            None
+        );
+        // With a search filter excluding row 0, StripFirst stays on row 1 -> None.
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::StripFirst, matching),
+            None
+        );
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::StripLast, matching),
+            Some((0, 2, 8))
+        );
     }
 
     #[test]

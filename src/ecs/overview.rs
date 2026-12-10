@@ -46,9 +46,9 @@ use crate::overview::view::{
 };
 use crate::overview::{
     Direction, DisplayLayout, FloatingInput, Hit, Metrics, OVERVIEW_ACCEPTS_KEYS, OVERVIEW_OPEN,
-    Rect, SPRING_RESPONSE, Spring, StripInput, WindowInput, hit_test, layout_display, middle_row,
-    neighbour_across_displays, overview_move, reanchor, release_opens, rubber_band, same_geometry,
-    shown_middle_row,
+    OverviewMove, Rect, SPRING_RESPONSE, Spring, StripInput, WindowInput, hit_test, layout_display,
+    middle_row, navigate_across_displays, overview_move, reanchor, release_opens, rubber_band,
+    same_geometry, shown_middle_row,
 };
 use crate::screen_capture;
 
@@ -718,11 +718,11 @@ fn overview_handler(
                 // `commands::WindowCommands`).
                 if let Some(active) = session.active.as_mut()
                     && !active.committed
-                    && let Some(direction) = overview_move(op)
+                    && let Some(movement) = overview_move(op)
                 {
                     let focused = windows.focused().map(|(_, entity)| entity);
                     let from = active.selection.map(|m| m.key).or(focused);
-                    move_selection(active, &mut manager, from, direction);
+                    move_selection(active, &mut manager, from, movement);
                 }
             }
 
@@ -749,7 +749,7 @@ fn overview_handler(
                     KeyAction::Move(direction) => {
                         let focused = windows.focused().map(|(_, entity)| entity);
                         let from = active.selection.map(|m| m.key).or(focused);
-                        move_selection(active, &mut manager, from, direction);
+                        move_selection(active, &mut manager, from, OverviewMove::Step(direction));
                     }
                 }
             }
@@ -1722,11 +1722,12 @@ fn dismiss_search(active: &mut ActiveSession, manager: &mut OverviewManager) {
 
 /// First allowed tiled window to start keyboard navigation on when focus or
 /// selection isn't currently on a tiled row (e.g. a floating window): prefers
-/// `preferred_display`'s active/middle row before falling back to other rows
-/// and displays.
+/// `preferred_display`'s active/middle row (or first/last row for strip jumps)
+/// before falling back to other rows and displays.
 fn fallback_tiled_selection(
     displays: &[DisplayEntry],
     preferred_display: Option<usize>,
+    movement: OverviewMove,
     allowed: impl Fn(&Entity) -> bool,
 ) -> Option<Match> {
     let display_order = preferred_display
@@ -1736,14 +1737,37 @@ fn fallback_tiled_selection(
         let Some(entry) = displays.get(display) else {
             continue;
         };
-        let active_row = shown_middle_row(&entry.layout)
-            .or_else(|| entry.layout.strips.iter().position(|strip| strip.active));
-        let row_order = active_row
-            .into_iter()
-            .chain((0..entry.layout.strips.len()).filter(|&r| Some(r) != active_row));
+        let row_count = entry.layout.strips.len();
+        let row_order: Vec<usize> = match movement {
+            OverviewMove::StripFirst => (0..row_count).collect(),
+            OverviewMove::StripLast => (0..row_count).rev().collect(),
+            _ => {
+                let active_row = shown_middle_row(&entry.layout)
+                    .or_else(|| entry.layout.strips.iter().position(|strip| strip.active));
+                active_row
+                    .into_iter()
+                    .chain((0..row_count).filter(|&r| Some(r) != active_row))
+                    .collect()
+            }
+        };
+        let pick_last = movement == OverviewMove::RowLast;
         for row in row_order {
             let strip = &entry.layout.strips[row];
-            if let Some(window) = strip.windows.iter().find(|w| allowed(&w.key)) {
+            let window = strip
+                .windows
+                .iter()
+                .filter(|w| allowed(&w.key))
+                .min_by(|a, b| {
+                    let (ax, ay) = a.overview.centre();
+                    let (bx, by) = b.overview.centre();
+                    let x_cmp = if pick_last {
+                        bx.total_cmp(&ax)
+                    } else {
+                        ax.total_cmp(&bx)
+                    };
+                    x_cmp.then_with(|| ay.total_cmp(&by))
+                });
+            if let Some(window) = window {
                 return Some(Match {
                     display,
                     key: window.key,
@@ -1756,17 +1780,17 @@ fn fallback_tiled_selection(
     None
 }
 
-/// An arrow key: the selection goes to the window that way on screen from
-/// `from` (the selection, else the focused window), crossing to an adjacent
-/// display at the edge and skipping windows the search doesn't match.
+/// Moves the keyboard selection from `from` (the selection, else the focused
+/// window) according to `movement`, skipping windows the search doesn't match.
 ///
-/// The arrows walk the rows: from a floating shelf window, they enter the
-/// active row of that display.
+/// Cardinal steps cross to an adjacent display at the edge; `RowFirst`/`RowLast`
+/// and `StripFirst`/`StripLast` stay on the current display. From a floating
+/// shelf window, navigation enters the tiled rows of that display.
 fn move_selection(
     active: &mut ActiveSession,
     manager: &mut OverviewManager,
     from: Option<Entity>,
-    direction: Direction,
+    movement: OverviewMove,
 ) {
     let matched: Option<HashSet<Entity>> = active
         .search
@@ -1776,7 +1800,12 @@ fn move_selection(
     let allowed = |key: &Entity| matched.as_ref().is_none_or(|set| set.contains(key));
     let located = from.and_then(|key| locate(&active.displays, key));
     let Some(from) = located.filter(|from| from.virtual_index.is_some()) else {
-        let first = fallback_tiled_selection(&active.displays, located.map(|m| m.display), allowed);
+        let first = fallback_tiled_selection(
+            &active.displays,
+            located.map(|m| m.display),
+            movement,
+            allowed,
+        );
         set_selection(active, manager, first, true);
         return;
     };
@@ -1786,7 +1815,7 @@ fn move_selection(
         .map(|entry| (entry.cg_bounds, &entry.layout))
         .collect();
     let Some((display, row, key)) =
-        neighbour_across_displays(&layouts, from.display, &from.key, direction, allowed)
+        navigate_across_displays(&layouts, from.display, &from.key, movement, allowed)
     else {
         // At an outer edge: the selection stays, but shows (it may have been
         // the focused window's ring until now).

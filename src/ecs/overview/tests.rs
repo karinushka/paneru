@@ -1565,10 +1565,30 @@ fn floating_fallback_prefers_floating_displays_active_row() {
             ],
         ),
     ];
-    let picked = fallback_tiled_selection(&displays, Some(1), |_| true).expect("a tiled window");
+    let picked = fallback_tiled_selection(
+        &displays,
+        Some(1),
+        OverviewMove::Step(Direction::Right),
+        |_| true,
+    )
+    .expect("a tiled window");
     assert_eq!(picked.display, 1);
     assert_eq!(picked.window_id, 3);
     assert_eq!(picked.virtual_index, Some(1));
+
+    // Virtual First / Last from a floating window land on the first / last row of that display.
+    let top_row = fallback_tiled_selection(&displays, Some(1), OverviewMove::StripFirst, |_| true)
+        .expect("first row");
+    assert_eq!(top_row.display, 1);
+    assert_eq!(top_row.window_id, 2);
+    assert_eq!(top_row.virtual_index, Some(0));
+
+    let bottom_row =
+        fallback_tiled_selection(&displays, Some(1), OverviewMove::StripLast, |_| true)
+            .expect("last row");
+    assert_eq!(bottom_row.display, 1);
+    assert_eq!(bottom_row.window_id, 3);
+    assert_eq!(bottom_row.virtual_index, Some(1));
 }
 
 #[test]
@@ -1717,4 +1737,37 @@ fn keyboard_row_jump_is_preview_only_on_toggle_close() {
             assert_eq!(selected, [0], "laptop stays on virtual row 0: {rows:?}");
         })
         .run(commands);
+}
+
+#[test]
+fn first_and_last_commands_route_as_overview_selection_moves() {
+    use crate::commands::Direction as Compass;
+
+    for op in [
+        Operation::Focus(Compass::First),
+        Operation::Focus(Compass::Last),
+        Operation::Virtual(Compass::First),
+        Operation::Virtual(Compass::Last),
+    ] {
+        assert!(
+            Event::Command {
+                command: Command::Window(op.clone()),
+            }
+            .moves_overview_selection(),
+            "{op:?} must route to overview selection"
+        );
+    }
+    for op in [
+        Operation::Focus(Compass::Nth(0)),
+        Operation::Virtual(Compass::Nth(0)),
+        Operation::VirtualNumber(0),
+    ] {
+        assert!(
+            !Event::Command {
+                command: Command::Window(op.clone()),
+            }
+            .moves_overview_selection(),
+            "{op:?} must not route to overview selection"
+        );
+    }
 }

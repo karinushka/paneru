@@ -94,6 +94,17 @@ pub(super) struct SearchBar {
 }
 
 impl SearchBar {
+    /// Shows or hides the search bar, running the caret blink animation only
+    /// while the bar is visible.
+    pub(super) fn set_visible(&self, visible: bool) {
+        self.bar.setHidden(!visible);
+        if visible {
+            blink(&self.caret);
+        } else {
+            self.caret.removeAnimationForKey(ns_string!("blink"));
+        }
+    }
+
     /// Moves the caret to the end of `query`.
     pub(super) fn place_caret(&self, query: &str) {
         // Before the placeholder when empty, as in a text field.
@@ -169,6 +180,7 @@ pub(super) fn search_bar(width: f64, top: f64, scale: f64) -> SearchBar {
     bar.setHidden(true);
 
     let count_w = 110.0;
+    let text_w = (w - 48.0 - count_w).max(1.0);
     let text = text_layer(
         "",
         &NSFont::boldSystemFontOfSize(SEARCH_FONT_SIZE),
@@ -179,7 +191,7 @@ pub(super) fn search_bar(width: f64, top: f64, scale: f64) -> SearchBar {
     let text_h = SEARCH_FONT_SIZE * 1.3;
     text.setFrame(CGRect::new(
         CGPoint::new(26.0, (h - text_h) / 2.0),
-        CGSize::new(w - 48.0 - count_w, text_h),
+        CGSize::new(text_w, text_h),
     ));
     bar.addSublayer(&text);
 
@@ -207,14 +219,13 @@ pub(super) fn search_bar(width: f64, top: f64, scale: f64) -> SearchBar {
     caret.setBackgroundColor(Some(&match_color()));
     caret.setCornerRadius(1.0);
     bar.addSublayer(&caret);
-    blink(&caret);
     SearchBar {
         bar,
         text,
         count,
         caret,
         text_x: 26.0,
-        text_w: w - 48.0 - count_w,
+        text_w,
     }
 }
 

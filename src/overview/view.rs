@@ -523,6 +523,7 @@ impl OverviewManager {
                 card.update_ring(window_id);
             }
             CATransaction::commit();
+            CATransaction::flush();
         }
     }
 
@@ -566,9 +567,9 @@ impl OverviewManager {
                         match_color()
                     };
                     bar.bar.setBorderColor(Some(&edge));
-                    bar.bar.setHidden(false);
+                    bar.set_visible(true);
                 }
-                None => panel.search.bar.setHidden(true),
+                None => panel.search.set_visible(false),
             }
             for card in &mut panel.cards {
                 let dim = self
@@ -593,6 +594,7 @@ impl OverviewManager {
             }
         }
         CATransaction::commit();
+        CATransaction::flush();
     }
 
     /// Turns window capture on or off (see [`Self::previews`]); applies from
@@ -783,7 +785,7 @@ impl OverviewManager {
         self.live_due = None;
         self.live_synced = false;
         self.live.invalidate_lookup();
-        if self.search.is_some() || self.selected.is_some() {
+        if self.search.is_some() {
             self.apply_search();
         }
         let built = started.elapsed();
@@ -1198,7 +1200,6 @@ impl OverviewManager {
         generation
     }
 
-    /// Live preview limits, see the fields.
     /// The ring around the focused or selected card, for the next build.
     pub fn set_ring_style(&mut self, color: (f64, f64, f64), width: f64, gap: f64) {
         self.ring_color = color;
@@ -1206,6 +1207,7 @@ impl OverviewManager {
         self.ring_gap = gap;
     }
 
+    /// Live preview limits, see the fields.
     pub fn set_live_limits(&mut self, max: usize, margin: f64) {
         self.max_live = max;
         self.live_margin = margin;

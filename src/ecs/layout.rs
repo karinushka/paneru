@@ -1765,6 +1765,7 @@ struct StripScrollContext<'a> {
     strip_entity: Entity,
     strip_origin: Origin,
     strip_target: Origin,
+    strip_repositioning: bool,
     display_bounds: IRect,
     raw_display_bounds: IRect,
     is_new_activation: bool,
@@ -1797,6 +1798,7 @@ fn resolve_strip_scroll_context<'a>(
         strip_entity,
         strip_origin: strip_position.0,
         strip_target,
+        strip_repositioning: strip_reposition.is_some(),
         display_bounds: display.actual_display_bounds(dock, config),
         raw_display_bounds: display.bounds(),
         // A strip with `PreviousStripPosition` is either parked off-screen or
@@ -1945,6 +1947,10 @@ pub(super) fn reshuffle_layout_strip(
             {
                 return;
             }
+        }
+
+        if !ctx.strip_repositioning && strip_position == ctx.strip_origin {
+            return;
         }
 
         trace!("reshuffle_layout_strip: triggered for entity {entity}, offset {strip_position}");

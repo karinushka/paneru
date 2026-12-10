@@ -39,45 +39,66 @@ pub struct Found {
     pub hits: Vec<Vec<usize>>,
 }
 
+/// A parsed search query ready to run against many windows without
+/// re-parsing its terms per window.
+pub struct Query {
+    atoms: Vec<Atom>,
+}
+
+impl Query {
+    pub fn parse(query: &str) -> Self {
+        let atoms = query
+            .split_whitespace()
+            .map(|term| Atom::parse(term, CaseMatching::Ignore, Normalization::Smart))
+            .filter(|atom| !atom.needle_text().is_empty())
+            .collect();
+        Self { atoms }
+    }
+
+    /// Matches this query against a window's `fields`. `None` when some term
+    /// matches none of the fields (or a `!term` matches one). An empty query
+    /// matches everything with score 0 and no hits.
+    pub fn find(&self, fields: &[&str]) -> Option<Found> {
+        MATCHER.with_borrow_mut(|matcher| {
+            let mut found = Found {
+                score: 0,
+                hits: vec![Vec::new(); fields.len()],
+            };
+            for atom in &self.atoms {
+                if atom.negative {
+                    // `Atom` answers "doesn't contain" per field: all must agree.
+                    let mut buf = Vec::new();
+                    for field in fields {
+                        atom.score(Utf32Str::new(field, &mut buf), matcher)?;
+                    }
+                    continue;
+                }
+                let (field, score, positions) = fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, field)| {
+                        let (score, positions) = match_field(atom, field, matcher)?;
+                        Some((i, score, positions))
+                    })
+                    .max_by_key(|&(i, score, _)| (score, std::cmp::Reverse(i)))?;
+                found.score += i32::from(score);
+                found.hits[field].extend(positions);
+            }
+            for hits in &mut found.hits {
+                hits.sort_unstable();
+                hits.dedup();
+            }
+            Some(found)
+        })
+    }
+}
+
 /// Matches `query` against a window's `fields`. `None` when some term
 /// matches none of the fields (or a `!term` matches one). An empty query
 /// matches everything with score 0 and no hits.
+#[cfg(test)]
 pub fn find(query: &str, fields: &[&str]) -> Option<Found> {
-    MATCHER.with_borrow_mut(|matcher| {
-        let mut found = Found {
-            score: 0,
-            hits: vec![Vec::new(); fields.len()],
-        };
-        for term in query.split_whitespace() {
-            let atom = Atom::parse(term, CaseMatching::Ignore, Normalization::Smart);
-            if atom.needle_text().is_empty() {
-                continue;
-            }
-            if atom.negative {
-                // `Atom` answers "doesn't contain" per field: all must agree.
-                let mut buf = Vec::new();
-                for field in fields {
-                    atom.score(Utf32Str::new(field, &mut buf), matcher)?;
-                }
-                continue;
-            }
-            let (field, score, positions) = fields
-                .iter()
-                .enumerate()
-                .filter_map(|(i, field)| {
-                    let (score, positions) = match_field(&atom, field, matcher)?;
-                    Some((i, score, positions))
-                })
-                .max_by_key(|&(i, score, _)| (score, std::cmp::Reverse(i)))?;
-            found.score += i32::from(score);
-            found.hits[field].extend(positions);
-        }
-        for hits in &mut found.hits {
-            hits.sort_unstable();
-            hits.dedup();
-        }
-        Some(found)
-    })
+    Query::parse(query).find(fields)
 }
 
 /// Score and matched character positions of `atom` in `field`.
@@ -121,32 +142,42 @@ fn word_start(text: Utf32Str<'_>, at: usize) -> bool {
 
 /// `positions` index what the matcher matched over; the highlighting
 /// counts `char`s. That is the field's bytes when it is ASCII or folds to
-/// it (`e` + a combining accent), else one character per grapheme.
+/// it (`e` + a combining accent), else one entry per grapheme. Expanding a
+/// matched grapheme to all of its `char` indices keeps combining marks and
+/// multi-codepoint clusters styled as a single CoreText run.
 fn char_positions(field: &str, haystack: Utf32Str<'_>, positions: Vec<usize>) -> Vec<usize> {
     if field.is_ascii() {
         return positions;
     }
-    let starts: Vec<usize> = if haystack.is_ascii() {
-        // Byte offset → char index, for the bytes that start a char.
-        let mut starts = vec![usize::MAX; field.len()];
-        for (char_index, (byte, _)) in field.char_indices().enumerate() {
-            starts[byte] = char_index;
+    if haystack.is_ascii() {
+        // Byte offset → (start_char, end_char) of the grapheme starting there.
+        let mut ranges: Vec<Option<(usize, usize)>> = vec![None; field.len()];
+        let mut char_index = 0;
+        for (byte, grapheme) in field.grapheme_indices(true) {
+            let len = grapheme.chars().count();
+            ranges[byte] = Some((char_index, char_index + len));
+            char_index += len;
         }
-        starts
+        positions
+            .into_iter()
+            .filter_map(|i| ranges.get(i).copied().flatten())
+            .flat_map(|(start, end)| start..end)
+            .collect()
     } else {
-        field
+        let ranges: Vec<(usize, usize)> = field
             .graphemes(true)
             .scan(0, |at, grapheme| {
                 let start = *at;
                 *at += grapheme.chars().count();
-                Some(start)
+                Some((start, *at))
             })
+            .collect();
+        positions
+            .into_iter()
+            .filter_map(|i| ranges.get(i).copied())
+            .flat_map(|(start, end)| start..end)
             .collect()
-    };
-    positions
-        .into_iter()
-        .filter_map(|i| starts.get(i).copied().filter(|&c| c != usize::MAX))
-        .collect()
+    }
 }
 
 #[cfg(test)]
@@ -259,9 +290,13 @@ mod tests {
 
     #[test]
     fn hits_count_chars() {
-        // "e" + a combining acute folds to ASCII: matched over bytes.
+        // "e" + a combining acute folds to ASCII: matched over bytes, and
+        // matching "e" highlights its combining accent too so CoreText keeps
+        // the grapheme in one attribute run.
         let found = find("noir", &["Cafe\u{301} noir"]).unwrap();
         assert_eq!(found.hits, vec![vec![6, 7, 8, 9]]);
+        let found = find("cafe", &["Cafe\u{301} noir"]).unwrap();
+        assert_eq!(found.hits, vec![vec![0, 1, 2, 3, 4]]);
         // An emoji family is one grapheme of several chars.
         let found = find("noir", &["\u{1F468}\u{200D}\u{1F469} Café noir"]).unwrap();
         assert_eq!(found.hits, vec![vec![9, 10, 11, 12]]);

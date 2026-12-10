@@ -47,8 +47,8 @@ use crate::overview::view::{
 use crate::overview::{
     Direction, DisplayLayout, FloatingInput, Hit, Metrics, OVERVIEW_ACCEPTS_KEYS, OVERVIEW_OPEN,
     Rect, SPRING_RESPONSE, Spring, StripInput, WindowInput, exposing_shift, hit_test,
-    layout_display, middle_row, neighbour, overview_move, reanchor, release_opens, rubber_band,
-    same_geometry,
+    layout_display, middle_row, neighbour_across_displays, overview_move, reanchor, release_opens,
+    rubber_band, same_geometry,
 };
 use crate::screen_capture;
 
@@ -901,8 +901,9 @@ fn close(
     settle(phase, active, manager, 0.0, 0.0);
 }
 
-/// The row a display closes into, and the window to bring into view there.
-type Anchor = (u32, Option<Entity>);
+/// The row a display closes into, the window to bring into view there, and
+/// whether that window was explicitly picked (allows `auto_center`).
+type Anchor = (u32, Option<Entity>, bool);
 
 /// A card or row the user clicked to close into.
 struct Pick {
@@ -923,10 +924,11 @@ struct WriteBack {
 /// it shows, on every display, and the close animation lands there.
 ///
 /// The shown row's strip moves at once (the panel covers the real windows
-/// while they get there), marked as placed by hand so paneru's reshuffle
-/// keeps it; a hidden row's remembered origin moves, for when it is shown
-/// again. When the pan took the focused window out of view, focus moves to
-/// the window nearest the middle, so paneru has nothing to scroll back for.
+/// while they get there), marked as placed by hand when manually panned so
+/// paneru's reshuffle keeps it; a hidden row's remembered origin moves, for
+/// when it is shown again. When the pan took the focused window out of view,
+/// focus moves to the window nearest the middle, so paneru has nothing to
+/// scroll back for.
 ///
 /// Returns whether `write_back` already issued a `focus_entity` command.
 fn commit(
@@ -940,8 +942,8 @@ fn commit(
     let result = write_back(&active.displays, strips, windows, commands, pick.as_ref());
     active.committed = result.wrote || pick.is_some();
     for (entry, anchor) in active.displays.iter_mut().zip(result.anchors) {
-        if let Some((virtual_index, focus)) = anchor {
-            reanchor(&mut entry.layout, virtual_index, focus.as_ref());
+        if let Some((virtual_index, focus, picked)) = anchor {
+            reanchor(&mut entry.layout, virtual_index, focus.as_ref(), picked);
         }
     }
     restore_rests(&active.displays, manager);
@@ -988,12 +990,12 @@ fn write_back_display(
 ) -> (Option<Anchor>, bool, bool) {
     let picked = pick.filter(|pick| pick.display == index);
     let (shown, target) = close_rows(&entry.layout, picked);
-    // A picked window out of view: the strip goes straight to where it is
-    // exposed (where the cards land), rather than paneru scrolling it there
-    // with an animation once the focus arrives.
+    // A picked window out of view (or off-centre under `auto_center`): the
+    // strip goes straight to where the cards land, rather than paneru
+    // animating a scroll once the focus arrives.
     let expose = picked
         .and_then(|pick| Some((target?, pick.focus?)))
-        .map(|(row, key)| (row, entry.layout.exposing_points(row, &key)));
+        .map(|(row, key)| (row, entry.layout.focus_shift_points(row, &key)));
     let panned = keep_pans(entry, index, strips, windows, commands, expose);
     let Some(target) = target else {
         return (None, panned, false);
@@ -1059,7 +1061,7 @@ fn write_back_display(
         (picked_focus, false, false)
     };
     (
-        Some((virtual_index, focus)),
+        Some((virtual_index, focus, picked.is_some())),
         panned || switched,
         issued_focus,
     )
@@ -1118,7 +1120,7 @@ fn preview_close(
                     None
                 };
                 let virtual_index = layout.strips[target].virtual_index;
-                reanchor(&mut layout, virtual_index, focus.as_ref());
+                reanchor(&mut layout, virtual_index, focus.as_ref(), false);
             }
             layout
         })
@@ -1150,26 +1152,41 @@ fn keep_pans(
         .iter()
         .enumerate()
         .filter_map(|(row, strip)| {
+            let pan_dx = entry.layout.pan_points(row);
             let extra = expose
                 .filter(|(at, _)| *at == row)
                 .map_or(0.0, |(_, dx)| dx);
             #[allow(clippy::cast_possible_truncation, reason = "on-screen points")]
-            let dx = (entry.layout.pan_points(row) + extra).round() as i32;
+            let user_panned = pan_dx.round() as i32 != 0;
+            #[allow(clippy::cast_possible_truncation, reason = "on-screen points")]
+            let dx = (pan_dx + extra).round() as i32;
             (dx != 0)
-                .then(|| Some((strip, *entry.strips.get(row)?, *entry.origins.get(row)?, dx)))
+                .then(|| {
+                    Some((
+                        strip,
+                        *entry.strips.get(row)?,
+                        *entry.origins.get(row)?,
+                        dx,
+                        user_panned,
+                    ))
+                })
                 .flatten()
         })
-        .fold(false, |_, (strip, entity, base_origin, dx)| {
+        .fold(false, |_, (strip, entity, base_origin, dx, user_panned)| {
             let origin = base_origin + bevy::math::IVec2::new(dx, 0);
             debug!(
                 "overview: keeping row {} of display {index} panned by {dx} at {origin}",
                 strip.virtual_index
             );
             if strip.active {
-                let signature = strips
-                    .get(entity)
-                    .ok()
-                    .map(|strip| strip_signature(strip.1, windows));
+                let signature = user_panned
+                    .then(|| {
+                        strips
+                            .get(entity)
+                            .ok()
+                            .map(|strip| strip_signature(strip.1, windows))
+                    })
+                    .flatten();
                 if let Ok(mut strip_cmds) = commands.get_entity(entity) {
                     // Remove Scrolling before writing Position so `scroll_stopped`
                     // cannot overwrite overview's committed pan with a bound edge.
@@ -1177,6 +1194,8 @@ fn keep_pans(
                     strip_cmds.try_insert(Position(origin));
                     if let Some(signature) = signature {
                         strip_cmds.try_insert(ManualStripOffset { signature });
+                    } else {
+                        strip_cmds.try_remove::<ManualStripOffset>();
                     }
                 }
                 spawn_snap_strip_guard(entity, commands);
@@ -1681,12 +1700,48 @@ fn dismiss_search(active: &mut ActiveSession, manager: &mut OverviewManager) {
     }
 }
 
+/// First allowed tiled window to start keyboard navigation on when focus or
+/// selection isn't currently on a tiled row (e.g. a floating window): prefers
+/// `preferred_display`'s active/middle row before falling back to other rows
+/// and displays.
+fn fallback_tiled_selection(
+    displays: &[DisplayEntry],
+    preferred_display: Option<usize>,
+    allowed: impl Fn(&Entity) -> bool,
+) -> Option<Match> {
+    let display_order = preferred_display
+        .into_iter()
+        .chain((0..displays.len()).filter(|&i| Some(i) != preferred_display));
+    for display in display_order {
+        let Some(entry) = displays.get(display) else {
+            continue;
+        };
+        let active_row = middle_row(&entry.layout)
+            .or_else(|| entry.layout.strips.iter().position(|strip| strip.active));
+        let row_order = active_row
+            .into_iter()
+            .chain((0..entry.layout.strips.len()).filter(|&r| Some(r) != active_row));
+        for row in row_order {
+            let strip = &entry.layout.strips[row];
+            if let Some(window) = strip.windows.iter().find(|w| allowed(&w.key)) {
+                return Some(Match {
+                    display,
+                    key: window.key,
+                    window_id: window.window_id,
+                    virtual_index: Some(strip.virtual_index),
+                });
+            }
+        }
+    }
+    None
+}
+
 /// An arrow key: the selection goes to the window that way on screen from
-/// `from` (the selection, else the focused window), skipping windows the
-/// search doesn't match.
+/// `from` (the selection, else the focused window), crossing to an adjacent
+/// display at the edge and skipping windows the search doesn't match.
 ///
-/// The arrows walk the rows: a window on the floating shelf is no place to
-/// start from, and none of them lands there.
+/// The arrows walk the rows: from a floating shelf window, they enter the
+/// active row of that display.
 fn move_selection(
     active: &mut ActiveSession,
     manager: &mut OverviewManager,
@@ -1699,45 +1754,33 @@ fn move_selection(
         .filter(|search| !search.query.is_empty())
         .map(|search| search.matches.iter().map(|m| m.key).collect());
     let allowed = |key: &Entity| matched.as_ref().is_none_or(|set| set.contains(key));
-    let from = from
-        .and_then(|key| locate(&active.displays, key))
-        .filter(|from| from.virtual_index.is_some());
-    let Some(from) = from else {
-        // Nothing to start from (no focused window shows in a row): the
-        // first window.
-        let first = active
-            .displays
-            .iter()
-            .enumerate()
-            .find_map(|(display, entry)| {
-                entry.layout.strips.iter().find_map(|strip| {
-                    let window = strip.windows.iter().find(|w| allowed(&w.key))?;
-                    Some(Match {
-                        display,
-                        key: window.key,
-                        window_id: window.window_id,
-                        virtual_index: Some(strip.virtual_index),
-                    })
-                })
-            });
+    let located = from.and_then(|key| locate(&active.displays, key));
+    let Some(from) = located.filter(|from| from.virtual_index.is_some()) else {
+        let first = fallback_tiled_selection(&active.displays, located.map(|m| m.display), allowed);
         set_selection(active, manager, first, true);
         return;
     };
-    let layout = &active.displays[from.display].layout;
-    let Some((row, key)) = neighbour(layout, &from.key, direction, allowed) else {
-        // At an edge: the selection stays, but shows (it may have been the
-        // focused window's ring until now).
+    let layouts: Vec<_> = active
+        .displays
+        .iter()
+        .map(|entry| (entry.cg_bounds, &entry.layout))
+        .collect();
+    let Some((display, row, key)) =
+        neighbour_across_displays(&layouts, from.display, &from.key, direction, allowed)
+    else {
+        // At an outer edge: the selection stays, but shows (it may have been
+        // the focused window's ring until now).
         set_selection(active, manager, Some(from), false);
         return;
     };
-    let strip = &layout.strips[row];
+    let strip = &active.displays[display].layout.strips[row];
     let window_id = strip
         .windows
         .iter()
         .find(|w| w.key == key)
         .map_or(0, |w| w.window_id);
     let next = Match {
-        display: from.display,
+        display,
         key,
         window_id,
         virtual_index: Some(strip.virtual_index),
@@ -1777,6 +1820,7 @@ fn refresh_search(active: &mut ActiveSession, manager: &mut OverviewManager, sce
     let Some(search) = active.search.as_mut() else {
         return;
     };
+    let compiled = search::Query::parse(&search.query);
     let mut focused = None;
     let mut scored = Vec::new();
     for (display, entry) in active.displays.iter().enumerate() {
@@ -1811,7 +1855,7 @@ fn refresh_search(active: &mut ActiveSession, manager: &mut OverviewManager, sce
                         app: app_name(scene, window.key).into(),
                     });
                 let fields = [&*label.title, &*label.app, workspace.as_str()];
-                if let Some(found) = search::find(&search.query, &fields) {
+                if let Some(found) = compiled.find(&fields) {
                     let at = Match {
                         display,
                         key: window.key,
@@ -2073,6 +2117,7 @@ fn gather_inner(
                 f64::from(viewport.min.x) - origin.0,
                 f64::from(viewport.max.x) - origin.0,
             );
+            layout.auto_center = scene.config.auto_center();
             Some(DisplayEntry {
                 display_id,
                 cg_bounds: display_rect,

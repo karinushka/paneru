@@ -1325,6 +1325,84 @@ fn mouse_display_commands_respect_overview_keyboard_ownership() {
 }
 
 #[test]
+fn a_picked_window_with_auto_center_centres_without_manual_offset() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use bevy::ecs::lifecycle::Add;
+    use bevy::ecs::observer::On;
+
+    let config = Config::try_from("[options]\nauto_center = true\n").expect("config");
+    let harness = TestHarness::new().with_config(config);
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    for i in 0..5 {
+        let origin = Origin::new(i * TEST_WINDOW_WIDTH, TEST_MENUBAR_HEIGHT);
+        harness.mock_state.spawn_window(
+            TEST_PROCESS_ID,
+            TEST_WORKSPACE_ID,
+            100 + i,
+            IRect::from_corners(origin, origin + size),
+        );
+    }
+    let x_of = |world: &mut World, id: i32| window_origin(world, id).expect("the window").x;
+    let animated = Arc::new(AtomicBool::new(false));
+    let spy = animated.clone();
+    harness
+        .on_iteration(0, move |world, _| {
+            let spy = spy.clone();
+            world.add_observer(move |_: On<Add<RepositionMarker>>| {
+                spy.store(true, Ordering::Relaxed);
+            });
+            world
+                .run_system_once(|scene: Scene, windows: Windows, mut commands: Commands| {
+                    let entries = gather(&scene, None);
+                    let entry = &entries[0];
+                    let row = entry
+                        .layout
+                        .strips
+                        .iter()
+                        .position(|strip| strip.active)
+                        .expect("a shown row");
+                    let key = entry.layout.strips[row]
+                        .windows
+                        .iter()
+                        .find(|w| w.window_id == 104)
+                        .map(|w| w.key)
+                        .expect("window 104 has a card");
+                    let pick = Pick {
+                        display: 0,
+                        virtual_index: Some(entry.layout.strips[row].virtual_index),
+                        focus: Some(key),
+                    };
+                    write_back(
+                        &entries,
+                        &scene.strips,
+                        &windows,
+                        &mut commands,
+                        Some(&pick),
+                    );
+                    commands.focus_entity(key, true);
+                })
+                .expect("commit runs");
+        })
+        .on_iteration(1, move |world, _| {
+            let expected_x = (TEST_DISPLAY_WIDTH - TEST_WINDOW_WIDTH) / 2;
+            assert_eq!(x_of(world, 104), expected_x, "centred on display");
+            assert!(
+                !animated.load(Ordering::Relaxed),
+                "snapped to centre without animation"
+            );
+            let mut manual = world.query::<&ManualStripOffset>();
+            assert_eq!(
+                manual.iter(world).count(),
+                0,
+                "unpanned pick must not leave ManualStripOffset suppressing auto_center"
+            );
+        })
+        .run(vec![tick(); 2]);
+}
+
+#[test]
 fn same_frame_close_suppresses_window_commands_until_next_frame() {
     use crate::commands::Direction as Compass;
 
@@ -1439,4 +1517,56 @@ fn retain_live_search_labels_keeps_surviving_entries_and_drops_closed_ones() {
     assert!(search.labels.contains_key(&10));
     assert!(search.labels.contains_key(&20));
     assert!(!search.labels.contains_key(&99));
+}
+
+#[test]
+fn floating_fallback_prefers_floating_displays_active_row() {
+    let e = |n| Entity::from_raw_u32(n).unwrap();
+    let win = |n: u32, x: f64| WindowInput {
+        key: e(n),
+        window_id: n.cast_signed(),
+        layout_frame: Rect::new(x, 0.0, 600.0, 800.0),
+        real_frame: None,
+        focused: false,
+    };
+    let entry = |display_id: u32, x_off: f64, strips: Vec<StripInput<Entity>>| DisplayEntry {
+        display_id,
+        cg_bounds: Rect::new(x_off, 0.0, 1600.0, 1000.0),
+        layout: layout_display((1600.0, 1000.0), &strips, &[], 1.0, &Metrics::default()),
+        strips: Vec::new(),
+        origins: Vec::new(),
+        parked: bevy::math::IVec2::ZERO,
+        rejected_floating: Arc::default(),
+    };
+    let displays = vec![
+        entry(
+            1,
+            0.0,
+            vec![StripInput {
+                virtual_index: 0,
+                active: true,
+                windows: vec![win(1, 0.0)],
+            }],
+        ),
+        entry(
+            2,
+            1600.0,
+            vec![
+                StripInput {
+                    virtual_index: 0,
+                    active: false,
+                    windows: vec![win(2, 0.0)],
+                },
+                StripInput {
+                    virtual_index: 1,
+                    active: true,
+                    windows: vec![win(3, 0.0)],
+                },
+            ],
+        ),
+    ];
+    let picked = fallback_tiled_selection(&displays, Some(1), |_| true).expect("a tiled window");
+    assert_eq!(picked.display, 1);
+    assert_eq!(picked.window_id, 3);
+    assert_eq!(picked.virtual_index, Some(1));
 }

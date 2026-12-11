@@ -5,7 +5,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventType, NSTouch, NSTouchPhase};
 use objc2_core_foundation::{
-    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
+    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, CGPoint, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
@@ -24,8 +24,8 @@ use stdext::function_name;
 use tracing::{error, info, warn};
 
 use crate::commands::{Command, Direction, Operation};
-use crate::config::Config;
 use crate::config::swipe::focus_direction;
+use crate::config::{Config, FocusFollowsMouseTrigger};
 use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender, MouseButton};
 use crate::platform::Modifiers;
@@ -170,6 +170,14 @@ fn should_suppress_swipe_scroll(
         *suppressing_momentum = false;
     }
     false
+}
+
+/// Whether a `ScrollWheel` event is the user starting to scroll: the first
+/// event of a trackpad scroll, or any wheel tick (wheels report no phase and
+/// tick rarely enough to forward each one). Momentum coasting never counts,
+/// so a coast does not focus whatever window drifts under the pointer.
+fn scroll_starts_activity(scroll_phase: i64, momentum: i64) -> bool {
+    momentum == 0 && (scroll_phase == 0 || scroll_phase == SCROLL_PHASE_BEGAN)
 }
 
 /// Limit repeated wheel inputs while the next window moves into view.
@@ -697,6 +705,18 @@ impl InputHandler {
         false
     }
 
+    /// Tells the ECS a plain scroll started, for activity-triggered focus
+    /// follows mouse. The scroll itself still passes through to the app.
+    fn report_scroll_activity(&self, point: CGPoint, scroll_phase: i64, momentum: i64) {
+        if self.config.focus_follows_mouse()
+            && self.config.focus_follows_mouse_trigger() == FocusFollowsMouseTrigger::Activity
+            && scroll_starts_activity(scroll_phase, momentum)
+            && let Some(events) = &self.events
+        {
+            _ = events.send(Event::MouseScrolled { point });
+        }
+    }
+
     /// Use the configured modifier to scroll the strip or select an adjacent window.
     fn handle_scroll_wheel(&mut self, event: &CGEvent) -> bool {
         let int = |f| CGEvent::integer_value_field(Some(event), f);
@@ -768,6 +788,7 @@ impl InputHandler {
         let combined_match =
             vertical_mod.is_some_and(|vm| (target_modifier | vm).matches(modifiers));
         if !combined_match && !base_match {
+            self.report_scroll_activity(CGEvent::location(Some(event)), scroll_phase, momentum);
             return false;
         }
 
@@ -1277,6 +1298,75 @@ fn accept_window_scroll(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_scroll_activity_sends_only_in_enabled_activity_mode() {
+        const WHEEL: (i64, i64) = (0, 0);
+        const MOMENTUM: (i64, i64) = (0, 1);
+        let point = CGPoint { x: 12.0, y: 34.0 };
+        for (toml, (phase, momentum), expect_sent) in [
+            (
+                "[options]\nfocus_follows_mouse_trigger = \"activity\"\n",
+                WHEEL,
+                true,
+            ),
+            (
+                "[options]\nfocus_follows_mouse_trigger = \"activity\"\n",
+                (SCROLL_PHASE_BEGAN, 0),
+                true,
+            ),
+            // A momentum coast is not the user scrolling.
+            (
+                "[options]\nfocus_follows_mouse_trigger = \"activity\"\n",
+                MOMENTUM,
+                false,
+            ),
+            // Default move mode never reports scrolls.
+            ("[options]\n", WHEEL, false),
+            // Focus follows mouse disabled overrides the trigger.
+            (
+                "[options]\nfocus_follows_mouse = false\nfocus_follows_mouse_trigger = \"activity\"\n",
+                WHEEL,
+                false,
+            ),
+        ] {
+            let (sender, receiver) = EventSender::new();
+            let config = Config::try_from(toml).unwrap();
+            let handler = InputHandler::new(sender, config, Arc::new(AtomicBool::new(false)));
+
+            handler.report_scroll_activity(point, phase, momentum);
+
+            let outcome = receiver.try_recv();
+            if expect_sent {
+                assert!(
+                    matches!(outcome, Ok(Event::MouseScrolled { point: sent }) if sent == point),
+                    "expected MouseScrolled at {point:?} for config:\n{toml}phase={phase} momentum={momentum}"
+                );
+            } else {
+                assert!(
+                    outcome.is_err(),
+                    "expected nothing for config:\n{toml}phase={phase} momentum={momentum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_activity_counts_scroll_starts_but_not_momentum() {
+        const CHANGED: i64 = 2;
+        const ENDED: i64 = 4;
+        const MAY_BEGIN: i64 = 128;
+        // Mouse wheel tick: no phase, no momentum.
+        assert!(scroll_starts_activity(0, 0));
+        // Trackpad: only the first event of a scroll.
+        assert!(scroll_starts_activity(SCROLL_PHASE_BEGAN, 0));
+        assert!(!scroll_starts_activity(CHANGED, 0));
+        assert!(!scroll_starts_activity(ENDED, 0));
+        assert!(!scroll_starts_activity(MAY_BEGIN, 0));
+        // Momentum coast, including its last event.
+        assert!(!scroll_starts_activity(0, 1));
+        assert!(!scroll_starts_activity(0, MOMENTUM_PHASE_END));
+    }
 
     #[test]
     fn escape_calls_off_a_drag_till_the_button_comes_up() {

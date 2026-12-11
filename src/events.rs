@@ -171,6 +171,9 @@ pub enum Event {
         point: CGPoint,
         modifiers: Modifiers,
     },
+    /// The user started scrolling (wheel or trackpad) at `point`. Only sent
+    /// when focus follows mouse is driven by pointer activity.
+    MouseScrolled { point: CGPoint },
 
     /// A swipe gesture has been detected.
     Swipe {
@@ -337,6 +340,7 @@ impl Event {
                 | Event::MouseUp { .. }
                 | Event::MouseDragged { .. }
                 | Event::MouseMoved { .. }
+                | Event::MouseScrolled { .. }
                 | Event::CancelDrag
                 | Event::Swipe { .. }
                 | Event::VerticalSwipe { .. }

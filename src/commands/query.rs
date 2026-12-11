@@ -13,7 +13,7 @@ use tracing::warn;
 use super::{Command, DesktopOperation, Operation};
 
 use crate::ecs::layout_ops::LayoutOpsProcessed;
-use crate::ecs::params::FrameActivity;
+use crate::ecs::params::LayoutMotion;
 use crate::ecs::state::{
     PaneruActiveState, PaneruDesktopState, PaneruQueryState, PaneruVirtualWorkspaceState,
     PaneruWindowState, QueryStateParams, StateEvent, StateQueryKind,
@@ -266,30 +266,31 @@ impl StateBroadcastIntent {
     }
 }
 
-/// Holds a geometry-only intent back while the screen is still moving, and
-/// folds the held one back in on the first settled frame. Returns `true` when
-/// the caller should skip this frame entirely.
+/// Holds a geometry-only intent back while layout geometry is still in motion,
+/// and folds any deferred geometry check back in on the first settled frame.
+/// Returns `true` when the caller should skip this frame entirely.
 ///
 /// Servicing a geometry change means a full `state.extract()`, which goes out to
 /// the window server. Our own AX repositions echo back as `WindowMoved`, so an
-/// animating or scrolling strip would otherwise rebuild and broadcast the whole
-/// document once per window per frame. One document once the motion settles is
-/// the only one that described a stable layout anyway.
+/// animating, scrolling, or dragged strip would otherwise rebuild and broadcast
+/// the whole document on every animation frame. One document once motion settles
+/// is the only one that describes a stable layout anyway.
 ///
 /// Every other intent stays immediate: focus, create, destroy, title and display
 /// changes are all low frequency, and a subscriber should not have to wait out an
-/// animation to hear about them.
+/// animation to hear about them. When a non-geometry-only intent carries an
+/// `on_screen_changed` flag mid-motion, it still marks `pending_on_screen` so the
+/// settled frame reconciles any intermediate mid-animation coordinates.
 fn defer_geometry_intent(
     intent: &mut StateBroadcastIntent,
-    mid_frame: bool,
+    in_motion: bool,
     pending_on_screen: &mut bool,
 ) -> bool {
-    if mid_frame {
-        if !intent.is_only_on_screen() {
-            return false;
+    if in_motion {
+        if intent.on_screen_changed {
+            *pending_on_screen = true;
         }
-        *pending_on_screen = true;
-        return true;
+        return intent.is_only_on_screen();
     }
     intent.on_screen_changed |= std::mem::take(pending_on_screen);
     false
@@ -504,7 +505,7 @@ fn state_event_broadcast_handler(
     mut cache: ResMut<StateBroadcastCache>,
     focused_changes: Query<Entity, Added<FocusedMarker>>,
     active_workspace_changes: Query<Entity, Added<ActiveWorkspaceMarker>>,
-    activity: FrameActivity,
+    motion: LayoutMotion,
     state: QueryStateParams,
 ) {
     let events = messages.read().collect::<Vec<_>>();
@@ -532,11 +533,9 @@ fn state_event_broadcast_handler(
         window_focused: !focused_changes.is_empty(),
     };
     let mut intent = StateBroadcastIntent::from_events(events, signals);
-    if defer_geometry_intent(
-        &mut intent,
-        activity.mid_frame(),
-        &mut cache.pending_on_screen,
-    ) {
+    let in_motion = motion.is_moving();
+    let flushed_pending = !in_motion && cache.pending_on_screen;
+    if defer_geometry_intent(&mut intent, in_motion, &mut cache.pending_on_screen) {
         return;
     }
     if intent.is_empty() {
@@ -547,6 +546,7 @@ fn state_event_broadcast_handler(
         match state.extract() {
             Ok(document) => Some(document),
             Err(err) => {
+                cache.pending_on_screen |= flushed_pending;
                 warn!("extracting query state for broadcast: {err}");
                 return;
             }
@@ -1235,7 +1235,7 @@ mod tests {
     }
 
     #[test]
-    fn structural_intent_is_not_deferred_mid_motion() {
+    fn structural_intent_is_not_deferred_mid_motion_and_schedules_settle_reconcile() {
         let mut pending = false;
         let events = [
             Event::WindowMoved { window_id: 1 },
@@ -1245,9 +1245,40 @@ mod tests {
             StateBroadcastIntent::from_events(&events, StateBroadcastSignals::default());
 
         assert!(!defer_geometry_intent(&mut intent, true, &mut pending));
-        assert!(!pending);
+        assert!(
+            pending,
+            "mid-motion broadcast with on_screen_changed schedules a settled check"
+        );
         assert!(intent.windows_changed);
         assert!(intent.on_screen_changed);
+
+        // Once motion settles, the reconciled on-screen check flushes.
+        let mut settled = StateBroadcastIntent::from_events(&[], StateBroadcastSignals::default());
+        assert!(!defer_geometry_intent(&mut settled, false, &mut pending));
+        assert!(settled.on_screen_changed);
+        assert!(!pending);
+    }
+
+    #[test]
+    fn pure_focus_intent_mid_motion_preserves_pending_flag() {
+        let focus = [Event::WindowFocused { window_id: 1 }];
+
+        let mut pending = false;
+        let mut intent =
+            StateBroadcastIntent::from_events(&focus, StateBroadcastSignals::default());
+        assert!(!defer_geometry_intent(&mut intent, true, &mut pending));
+        assert!(
+            !pending,
+            "focus without on_screen_changed leaves pending false"
+        );
+        assert!(intent.window_focused);
+        assert!(!intent.on_screen_changed);
+
+        let mut pending = true;
+        let mut intent =
+            StateBroadcastIntent::from_events(&focus, StateBroadcastSignals::default());
+        assert!(!defer_geometry_intent(&mut intent, true, &mut pending));
+        assert!(pending, "focus mid-motion keeps an earlier deferred hold");
     }
 
     #[test]
@@ -1305,5 +1336,85 @@ mod tests {
         assert!(!defer_geometry_intent(&mut intent, false, &mut pending));
         assert!(intent.on_screen_changed);
         assert!(!pending);
+    }
+
+    #[test]
+    fn test_geometry_broadcast_defers_during_reposition_and_flushes_despite_flash_message() {
+        use std::time::Duration;
+
+        use crate::config::Config;
+        use crate::ecs::{RepositionMarker, SpawnCommandsExt as _};
+        use crate::manager::{Origin, Window};
+        use crate::tests::TestHarness;
+
+        let config = Config::try_from("[options]\nanimation_speed = 3.0\n").unwrap();
+        let mut harness = TestHarness::new().with_config(config).with_windows(2);
+        harness.advance(Duration::from_millis(500));
+        let (_, rx) = attach_primed_subscriber(&mut harness);
+
+        let entity = {
+            let mut query = harness.world().query::<(Entity, &Window)>();
+            query
+                .iter(harness.world())
+                .find(|(_, w)| w.id() == 0)
+                .map(|(e, _)| e)
+                .expect("window 0")
+        };
+
+        // Start a real animation (`RepositionMarker`) and echo `WindowMoved` mid-slide.
+        // `OnScreenChanged` must be deferred while motion is in flight.
+        let target = Origin::new(100, 20);
+        harness
+            .world()
+            .entity_mut(entity)
+            .insert(RepositionMarker(target));
+        harness
+            .world()
+            .write_message(Event::WindowMoved { window_id: 0 });
+        harness.advance(Duration::from_millis(16));
+
+        assert!(
+            harness.world().get::<RepositionMarker>(entity).is_some(),
+            "animation should still be in flight after one 16 ms frame"
+        );
+        assert!(
+            drain_subscriber(&rx).is_empty(),
+            "geometry-only WindowMoved must be deferred while RepositionMarker is active"
+        );
+        assert!(
+            harness
+                .world()
+                .resource::<StateBroadcastCache>()
+                .pending_on_screen
+        );
+
+        // Show an unrelated OSD `FlashMessage` while the slide finishes naturally.
+        // Motion settling must flush `OnScreenChanged` immediately despite the active OSD.
+        harness
+            .world()
+            .commands()
+            .flash_message("Workspace 1".to_owned(), 5.0);
+        harness.world().flush();
+        harness.advance(Duration::from_secs(2));
+
+        assert!(
+            harness.world().get::<RepositionMarker>(entity).is_none(),
+            "animation should have settled"
+        );
+        let delivered = drain_subscriber(&rx);
+        assert_eq!(
+            delivered
+                .iter()
+                .filter(|event| matches!(event, StateEvent::OnScreenChanged { .. }))
+                .count(),
+            1,
+            "deferred OnScreenChanged must flush on settle even with an active FlashMessage: {delivered:?}"
+        );
+        assert!(
+            !harness
+                .world()
+                .resource::<StateBroadcastCache>()
+                .pending_on_screen
+        );
     }
 }

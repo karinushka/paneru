@@ -204,25 +204,49 @@ impl ActiveDisplayMut<'_, '_> {
     }
 }
 
+/// Queries indicating layout geometry is actively changing on screen.
+///
+/// Kept separate from [`FrameActivity`] so `Send` systems (such as subscription
+/// broadcasting) can observe layout motion without pulling in `NonSend`
+/// resources like [`OverviewManager`] or unrelated OSD [`FlashMessage`]s.
+#[derive(SystemParam)]
+pub struct LayoutMotion<'w, 's> {
+    repositioning: Query<'w, 's, (), With<RepositionMarker>>,
+    resizing: Query<'w, 's, (), With<ResizeMarker>>,
+    scrolling: Query<'w, 's, (), With<Scrolling>>,
+    drag: Option<Res<'w, crate::ecs::drag::WindowDrag>>,
+}
+
+impl LayoutMotion<'_, '_> {
+    /// Returns `true` while any layout strip or window is animating,
+    /// scrolling, or edge-scrolling (used to pace display frames).
+    pub fn is_animating(&self) -> bool {
+        !self.repositioning.is_empty()
+            || !self.resizing.is_empty()
+            || !self.scrolling.is_empty()
+            || self.drag.as_ref().is_some_and(|drag| drag.edge_scrolling())
+    }
+
+    /// Returns `true` while window geometry is actively in motion, including
+    /// an in-progress manual window drag.
+    pub fn is_moving(&self) -> bool {
+        self.is_animating() || self.drag.as_ref().is_some_and(|drag| drag.dragging())
+    }
+}
+
 /// Markers indicating something on screen is still animating; used by the
 /// event pump to decide how long it may sleep.
 #[derive(SystemParam)]
 pub struct FrameActivity<'w, 's> {
-    repositioning: Query<'w, 's, (), With<RepositionMarker>>,
-    resizing: Query<'w, 's, (), With<ResizeMarker>>,
-    scrolling: Query<'w, 's, (), With<Scrolling>>,
+    layout_motion: LayoutMotion<'w, 's>,
     flash_messages: Query<'w, 's, (), With<FlashMessage>>,
     overview: Option<bevy::ecs::system::NonSend<'w, crate::overview::view::OverviewManager>>,
-    drag: Option<Res<'w, crate::ecs::drag::WindowDrag>>,
     pending_desktop_ops: Option<Res<'w, crate::ecs::desktop::PendingDesktopOps>>,
 }
 
 impl FrameActivity<'_, '_> {
     pub fn has_layout_motion(&self) -> bool {
-        !self.repositioning.is_empty()
-            || !self.resizing.is_empty()
-            || !self.scrolling.is_empty()
-            || self.drag.as_ref().is_some_and(|drag| drag.edge_scrolling())
+        self.layout_motion.is_animating()
     }
 
     /// Returns `true` while any window is being moved, resized or scrolled, or

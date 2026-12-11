@@ -13,6 +13,7 @@ use stdext::function_name;
 use tracing::{Level, instrument, trace};
 
 use crate::config::Config;
+use crate::ecs::drag::WindowDrag;
 use crate::ecs::params::Windows;
 use crate::ecs::workspace::{PreviousStripPosition, SnapStripMarker};
 use crate::ecs::{
@@ -1187,6 +1188,12 @@ impl LayoutStrip {
         self.id
     }
 
+    /// Moves the strip to another macOS space, as a virtual workspace moved
+    /// to another display.
+    pub(crate) fn set_id(&mut self, id: WorkspaceId) {
+        self.id = id;
+    }
+
     pub fn columns(&self) -> impl DoubleEndedIterator<Item = &Column> {
         self.columns.iter()
     }
@@ -2109,11 +2116,11 @@ fn insert_strip_window_contexts(
 /// the layout strip against the current display viewport.
 #[instrument(level = Level::DEBUG, skip_all)]
 fn position_layout_windows(
-    drag: Res<crate::ecs::drag::WindowDrag>,
     positioned_windows: RepositionedWindows,
     workspaces: StripsForWindowPositioning,
     snap_guards: Query<&SnapStripMarker>,
     displays: DisplayViewports,
+    drag: Res<WindowDrag>,
     config: Res<Config>,
     mut commands: Commands,
 ) {

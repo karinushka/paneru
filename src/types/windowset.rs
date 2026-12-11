@@ -37,17 +37,18 @@ pub enum LayoutOp {
         workspace: u32,
         follow: bool,
     },
-    /// Move the window's tiled column to an existing virtual workspace.
-    /// The workspace number is one-based. The column index is zero-based and
-    /// refers to the order after lifting the column from its source.
-    Place {
-        window: WinID,
-        space: u64,
+    /// Show a virtual workspace on its display. With `snap`, it is shown at
+    /// once, however `virtual_workspace_animations` is set: for a caller
+    /// that has already shown the motion itself, a gesture's own carousel.
+    /// With `space`, it is that macOS space's workspace, on the display that
+    /// has it, which then becomes the active one; else the active space's.
+    View {
         workspace: u32,
-        index: usize,
+        #[serde(default)]
+        snap: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<u64>,
     },
-    /// Show a virtual workspace on its display.
-    View { workspace: u32 },
     /// Take `window` out of the tiling layout, or put it back in.
     SetFloating { window: WinID, floating: bool },
     /// Let the window manager lay `window` out, or stop doing so.
@@ -65,6 +66,24 @@ pub enum LayoutOp {
     },
     /// Give `window` a column of its own again.
     Unstack(WinID),
+    /// Move virtual workspace `workspace` of macOS space `space`, windows and
+    /// all, to number `to_workspace` of `to_space`: the same space to reorder
+    /// its workspaces, another display's to move it there.
+    MoveWorkspace {
+        space: u64,
+        workspace: u32,
+        to_space: u64,
+        to_workspace: u32,
+    },
+    /// Move the window's tiled column to an existing virtual workspace.
+    /// The workspace number is one-based. The column index is zero-based and
+    /// refers to the order after lifting the column from its source.
+    Place {
+        window: WinID,
+        space: u64,
+        workspace: u32,
+        index: usize,
+    },
 }
 
 impl LayoutOp {
@@ -77,13 +96,13 @@ impl LayoutOp {
             | LayoutOp::Swap(window, _)
             | LayoutOp::Unstack(window)
             | LayoutOp::MoveToWorkspace { window, .. }
-            | LayoutOp::Place { window, .. }
             | LayoutOp::SetFloating { window, .. }
             | LayoutOp::SetManaged { window, .. }
             | LayoutOp::SetWidth { window, .. }
             | LayoutOp::SetFrame { window, .. }
+            | LayoutOp::Place { window, .. }
             | LayoutOp::Stack { window, .. } => Some(*window),
-            LayoutOp::View { .. } => None,
+            LayoutOp::View { .. } | LayoutOp::MoveWorkspace { .. } => None,
         }
     }
 }
@@ -205,6 +224,97 @@ impl ColumnSet {
         self.windows
             .get(self.selected)
             .or_else(|| self.windows.first())
+    }
+}
+
+/// What moving a virtual workspace does to the numbers around it, counted
+/// from zero as inside the layout. See [`workspace_move`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceMove {
+    /// `(old, new)` for the source space's workspaces whose number changes:
+    /// on a reorder, the moved one among them.
+    pub source: Vec<(u32, u32)>,
+    /// `(old, new)` for the target space's workspaces that make way for it.
+    pub target: Vec<(u32, u32)>,
+    /// The number the moved workspace ends with.
+    pub moved: u32,
+    /// The move leaves the source space without a workspace, which every
+    /// space keeps: an empty one takes its place.
+    pub refill_first: bool,
+}
+
+/// Works out moving workspace `from`, of a space with the workspaces
+/// numbered `source`, to number `to`: of the same space when `target` is
+/// `None`, else of the space with the workspaces numbered `target`. `None` if
+/// `from` isn't one of them, or it goes nowhere.
+///
+/// The numbers are worked out as they are, gaps and all, and closed up after
+/// (`compact_virtual_indexes`), so each space's run 1, 2, 3…. A reorder onto a number
+/// in use is a move along the list of those in use: the ones between shift a
+/// place towards where it came from, and every number in use stays in use.
+/// Onto one free, or onto another space, it just takes the number, and those
+/// in its way there, up to the first free one, shift a place up.
+#[must_use]
+pub fn workspace_move(
+    source: &[u32],
+    from: u32,
+    target: Option<&[u32]>,
+    to: u32,
+) -> Option<WorkspaceMove> {
+    if !source.contains(&from) {
+        return None;
+    }
+    let Some(target) = target else {
+        if to == from {
+            return None;
+        }
+        if !source.contains(&to) {
+            return Some(WorkspaceMove {
+                source: vec![(from, to)],
+                moved: to,
+                ..WorkspaceMove::default()
+            });
+        }
+        let mut slots = source.to_vec();
+        slots.sort_unstable();
+        slots.dedup();
+        let mut order = slots.clone();
+        let at = order.iter().position(|&number| number == from)?;
+        order.remove(at);
+        let at = slots.iter().position(|&number| number == to)?;
+        order.insert(at, from);
+        return Some(WorkspaceMove {
+            source: order
+                .into_iter()
+                .zip(slots)
+                .filter(|(old, new)| old != new)
+                .collect(),
+            moved: to,
+            ..WorkspaceMove::default()
+        });
+    };
+    let mut shifted = Vec::new();
+    let mut number = to;
+    while target.contains(&number) {
+        shifted.push((number, number + 1));
+        number += 1;
+    }
+    Some(WorkspaceMove {
+        target: shifted,
+        moved: to,
+        refill_first: source.iter().all(|&number| number == from),
+        ..WorkspaceMove::default()
+    })
+}
+
+/// Numbers `workspaces`, in order, 1, 2, 3… within each space, as Paneru
+/// closes them up after a move.
+fn close_up(workspaces: &mut [WorkspaceSet]) {
+    let mut next: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    for workspace in workspaces.iter_mut() {
+        let number = next.entry(workspace.native_id).or_insert(0);
+        *number += 1;
+        workspace.number = *number;
     }
 }
 
@@ -522,19 +632,165 @@ impl WindowSet {
     /// Shows virtual workspace `workspace` on its display.
     #[must_use]
     pub fn view(&self, workspace: u32) -> Self {
-        self.with(LayoutOp::View { workspace }, |displays| {
-            let on_display = displays.iter().position(|display| {
+        self.with(
+            LayoutOp::View {
+                workspace,
+                snap: false,
+                space: None,
+            },
+            |displays| {
+                let on_display = displays.iter().position(|display| {
+                    display
+                        .workspaces
+                        .iter()
+                        .any(|candidate| candidate.number == workspace)
+                });
+                let Some(index) = on_display else {
+                    return;
+                };
+                for candidate in Arc::make_mut(&mut displays[index].workspaces) {
+                    candidate.active = candidate.number == workspace;
+                }
+            },
+        )
+    }
+
+    /// Moves virtual workspace `workspace` of space `space`, windows and all,
+    /// to number `to_workspace` of `to_space`, numbered as [`workspace_move`]
+    /// says. On another space it arrives hidden, and if it was the one shown,
+    /// its old display shows the workspace before it, else the one after.
+    #[allow(clippy::too_many_lines)]
+    #[must_use]
+    pub fn move_workspace(
+        &self,
+        space: u64,
+        workspace: u32,
+        to_space: u64,
+        to_workspace: u32,
+    ) -> Self {
+        let op = LayoutOp::MoveWorkspace {
+            space,
+            workspace,
+            to_space,
+            to_workspace,
+        };
+        self.with(op, |displays| {
+            let on = |displays: &[DisplaySet], space: u64| {
+                displays.iter().position(|display| {
+                    display
+                        .workspaces
+                        .iter()
+                        .any(|candidate| candidate.native_id == space)
+                })
+            };
+            let numbers = |display: &DisplaySet, space: u64| -> Vec<u32> {
                 display
                     .workspaces
                     .iter()
-                    .any(|candidate| candidate.number == workspace)
-            });
-            let Some(index) = on_display else {
+                    .filter(|candidate| candidate.native_id == space)
+                    .map(|candidate| candidate.number.saturating_sub(1))
+                    .collect()
+            };
+            let (Some(from_display), Some(to_display), Some(from), Some(to)) = (
+                on(displays, space),
+                on(displays, to_space),
+                workspace.checked_sub(1),
+                to_workspace.checked_sub(1),
+            ) else {
                 return;
             };
-            for candidate in Arc::make_mut(&mut displays[index].workspaces) {
-                candidate.active = candidate.number == workspace;
+            let target = (to_space != space).then(|| numbers(&displays[to_display], to_space));
+            let Some(plan) = workspace_move(
+                &numbers(&displays[from_display], space),
+                from,
+                target.as_deref(),
+                to,
+            ) else {
+                return;
+            };
+            let renumber = |display: &mut DisplaySet, space: u64, changes: &[(u32, u32)]| {
+                for candidate in Arc::make_mut(&mut display.workspaces) {
+                    if candidate.native_id != space {
+                        continue;
+                    }
+                    let old = candidate.number - 1;
+                    if let Some((_, new)) = changes.iter().find(|(from, _)| *from == old) {
+                        candidate.number = new + 1;
+                    }
+                }
+            };
+            if target.is_none() {
+                renumber(&mut displays[from_display], space, &plan.source);
+                let workspaces = Arc::make_mut(&mut displays[from_display].workspaces);
+                if plan.refill_first {
+                    workspaces.push(WorkspaceSet {
+                        number: 1,
+                        native_id: space,
+                        active: false,
+                        columns: Arc::new(Vec::new()),
+                        floating: Arc::new(Vec::new()),
+                    });
+                }
+                workspaces.sort_by_key(|candidate| candidate.number);
+                close_up(workspaces);
+                return;
             }
+
+            let workspaces = Arc::make_mut(&mut displays[from_display].workspaces);
+            let Some(index) = workspaces.iter().position(|candidate| {
+                candidate.native_id == space && candidate.number == workspace
+            }) else {
+                return;
+            };
+            let mut moved = workspaces.remove(index);
+            let shown = moved.active;
+            if shown {
+                let before = workspaces
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.native_id == space && candidate.number < workspace
+                    })
+                    .map(|candidate| candidate.number)
+                    .max();
+                let after = workspaces
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.native_id == space && candidate.number > workspace
+                    })
+                    .map(|candidate| candidate.number)
+                    .min();
+                if let Some(neighbour) = before.or(after) {
+                    for candidate in workspaces.iter_mut() {
+                        if candidate.native_id == space && candidate.number == neighbour {
+                            candidate.active = true;
+                        }
+                    }
+                }
+            }
+            if plan.refill_first {
+                let shown_here = shown
+                    && !workspaces
+                        .iter()
+                        .any(|candidate| candidate.native_id == space);
+                workspaces.push(WorkspaceSet {
+                    number: 1,
+                    native_id: space,
+                    active: shown_here,
+                    columns: Arc::new(Vec::new()),
+                    floating: Arc::new(Vec::new()),
+                });
+                workspaces.sort_by_key(|candidate| candidate.number);
+            }
+            close_up(workspaces);
+
+            renumber(&mut displays[to_display], to_space, &plan.target);
+            moved.active = false;
+            moved.native_id = to_space;
+            moved.number = plan.moved + 1;
+            let workspaces = Arc::make_mut(&mut displays[to_display].workspaces);
+            workspaces.push(moved);
+            workspaces.sort_by_key(|candidate| candidate.number);
+            close_up(workspaces);
         })
     }
 
@@ -1081,7 +1337,14 @@ mod tests {
         let set = fixture().view(2);
         assert!(!set.workspace(1).unwrap().active);
         assert!(set.workspace(2).unwrap().active);
-        assert_eq!(set.ops(), vec![LayoutOp::View { workspace: 2 }]);
+        assert_eq!(
+            set.ops(),
+            vec![LayoutOp::View {
+                workspace: 2,
+                snap: false,
+                space: None,
+            }]
+        );
     }
 
     #[test]
@@ -1118,16 +1381,14 @@ mod tests {
             Some(4)
         );
         assert_eq!(
-            LayoutOp::Place {
-                window: 4,
-                space: 7,
+            LayoutOp::View {
                 workspace: 2,
-                index: 0
+                snap: false,
+                space: None,
             }
             .target(),
-            Some(4)
+            None
         );
-        assert_eq!(LayoutOp::View { workspace: 2 }.target(), None);
     }
 
     #[test]
@@ -1162,5 +1423,148 @@ mod tests {
     fn transforming_a_missing_window_still_records_the_intent() {
         let set = fixture().focus(99);
         assert_eq!(set.ops(), vec![LayoutOp::Focus(99)]);
+    }
+
+    #[test]
+    fn a_reorder_shifts_the_numbers_between() {
+        let up = workspace_move(&[0, 1, 2], 2, None, 0).expect("a move");
+        assert_eq!(up.source, vec![(2, 0), (0, 1), (1, 2)]);
+        assert_eq!((up.moved, up.refill_first), (0, false));
+
+        let down = workspace_move(&[0, 1, 2], 0, None, 2).expect("a move");
+        assert_eq!(down.source, vec![(1, 0), (2, 1), (0, 2)]);
+        assert_eq!((down.moved, down.refill_first), (2, false));
+
+        // Worked out on the numbers as they are; closed up after.
+        let gaps = workspace_move(&[0, 2, 5], 5, None, 2).expect("a move");
+        assert_eq!(gaps.source, vec![(5, 2), (2, 5)]);
+    }
+
+    #[test]
+    fn a_move_to_a_free_number_takes_it() {
+        let free = workspace_move(&[0, 1], 1, None, 4).expect("a move");
+        assert_eq!(free.source, vec![(1, 4)]);
+        assert_eq!((free.moved, free.refill_first), (4, false));
+        assert!(
+            !workspace_move(&[0, 1], 0, None, 4)
+                .expect("a move")
+                .refill_first,
+            "the space still has one"
+        );
+        assert!(
+            workspace_move(&[0], 0, Some(&[0]), 1)
+                .expect("a move")
+                .refill_first,
+            "the space keeps a workspace"
+        );
+        assert!(
+            !workspace_move(&[0, 1], 0, Some(&[0]), 1)
+                .expect("a move")
+                .refill_first,
+            "the space still has one"
+        );
+    }
+
+    #[test]
+    fn a_move_to_another_space_makes_way_up_to_a_gap() {
+        let plan = workspace_move(&[0, 1], 1, Some(&[0, 1, 3]), 1).expect("a move");
+        assert_eq!(plan.source, vec![]);
+        assert_eq!(plan.target, vec![(1, 2)]);
+        assert_eq!((plan.moved, plan.refill_first), (1, false));
+
+        let first = workspace_move(&[0], 0, Some(&[0, 1]), 0).expect("a move");
+        assert_eq!(first.target, vec![(0, 1), (1, 2)]);
+        assert!(first.refill_first);
+    }
+
+    #[test]
+    fn a_move_to_nowhere_is_none() {
+        assert_eq!(workspace_move(&[0, 1], 3, None, 0), None);
+        assert_eq!(workspace_move(&[0, 1], 1, None, 1), None);
+    }
+
+    /// Two displays: space 10 with workspace 1 shown, holding windows 1 and 2,
+    /// and 2 holding 3; space 20 with an empty workspace 1.
+    fn two_displays() -> WindowSet {
+        let workspace = |number, native_id, active, windows: &[(WinID, &str)]| WorkspaceSet {
+            number,
+            native_id,
+            active,
+            columns: Arc::new(
+                windows
+                    .iter()
+                    .map(|&(id, name)| ColumnSet::single(window(id, name), 0.5))
+                    .collect(),
+            ),
+            floating: Arc::new(Vec::new()),
+        };
+        let display = |id, x, workspaces| DisplaySet {
+            id,
+            frame: Frame {
+                x,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            active: id == 1,
+            workspaces: Arc::new(workspaces),
+        };
+        WindowSet::new(
+            vec![
+                display(
+                    1,
+                    0,
+                    vec![
+                        workspace(1, 10, true, &[(1, "alpha"), (2, "beta")]),
+                        workspace(2, 10, false, &[(3, "gamma")]),
+                    ],
+                ),
+                display(2, 1920, vec![workspace(1, 20, false, &[])]),
+            ],
+            Some(1),
+        )
+    }
+
+    fn numbers(set: &WindowSet, display: usize) -> Vec<(u32, u64, bool, Vec<WinID>)> {
+        set.displays()[display]
+            .workspaces
+            .iter()
+            .map(|workspace| {
+                (
+                    workspace.number,
+                    workspace.native_id,
+                    workspace.active,
+                    workspace.windows().map(|window| window.id).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn moving_a_workspace_reorders_its_display() {
+        let set = two_displays().move_workspace(10, 2, 10, 1);
+        assert_eq!(
+            numbers(&set, 0),
+            vec![(1, 10, false, vec![3]), (2, 10, true, vec![1, 2])]
+        );
+        assert_eq!(
+            set.ops(),
+            vec![LayoutOp::MoveWorkspace {
+                space: 10,
+                workspace: 2,
+                to_space: 10,
+                to_workspace: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn moving_the_shown_workspace_away_shows_a_neighbour() {
+        let set = two_displays().move_workspace(10, 1, 20, 1);
+        assert_eq!(numbers(&set, 0), vec![(1, 10, true, vec![3])]);
+        assert_eq!(
+            numbers(&set, 1),
+            vec![(1, 20, false, vec![1, 2]), (2, 20, false, vec![])]
+        );
     }
 }

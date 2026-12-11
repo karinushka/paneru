@@ -17,6 +17,31 @@ use crate::{
 
 use super::*;
 
+/// A second display, kept plugged in: with none listed at all, a scan is held
+/// rather than applied, so a removal is only seen beside another display.
+fn with_monitor(harness: TestHarness) -> TestHarness {
+    harness.with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![EXT_WORKSPACE_ID],
+    )
+}
+
+fn display_entity(world: &mut World, id: u32) -> Option<Entity> {
+    world
+        .query::<(Entity, &Display)>()
+        .iter(world)
+        .find_map(|(entity, display)| (display.id() == id).then_some(entity))
+}
+
+fn rows_of(world: &mut World, space: u64) -> Vec<Entity> {
+    world
+        .query::<(Entity, &LayoutStrip)>()
+        .iter(world)
+        .filter_map(|(entity, strip)| (strip.id() == space).then_some(entity))
+        .collect()
+}
+
 #[test]
 fn test_multi_display_lifecycle() {
     let commands = vec![
@@ -32,11 +57,7 @@ fn test_multi_display_lifecycle() {
         },
     ];
 
-    let mut harness = TestHarness::new().with_windows(1).with_display(
-        EXT_DISPLAY_ID,
-        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
-        vec![EXT_WORKSPACE_ID],
-    );
+    let mut harness = with_monitor(TestHarness::new()).with_windows(1);
     harness
         .app
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
@@ -45,30 +66,17 @@ fn test_multi_display_lifecycle() {
 
     harness
         .on_iteration(1, |world, state| {
-            assert!(
-                world
-                    .query::<&Display>()
-                    .iter(world)
-                    .any(|display| display.id() == TEST_DISPLAY_ID)
-            );
+            display_entity(world, TEST_DISPLAY_ID).expect("should have the display");
             state.remove_display(TEST_DISPLAY_ID);
         })
         .on_iteration(2, |world, mut state| {
             assert!(
-                world
-                    .query::<&Display>()
-                    .iter(world)
-                    .all(|display| display.id() != TEST_DISPLAY_ID),
+                display_entity(world, TEST_DISPLAY_ID).is_none(),
                 "display should be despawned"
             );
 
-            let workspace_entity = {
-                world
-                    .query::<(Entity, &LayoutStrip)>()
-                    .iter(world)
-                    .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
-                    .expect("the workspace should survive")
-                    .0
+            let [workspace_entity] = rows_of(world, TEST_WORKSPACE_ID)[..] else {
+                panic!("should have one workspace");
             };
             let workspace = world.entity(workspace_entity);
             assert!(
@@ -86,20 +94,11 @@ fn test_multi_display_lifecycle() {
             );
         })
         .on_iteration(3, |world, _state| {
-            let new_display_entity = world
-                .query::<(Entity, &Display)>()
-                .iter(world)
-                .find(|(_, display)| display.id() == TEST_DISPLAY_ID)
-                .expect("display should be spawned again")
-                .0;
+            let new_display_entity =
+                display_entity(world, TEST_DISPLAY_ID).expect("display should be spawned again");
 
-            let workspace_entity = {
-                world
-                    .query::<(Entity, &LayoutStrip)>()
-                    .iter(world)
-                    .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
-                    .expect("the workspace should survive")
-                    .0
+            let [workspace_entity] = rows_of(world, TEST_WORKSPACE_ID)[..] else {
+                panic!("should have one workspace");
             };
             let workspace = world.entity(workspace_entity);
             assert!(
@@ -134,30 +133,19 @@ fn test_multi_workspace_orphaning() {
     }));
 
     let workspaces = vec![TEST_WORKSPACE_ID, TEST_WORKSPACE_ID + 1];
-    let harness = TestHarness::new()
-        .with_display(
-            TEST_DISPLAY_ID,
-            IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
-            workspaces,
-        )
-        .with_display(
-            EXT_DISPLAY_ID,
-            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
-            vec![EXT_WORKSPACE_ID],
-        );
+    let harness = with_monitor(TestHarness::new()).with_display(
+        TEST_DISPLAY_ID,
+        IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+        workspaces,
+    );
     harness
         .on_iteration(1, |world, state| {
-            let display_entity = world
-                .query::<(Entity, &Display)>()
-                .iter(world)
-                .find(|(_, display)| display.id() == TEST_DISPLAY_ID)
-                .expect("the source display should exist")
-                .0;
+            let display_entity =
+                display_entity(world, TEST_DISPLAY_ID).expect("should have the display");
 
-            let workspace_entities = world
-                .query::<(Entity, &LayoutStrip)>()
-                .iter(world)
-                .filter_map(|(entity, strip)| (strip.id() != EXT_WORKSPACE_ID).then_some(entity))
+            let workspace_entities = [TEST_WORKSPACE_ID, TEST_WORKSPACE_ID + 1]
+                .into_iter()
+                .flat_map(|space| rows_of(world, space))
                 .collect::<Vec<_>>();
             assert_eq!(workspace_entities.len(), 2, "should have two workspaces");
 
@@ -171,11 +159,11 @@ fn test_multi_workspace_orphaning() {
             state.remove_display(TEST_DISPLAY_ID);
         })
         .on_iteration(8, |world, _state| {
-            let workspace_entities = world
-                .query::<(Entity, &LayoutStrip)>()
-                .iter(world)
-                .filter_map(|(entity, strip)| (strip.id() != EXT_WORKSPACE_ID).then_some(entity))
+            let workspace_entities = [TEST_WORKSPACE_ID, TEST_WORKSPACE_ID + 1]
+                .into_iter()
+                .flat_map(|space| rows_of(world, space))
                 .collect::<Vec<_>>();
+            assert_eq!(workspace_entities.len(), 2, "both workspaces are kept");
             for &ws in &workspace_entities {
                 let entity: EntityRef = world.entity(ws);
                 assert!(
@@ -1800,12 +1788,7 @@ fn test_empty_baseline_row_survives_display_removal() {
         display_id: TEST_DISPLAY_ID,
     });
 
-    TestHarness::new()
-        .with_display(
-            EXT_DISPLAY_ID,
-            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
-            vec![EXT_WORKSPACE_ID],
-        )
+    with_monitor(TestHarness::new())
         .on_iteration(0, |world, state| {
             let strips = world
                 .query::<&LayoutStrip>()
@@ -1817,12 +1800,9 @@ fn test_empty_baseline_row_survives_display_removal() {
             state.remove_display(TEST_DISPLAY_ID);
         })
         .on_iteration(7, |world, mut state| {
-            let entity = world
-                .query::<(Entity, &LayoutStrip)>()
-                .iter(world)
-                .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
-                .expect("empty row 0 should be orphaned, not despawned")
-                .0;
+            let [entity] = rows_of(world, TEST_WORKSPACE_ID)[..] else {
+                panic!("empty row 0 should be orphaned, not despawned");
+            };
             assert!(
                 world.entity(entity).get::<Timeout>().is_some(),
                 "orphaned row 0 should carry a timeout"
@@ -1834,12 +1814,9 @@ fn test_empty_baseline_row_survives_display_removal() {
             );
         })
         .on_iteration(8, |world, _state| {
-            let entity = world
-                .query::<(Entity, &LayoutStrip)>()
-                .iter(world)
-                .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
-                .expect("row 0 should still exist after the display returns")
-                .0;
+            let [entity] = rows_of(world, TEST_WORKSPACE_ID)[..] else {
+                panic!("row 0 should still exist after the display returns");
+            };
             assert!(
                 world.entity(entity).get::<ChildOf>().is_some(),
                 "row 0 should be re-parented to the returning display"
@@ -2430,8 +2407,8 @@ fn test_horizontal_mouse_warp_also_warps_a_drag() {
 }
 
 /// A window's width is kept as a share of its own display, not of the one
-/// with focus: 960 wide on the 1920 monitor is half, though the laptop has
-/// focus.
+/// with focus: 400 wide on the 1920 monitor is 400/1920 of it, though the
+/// laptop has focus.
 #[test]
 fn test_a_window_keeps_its_share_of_its_own_display() {
     let mut harness = TestHarness::new();
@@ -2461,20 +2438,16 @@ fn test_a_window_keeps_its_share_of_its_own_display() {
         Event::MenuOpened { window_id: 200 },
     ];
     harness
-        .on_iteration(1, |world, _state| {
-            let entity = crate::tests::harness::find_window_entity(100, world);
-            let mut bounds = world.get_mut::<crate::ecs::Bounds>(entity).expect("bounds");
-            bounds.0.x = EXT_DISPLAY_WIDTH / 2;
-        })
         .on_iteration(2, |world, _state| {
             let entity = crate::tests::harness::find_window_entity(100, world);
             let ratio = world
                 .get::<crate::ecs::WidthRatio>(entity)
                 .expect("ratio")
                 .0;
+            let expected = f64::from(TEST_WINDOW_WIDTH) / f64::from(EXT_DISPLAY_WIDTH);
             assert!(
-                (ratio - 0.5).abs() < 0.01,
-                "half the monitor's width is a share of 0.5, not {ratio}"
+                (ratio - expected).abs() < 0.001,
+                "400 of the monitor's 1920 is a share of {expected}, not {ratio}"
             );
         })
         .run(commands);
@@ -2579,7 +2552,10 @@ fn test_remove_focused_display_shows_the_focused_window() {
             IRect::new(
                 0,
                 TEST_MENUBAR_HEIGHT,
-                TEST_WINDOW_WIDTH,
+                crate::util::round_px(
+                    f64::from(TEST_WINDOW_WIDTH) / f64::from(EXT_DISPLAY_WIDTH)
+                        * f64::from(TEST_DISPLAY_WIDTH)
+                ),
                 TEST_DISPLAY_HEIGHT
             ),
             "the focused window takes the first slot of the shown row"
@@ -2846,11 +2822,14 @@ fn set_hotplug_widths(harness: &mut TestHarness, ratio: f64) -> i32 {
         ratio * f64::from(hotplug_viewport_width(harness.world(), EXT_DISPLAY_ID)),
     );
     let expected_width = crate::util::round_px(
-        ratio * f64::from(hotplug_viewport_width(harness.world(), TEST_DISPLAY_ID)),
+        ratio.min(1.0) * f64::from(hotplug_viewport_width(harness.world(), TEST_DISPLAY_ID)),
     );
     for id in [100, 101] {
         let world = harness.world();
         let entity = find_window_entity(id, world);
+        world
+            .entity_mut(entity)
+            .insert(crate::ecs::WidthRatio(ratio));
         world
             .get_mut::<crate::ecs::Bounds>(entity)
             .expect("bounds")
@@ -3196,7 +3175,7 @@ fn test_hotplug_consumes_each_width_once_when_windows_arrive_late() {
             .query::<&crate::ecs::display::OrphanedWindowWidths>()
             .iter(world)
             .count(),
-        1
+        0
     );
     harness
         .mock_state

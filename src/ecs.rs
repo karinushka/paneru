@@ -578,8 +578,21 @@ pub struct Position(pub Origin);
 #[derive(Component, Clone, Debug, Deref, DerefMut)]
 pub struct Bounds(pub Size);
 
+/// The width a window is meant to have, as a share of its display's padded
+/// viewport: the base "50%" in the presets is of. Only a deliberate change of
+/// width sets it (a preset, `SetWidth`, full width, balance, a rule, the user
+/// dragging an edge), never a size read back from the app or a clamp, so a
+/// window taken to another display and back comes back as wide as it left.
+/// Its pixels are this share of whichever display it is on, at most that
+/// display's viewport: see `layout_ops::width_on`.
 #[derive(Component, Clone, Debug, Deref, DerefMut)]
 pub struct WidthRatio(pub f64);
+
+/// A window whose in-flight resize a change of display dropped, setting its
+/// width at once. The removal is no refusal to check: the app hasn't been
+/// asked for the new width yet, so its frame would read as the old one.
+#[derive(Component, Debug)]
+pub struct DroppedResize;
 
 /// Marks a window entity that is currently on a native macOS fullscreen space.
 /// The window has been removed from its tiled position in the strip.
@@ -877,6 +890,10 @@ pub trait SpawnCommandsExt {
 
     fn resize_entity(&mut self, entity: Entity, size: Size);
 
+    /// Sets the width `entity` is meant to have, a share of its display's
+    /// padded viewport: see [`WidthRatio`].
+    fn set_width_share(&mut self, entity: Entity, share: f64);
+
     fn reshuffle_around(&mut self, entity: Entity);
 
     fn ensure_visible(&mut self, entity: Entity);
@@ -926,6 +943,16 @@ impl SpawnCommandsExt for Commands<'_, '_> {
         }
         if let Ok(mut entity_commands) = self.get_entity(entity) {
             entity_commands.try_insert(ResizeMarker(size));
+        }
+    }
+
+    #[instrument(level = Level::TRACE, skip(self))]
+    fn set_width_share(&mut self, entity: Entity, share: f64) {
+        if !share.is_finite() || share <= 0.0 {
+            return;
+        }
+        if let Ok(mut entity_commands) = self.get_entity(entity) {
+            entity_commands.try_insert(WidthRatio(share));
         }
     }
 

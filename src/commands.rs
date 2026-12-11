@@ -24,6 +24,7 @@ use crate::ecs::focus::{FocusHistory, PageHapticRequest};
 use crate::ecs::layout::{
     Column, LayoutStrip, MIN_WINDOW_HEIGHT, StackItem, clamp_origin_to_viewport, strip_signature,
 };
+use crate::ecs::layout_ops::width_on;
 use crate::ecs::overview::{OverviewInput, OverviewKeyboard};
 use crate::ecs::params::{ActiveDisplay, ActiveDisplayMut, Windows};
 use crate::ecs::scroll::{PageFocusRequest, PageGestureState, PageInFlight};
@@ -31,7 +32,7 @@ use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, FocusedMarker,
     FullWidthMarker, ManualStripOffset, NativeFullscreenMarker, Position, RaiseWindow,
     RepositionMarker, ResizeAnchor, ResizeMarker, Scrolling, SelectedVirtualMarker,
-    SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged,
+    SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged, WidthRatio,
 };
 use crate::events::{Event, InputEvent};
 use crate::manager::{Application, Display, Origin, Size, Window, WindowManager, origin_from};
@@ -1131,11 +1132,13 @@ fn resize_window(
                 && let Some(size) = windows.size(sibling)
             {
                 commands.resize_entity(sibling, size.with_x(new_width));
+                commands.set_width_share(sibling, next_ratio);
             }
         }
     }
 
     commands.resize_entity(entity, size);
+    commands.set_width_share(entity, next_ratio);
     commands.reshuffle_around(entity);
     if matches!(operation, Operation::SetWidth(_)) {
         layout_ops_processed.write(crate::ecs::layout_ops::LayoutOpsProcessed);
@@ -1303,6 +1306,7 @@ fn full_width_window(
         let w = round_px(marker.width_ratio * f64::from(viewport.width()));
         let bounds = active_display.actual_bounds(&config).size().with_x(w);
         commands.resize_entity(entity, bounds);
+        commands.set_width_share(entity, marker.width_ratio);
         commands.reshuffle_around(entity);
     } else {
         let strip = active_display.active_strip();
@@ -1323,6 +1327,7 @@ fn full_width_window(
             entity_commands.try_insert(FullWidthMarker { width_ratio });
         }
         commands.resize_entity(entity, Size::new(viewport.width(), viewport.height()));
+        commands.set_width_share(entity, 1.0);
         commands.reshuffle_around(entity);
     }
 }
@@ -1464,7 +1469,7 @@ pub(crate) fn schedule_cross_display_resize(
     reshuffle: bool,
     commands: &mut Commands,
 ) {
-    let refresh_size = move |windows: Query<&Bounds, With<Window>>,
+    let refresh_size = move |windows: Query<(&Window, &Bounds, Option<&WidthRatio>)>,
                              strips: Query<(&LayoutStrip, &ChildOf)>,
                              displays: Query<(&Display, Option<&DockPosition>)>,
                              mut commands: Commands,
@@ -1481,19 +1486,25 @@ pub(crate) fn schedule_cross_display_resize(
         if viewport_bounds.width() <= 0 || viewport_bounds.height() <= 0 {
             return;
         }
-        if let Ok(Bounds(bounds)) = windows.get(moved_window) {
+        if let Ok((window, Bounds(bounds), share)) = windows.get(moved_window) {
             debug!("Refreshing size of window {moved_window}");
-            let width = width_ratio
-                .map_or(bounds.x, |ratio| {
-                    round_px(ratio * f64::from(viewport_bounds.width()))
-                })
+            let ratio = width_ratio.or_else(|| share.map(|s| s.0));
+            let width = ratio
+                .map_or(bounds.x, |r| width_on(r, display, dock, &config))
                 .clamp(1, viewport_bounds.width());
+            if let Some(share) = share {
+                let (id, display_id) = (window.id(), display.id());
+                info!(
+                    "width: window {id} share {:.3} -> {width} px on display {display_id} (to next display)",
+                    share.0
+                );
+            }
             let size = Size::new(width, viewport_bounds.height());
             for &member in &moving_entities {
                 if reshuffle {
                     commands.resize_entity(member, size);
                 } else if strip.index_of(member).ok() == strip.index_of(moved_window).ok()
-                    && let Ok(Bounds(current)) = windows.get(member)
+                    && let Ok((_, Bounds(current), _)) = windows.get(member)
                     && current.x != width
                 {
                     commands.resize_entity(member, Size::new(width, current.y));
@@ -1517,6 +1528,7 @@ pub(crate) fn schedule_cross_display_resize(
 /// * `windows` - A mutable query for `Window` components, their `Entity`, and whether they have the `Unmanaged` marker.
 /// * `active_display` - A mutable reference to the `ActiveDisplayMut` resource.
 /// * `commands` - Bevy commands to modify entities and trigger events.
+#[allow(clippy::too_many_lines)]
 fn to_next_display(
     mut messages: WindowCommands,
     windows: Windows,
@@ -1597,8 +1609,9 @@ fn to_next_display(
         other.width() / 2,
     );
     let center = other_bounds.center().x;
-    let width_ratio =
-        (source_viewport_width > 0).then(|| f64::from(size.x) / f64::from(source_viewport_width));
+    let width_ratio = windows.width_ratio(entity).or_else(|| {
+        (source_viewport_width > 0).then(|| f64::from(size.x) / f64::from(source_viewport_width))
+    });
     let dest = other_bounds.min.with_x(center - size.x / 2);
 
     if matches!(move_focus, MoveFocus::Follow) && config.mouse_follows_focus() {
@@ -1799,6 +1812,7 @@ fn balance_strip(
     let Some(focused_width) = windows.size(focused_entity).map(|s| s.x) else {
         return;
     };
+    let focused_share = windows.width_ratio(focused_entity);
 
     let strip = active_display.active_strip();
 
@@ -1816,6 +1830,9 @@ fn balance_strip(
 
             if let Some(size) = windows.size(entity) {
                 commands.resize_entity(entity, size.with_x(focused_width));
+            }
+            if let Some(share) = focused_share {
+                commands.set_width_share(entity, share);
             }
         }
     }

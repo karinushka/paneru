@@ -28,13 +28,14 @@ use super::{
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{DisplayViewports, LayoutStrip, RemovableStrips};
+use crate::ecs::layout_ops::viewport_under;
 use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::state::PaneruState;
 use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
-    ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, Initializing, LayoutPosition,
-    Position, RepositionMarker, ResizeAnchor, ResizeMarker, RestoreWindowState, Scrolling,
-    SendMessageTrigger, SpawnCommandsExt, VerifyFocus, VerifyWindowPosition, WidthRatio,
+    ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, DroppedResize, Initializing,
+    LayoutPosition, Position, RepositionMarker, ResizeAnchor, ResizeMarker, RestoreWindowState,
+    Scrolling, SendMessageTrigger, SpawnCommandsExt, VerifyFocus, VerifyWindowPosition, WidthRatio,
     WindowProperties,
 };
 use crate::events::{DestroySource, Event};
@@ -984,18 +985,30 @@ fn apply_retile_defaults(
     }
 
     // Re-managing an existing window (e.g. after un-floating it) retains
-    // its width under the dynamic rule. Fixed rules keep their old behavior.
+    // its width under the dynamic rule, up to the display's: one sized on
+    // a wider display isn't tiled wider than this one. Fixed rules keep
+    // their old behavior. Either is the width it is meant to have here.
+    let padded_width = display_bounds.width();
     if let Some(width_ratio) = properties.fixed_width_ratio() {
-        let (_, pad_right, _, pad_left) = ctx.config.edge_padding();
-        let padded_width = display_bounds.width() - pad_left - pad_right;
         let width = round_px(f64::from(padded_width) * width_ratio);
         let height = display_bounds.height();
         ctx.commands.resize_entity(entity, Size::new(width, height));
+        ctx.commands.set_width_share(entity, width_ratio);
+    } else if let Some(frame) = ctx.windows.frame(entity)
+        && padded_width > 0
+    {
+        let width = frame.width().min(padded_width);
+        if width != frame.width() {
+            ctx.commands
+                .resize_entity(entity, Size::new(width, frame.height()));
+        }
+        ctx.commands
+            .set_width_share(entity, f64::from(width) / f64::from(padded_width));
     }
 }
 
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn window_managed_trigger(
     trigger: On<Remove<Unmanaged>>,
     window_component: ComponentIdFor<Window>,
@@ -1329,12 +1342,14 @@ fn give_away_focus(
 /// * `active_display` - A query for the active display.
 /// * `main_cid` - The main connection ID resource.
 /// * `commands` - Bevy commands to manage components and trigger events.
+#[allow(clippy::too_many_arguments)]
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(super) fn spawn_window_trigger(
     mut trigger: On<SpawnWindowTrigger>,
     windows: Query<&Window>,
     mut apps: Query<(Entity, &mut Application)>,
     active_display: ActiveDisplay,
+    config: Res<Config>,
     initializing: Option<Res<Initializing>>,
     restore: Option<Res<crate::ecs::restore::SessionRestore>>,
     mut commands: Commands,
@@ -1381,8 +1396,9 @@ pub(super) fn spawn_window_trigger(
         };
         let position = Position(frame.min);
         let bounds = Bounds(frame.size());
-        let width_ratio =
-            WidthRatio(f64::from(frame.width()) / f64::from(active_display.bounds().width()));
+        // Measured again against its own display in `apply_window_defaults`.
+        let viewport = active_display.actual_bounds(&config).width().max(1);
+        let width_ratio = WidthRatio(f64::from(frame.width()) / f64::from(viewport));
         let layout_position = LayoutPosition::default();
 
         let title = window.title().unwrap_or_default();
@@ -1434,6 +1450,7 @@ pub(super) fn apply_window_defaults(
     mut windows: WindowDefaultsQueries,
     apps: Query<(Entity, &Application)>,
     active_display: ActiveDisplay,
+    displays: Query<(&Display, Option<&DockPosition>)>,
     config: Res<Config>,
     initializing: Option<Res<Initializing>>,
 ) {
@@ -1465,15 +1482,19 @@ pub(super) fn apply_window_defaults(
         let (hpadding, vpadding) = clamped_window_padding(&properties);
         window.set_padding(WindowPadding::Vertical(vpadding));
         window.set_padding(WindowPadding::Horizontal(hpadding));
-        let display_width = f64::from(active_display.bounds().width());
+        // Widths are of the padded viewport of the display the window is on,
+        // which during init needn't be the active one.
+        let fallback = active_display.actual_bounds(&config).width();
+        let mut display_width = f64::from(fallback);
         if let Ok(frame) = window.update_frame() {
             position.0 = frame.min;
             bounds.bypass_change_detection().0 = frame.size();
+            display_width =
+                f64::from(viewport_under(frame, displays.iter(), &config).unwrap_or(fallback));
             width_ratio.0 = f64::from(frame.width()) / display_width;
         }
 
         // Apply configured width AFTER update_frame so it isn't overwritten.
-        // WidthRatio and commit_window_size use the display's raw bounds.
         // Safe during init: this only resizes, it doesn't reposition, so a
         // window on an inactive display stays put.
         if let Some(width) = properties.width_ratio(focused_ratio) {
@@ -1486,7 +1507,7 @@ pub(super) fn apply_window_defaults(
             let frame = window.frame();
             position.0 = frame.min;
             bounds.bypass_change_detection().0 = frame.size();
-            width_ratio.0 = f64::from(frame.width()) / display_width;
+            width_ratio.0 = width;
         }
     }
 }
@@ -1927,12 +1948,24 @@ pub(super) fn record_resize_anchor(
 pub(super) fn window_resize_verifier(
     mut removed: RemovedComponents<ResizeMarker>,
     resizing: Query<(), With<ResizeMarker>>,
+    dropped: Query<(), With<DroppedResize>>,
     mut windows: ResizedWindows,
     layout_strips: Query<&LayoutStrip>,
     mut commands: Commands,
 ) {
     use std::cmp::Ordering;
     for entity in removed.read() {
+        // A resize a change of display dropped: the app hasn't been asked for
+        // the new width yet, so its frame is no answer to check.
+        if dropped.contains(entity)
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_remove::<DroppedResize>();
+            if !resizing.contains(entity) {
+                entity_commands.try_remove::<ResizeAnchor>();
+            }
+            continue;
+        }
         if resizing.contains(entity) {
             continue;
         }

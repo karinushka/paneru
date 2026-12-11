@@ -1,5 +1,5 @@
 use bevy::app::AppExit;
-use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut};
+use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut, Ref};
 use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::message::{MessageReader, MessageWriter};
@@ -26,13 +26,14 @@ use super::{
 use crate::commands::Command;
 use crate::config::{Config, decorations::BorderRadiusOption};
 use crate::ecs::display::FloatingLayer;
+use crate::ecs::drag::WindowDrag;
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, StackItem};
-use crate::ecs::params::{ActiveDisplay, FrameActivity, Windows};
+use crate::ecs::params::{FrameActivity, Windows};
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
-    LowPowerMode, MissionControlActive, ParkedTabMarker, Position, ReadDisplayProperties,
-    RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, SystemTheme, Unmanaged,
-    WidthRatio, WindowProperties,
+    ActiveWorkspaceMarker, Bounds, BruteforceWindows, DockPosition, FlashMessage, FocusedMarker,
+    Initializing, LowPowerMode, MissionControlActive, ParkedTabMarker, Position,
+    ReadDisplayProperties, RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt,
+    SystemTheme, Unmanaged, WindowProperties,
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
@@ -127,7 +128,13 @@ type ResizableWindows<'w, 's> = Query<
     Without<LayoutStrip>,
 >;
 
-const ANIAMTE_SNAP_THRESHOLD: f32 = 5.0;
+/// Distance at which an animation stops lerping and commits the target.
+///
+/// Kept at one logical pixel: on a Retina panel the threshold is doubled in
+/// device pixels, so a larger value ends every slide with a visible jump. With
+/// frames paced to the display there are plenty of them for a 1px threshold to
+/// terminate promptly.
+const ANIMATE_SNAP_THRESHOLD: f32 = 1.0;
 const LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS: u32 = 16;
 const LOOP_MAX_TIMEOUT_LOWPOWER_MS: u32 = 2000;
 // Real events (input, IPC, workspace changes, ...) wake the pump immediately
@@ -729,15 +736,14 @@ pub(super) fn retry_front_switch(
     }
 }
 
-/// Upper bound on the timestep fed into [`ease_out_factor`].
+/// Upper bound on the timestep fed into [`ease_out_factor`] while an animation
+/// runs (its first frame is [`FIRST_ANIMATION_STEP_SECS`]).
 ///
-/// When the event loop wakes from an idle sleep (up to 500ms, or 2s in low
-/// power mode), `Time::delta_secs_f64()` reports the entire sleep duration on
-/// the wakeup frame. Feeding that straight into the exponential decay would
-/// consume almost the entire distance on Frame 0 and turn the animation into a
-/// single-frame jump. Cap each frame's step to a 30fps tick (matching the
-/// scroll integrator's `MAX_STEP_SECS`) so the wakeup frame steps smoothly.
-const MAX_ANIMATION_STEP_SECS: f64 = 1.0 / 30.0;
+/// Loose on purpose, matching the scroll integrator's `MAX_STEP_SECS`. A cap
+/// near the frame period makes every frame that overruns it under-advance, so
+/// a brief hitch reads as the whole animation decelerating rather than
+/// catching up. Only a stall, not a slow frame, should be clamped at all.
+const MAX_ANIMATION_STEP_SECS: f64 = 1.0 / 8.0;
 
 /// Keep fractional progress between OS pixel writes. Rounding the integrator's
 /// input every frame otherwise discards small steps and can stall indefinitely.
@@ -753,13 +759,35 @@ impl AnimationProgress {
             self.precise = current.as_vec2();
         }
         self.precise = self.precise.lerp(target.as_vec2(), t);
-        let finished = (target.as_vec2() - self.precise).length() <= ANIAMTE_SNAP_THRESHOLD;
+        let finished = (target.as_vec2() - self.precise).length() <= ANIMATE_SNAP_THRESHOLD;
         self.written = if finished {
             target
         } else {
             self.precise.round().as_ivec2()
         };
         (self.written, finished)
+    }
+}
+
+/// Upper bound on the timestep of the first frame after an animator was idle.
+///
+/// That frame's delta is the idle time before it, which has nothing to do with
+/// the motion. Capped at [`MAX_ANIMATION_STEP_SECS`] it is many frames at
+/// once, and a slide lurched most of its distance before the first refresh.
+/// One frame at 120Hz instead: on a slower display the first step is a little
+/// short, which an ease-out never shows.
+const FIRST_ANIMATION_STEP_SECS: f64 = 1.0 / 120.0;
+
+/// The timestep an animator moves by this frame: the frame's delta, or at most
+/// [`FIRST_ANIMATION_STEP_SECS`] when the animator didn't run the frame before.
+/// `last_run` is the animator's own record of when it last ran.
+fn animation_delta(time: &Time, last_run: &mut Option<Duration>) -> f64 {
+    let continuing = *last_run == time.elapsed().checked_sub(time.delta());
+    *last_run = Some(time.elapsed());
+    if continuing {
+        time.delta_secs_f64()
+    } else {
+        time.delta_secs_f64().min(FIRST_ANIMATION_STEP_SECS)
     }
 }
 
@@ -789,21 +817,28 @@ fn ease_out_factor(rate: f64, delta: f64) -> f32 {
 /// * `config` - The `Config` resource, used for animation speed.
 /// * `commands` - Bevy commands to remove the `RepositionMarker` when animation is complete.
 #[instrument(level = Level::TRACE, skip_all)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn animate_entities(
     animate: Populated<(
         &mut Position,
         Entity,
         bevy::ecs::change_detection::Ref<RepositionMarker>,
     )>,
+    strips: Query<&LayoutStrip>,
     time: Res<Time>,
+    mut last_run: Local<Option<Duration>>,
     config: Res<Config>,
     mut commands: Commands,
     mut progress: Local<EntityHashMap<AnimationProgress>>,
 ) {
     progress.retain(|entity, _| animate.contains(*entity));
+    let mut settled = Vec::new();
     // Frame-rate-independent exponential smoothing (ease-out).
     // `animation_speed` is the decay rate (per second); higher = snappier.
-    let t = ease_out_factor(config.animation_speed(), time.delta_secs_f64());
+    let t = ease_out_factor(
+        config.animation_speed(),
+        animation_delta(&time, &mut last_run),
+    );
 
     animate
         .into_iter()
@@ -826,9 +861,21 @@ pub(super) fn animate_entities(
                 progress.remove(&entity);
                 if let Ok(mut entity_commands) = commands.get_entity(entity) {
                     entity_commands.try_remove::<RepositionMarker>();
+                    if let Ok(strip) = strips.get(entity) {
+                        settled.extend(strip.all_windows());
+                    }
                 }
             }
         });
+
+    // A slide ends where the strip's windows were last written, which is
+    // where they are only if every app took every write. One that didn't, or
+    // took it late, is put back by `verify_window_position`.
+    for entity in settled {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_insert(VerifyWindowPosition::after_slide());
+        }
+    }
 }
 
 /// Animates window resizing.
@@ -842,30 +889,65 @@ pub(super) fn animate_entities(
 /// * `active_display` - An `ActiveDisplay` system parameter providing immutable access to the active display.
 /// * `commands` - Bevy commands to remove the `ResizeMarker` when resizing is complete.
 #[instrument(level = Level::TRACE, skip_all)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn animate_resize_entities(
-    animate: Populated<(
-        &mut Bounds,
-        Entity,
-        bevy::ecs::change_detection::Ref<ResizeMarker>,
-    )>,
+    animate: Populated<(&mut Bounds, Entity, Ref<ResizeMarker>, Option<&Window>)>,
     time: Res<Time>,
+    mut last_run: Local<Option<Duration>>,
     config: Res<Config>,
+    mut stalls: Local<EntityHashMap<ResizeStall>>,
     mut commands: Commands,
     mut progress: Local<EntityHashMap<AnimationProgress>>,
 ) {
     progress.retain(|entity, _| animate.contains(*entity));
     // Matches animate_entities: exponential ease-out, frame-rate independent.
-    let t = ease_out_factor(config.animation_speed(), time.delta_secs_f64());
+    let t = ease_out_factor(
+        config.animation_speed(),
+        animation_delta(&time, &mut last_run),
+    );
+    let elapsed = time.delta_secs();
+    stalls.retain(|entity, _| animate.contains(*entity));
 
     animate
         .into_iter()
-        .for_each(|(mut bounds, entity, marker)| {
-            let size = &marker.0;
-            let (new_size, finished) =
-                progress
-                    .entry(entity)
-                    .or_default()
-                    .step(bounds.0, *size, t, marker.is_added());
+        .for_each(|(mut bounds, entity, marker, window)| {
+            let ResizeMarker(size) = *marker;
+            let target = size.as_vec2();
+            let current = bounds.0.as_vec2();
+
+            // Something else setting the size each frame, as a layout does a
+            // height, undoes each step: the window would never get there, and
+            // the two would fight until restarted.
+            let distance = (target - current).length();
+            let fresh = ResizeStall {
+                target: size,
+                closest: f32::INFINITY,
+                stalled: 0.0,
+            };
+            let stall = stalls.entry(entity).or_insert(fresh);
+            if marker.is_added() || stall.target != size {
+                *stall = fresh;
+            }
+            if distance < stall.closest {
+                stall.closest = distance;
+                stall.stalled = 0.0;
+            } else {
+                stall.stalled += elapsed;
+            }
+            if stall.stalled > RESIZE_STALL_LIMIT_SECS {
+                warn!(
+                    "window {:?} gave up resizing to {size}: kept at {} for {RESIZE_STALL_LIMIT_SECS}s",
+                    window.map(|window| window.id()),
+                    bounds.0,
+                );
+                stalls.remove(&entity);
+                if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                    entity_commands.try_remove::<ResizeMarker>();
+                }
+                return;
+            }
+
+            let (new_size, finished) = progress.entry(entity).or_default().step(bounds.0, size, t, marker.is_added());
 
             trace!(
                 "entity {entity} source {} dest {size} t {t:.3} resizing to {new_size}",
@@ -876,12 +958,26 @@ pub(super) fn animate_resize_entities(
             }
             if finished {
                 progress.remove(&entity);
+                stalls.remove(&entity);
                 if let Ok(mut entity_commands) = commands.get_entity(entity) {
                     entity_commands.try_remove::<ResizeMarker>();
                 }
             }
         });
 }
+
+/// How long a resize has made no headway toward its target, in
+/// [`animate_resize_entities`].
+#[derive(Clone, Copy)]
+pub(super) struct ResizeStall {
+    target: crate::manager::Size,
+    closest: f32,
+    stalled: f32,
+}
+
+/// How long a resize may make no headway before it's given up. Each of its
+/// steps is closer, so one that isn't is being undone; a second is many frames.
+const RESIZE_STALL_LIMIT_SECS: f32 = 1.0;
 
 /// Republishes the pointer, gesture, and overview events onto [`InputEvent`]
 /// and [`OverviewEvent`] so downstream systems do not have to sift the whole
@@ -1019,9 +1115,12 @@ pub(crate) fn pump_events(
 #[instrument(level = Level::TRACE, skip_all)]
 pub(crate) fn window_resized_update_frame(
     mut messages: MessageReader<Event>,
-    drag: Res<crate::ecs::drag::WindowDrag>,
     mut windows: ResizableWindows,
-    mut workspaces: Query<(&LayoutStrip, &mut Position)>,
+    mut workspaces: Query<(&LayoutStrip, &mut Position, Option<&ChildOf>)>,
+    displays: Query<(&Display, Option<&DockPosition>)>,
+    drag: Res<WindowDrag>,
+    config: Res<Config>,
+    mut commands: Commands,
 ) {
     let mut seen: Vec<WinID> = Vec::new();
     for event in messages.read() {
@@ -1051,10 +1150,10 @@ pub(crate) fn window_resized_update_frame(
         }
         let active_strip = workspaces
             .iter_mut()
-            .find(|(strip, _)| strip.contains(entity));
+            .find(|(strip, ..)| strip.contains(entity));
         if active_strip
             .as_ref()
-            .is_some_and(|(strip, _)| strip.is_parked_tab(entity))
+            .is_some_and(|(strip, ..)| strip.is_parked_tab(entity))
         {
             continue;
         }
@@ -1072,10 +1171,29 @@ pub(crate) fn window_resized_update_frame(
             } else {
                 bounds.0 = new_frame.size();
             }
+            // Edge dragging and macOS Fill are deliberate width changes.
+            // Other application resize echoes do not replace the saved share.
+            if old_frame.width() != new_frame.width()
+                && let Some((display, dock)) = active_strip
+                    .as_ref()
+                    .and_then(|(_, _, parent)| *parent)
+                    .and_then(|parent| displays.get(parent.parent()).ok())
+            {
+                let viewport = display.actual_display_bounds(dock, &config).width();
+                let filled = new_frame.width() >= display.bounds().width();
+                if viewport > 0 && (drag.resizing_by_hand(entity) || filled) {
+                    let share = if filled {
+                        1.0
+                    } else {
+                        f64::from(new_frame.width()) / f64::from(viewport)
+                    };
+                    commands.set_width_share(entity, share);
+                }
+            }
         }
 
         // If the window was resized, shift LayoutStrip slightly to avoid moving right corner.
-        let Some((strip, mut strip_position)) = active_strip else {
+        let Some((strip, mut strip_position, _)) = active_strip else {
             // Floating window, don't nudge the strip.
             continue;
         };
@@ -1624,7 +1742,7 @@ type VerifiableWindows<'w, 's> = Populated<
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn verify_window_position(
     mut windows: VerifiableWindows,
-    drag: Res<crate::ecs::drag::WindowDrag>,
+    drag: Res<WindowDrag>,
     scrolling_strips: Query<&LayoutStrip, With<Scrolling>>,
     mut commands: Commands,
 ) {
@@ -1679,43 +1797,21 @@ pub(super) fn verify_window_position(
     }
 }
 
-/// Resizes windows whose `Bounds` changed, keeping each one's width as a
-/// share of the display its strip is on: a strip on the display without
-/// focus is sized for its own, and a share of the other would grow or shrink
-/// the window wherever it went next. A window in no strip is of the active
-/// display.
+/// Resizes windows whose `Bounds` changed. Their [`super::WidthRatio`] is left as
+/// it is: a size isn't what a window is meant to have, only what it has. A
+/// window dragged by its title bar keeps its size until it's let go.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_size(
-    drag: Res<crate::ecs::drag::WindowDrag>,
-    active_display: ActiveDisplay,
-    strips: Query<(&LayoutStrip, &ChildOf)>,
-    displays: Query<&Display>,
-    mut resized_windows: Populated<
-        (Entity, &mut Window, &Bounds, &mut WidthRatio),
-        Changed<Bounds>,
-    >,
+    drag: Res<WindowDrag>,
+    mut resized_windows: Populated<(Entity, &mut Window, &Bounds), Changed<Bounds>>,
 ) {
-    let fallback = active_display.bounds().width();
-    let widths: EntityHashMap<i32> = resized_windows
-        .iter()
-        .map(|(entity, ..)| {
-            let width = strips
-                .iter()
-                .find(|(strip, _)| strip.contains(entity))
-                .and_then(|(_, parent)| displays.get(parent.parent()).ok())
-                .map_or(fallback, |display| display.bounds().width());
-            (entity, width)
-        })
-        .collect();
     resized_windows
         .par_iter_mut()
         .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-        .for_each(|(entity, mut window, size, mut width_ratio)| {
+        .for_each(|(entity, mut window, size)| {
             if drag.holds(entity) {
                 return;
             }
-            let width = widths.get(&entity).copied().unwrap_or(fallback);
-            width_ratio.0 = f64::from(size.0.x) / f64::from(width);
             objc2::rc::autoreleasepool(|_| window.resize(size.0));
         });
 }

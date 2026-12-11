@@ -1494,3 +1494,99 @@ fn test_startup_waiting_for_the_unlock_quits_when_asked() {
         Duration::from_millis(1)
     ));
 }
+
+/// A layout saved on workspace 7 of one display and 2 of another comes back
+/// as 1 on each: the rows the windows were taken from go once the restore is
+/// over, the other display's too, and the numbers close up, so keys don't
+/// step into an empty first row nothing shows.
+#[test]
+fn test_a_restore_onto_high_numbers_closes_up_to_one_on_each_display() {
+    let config = Config::try_from(
+        r"
+[options]
+reap_empty_workspaces = true
+
+[bindings]
+",
+    )
+    .expect("config should parse");
+    let mut harness = TestHarness::new().with_config(config);
+    harness.mock_state.add_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![EXT_WORKSPACE_ID],
+    );
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let origin = Origin::new(0, 0);
+    let ext_origin = Origin::new(0, -TEST_WINDOW_HEIGHT);
+    harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        TEST_WORKSPACE_ID,
+        100,
+        IRect::from_corners(origin, origin + size),
+    );
+    harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        EXT_WORKSPACE_ID,
+        300,
+        IRect::from_corners(ext_origin, ext_origin + size),
+    );
+    let saved = |workspace_id, display_id, index, window| SavedWorkspace {
+        workspace_id,
+        display_id: Some(display_id),
+        active_virtual_index: Some(index),
+        strips: vec![SavedStrip {
+            virtual_index: index,
+            columns: vec![SavedColumn::Single(saved_window(window))],
+        }],
+    };
+    harness.world().insert_resource(PaneruState {
+        version: 2,
+        timestamp: 123_456_789,
+        active_display_id: Some(TEST_DISPLAY_ID),
+        displays: vec![
+            saved_display(TEST_DISPLAY_ID, true),
+            saved_display(EXT_DISPLAY_ID, false),
+        ],
+        workspaces: vec![
+            saved(TEST_WORKSPACE_ID, TEST_DISPLAY_ID, 6, 100),
+            saved(EXT_WORKSPACE_ID, EXT_DISPLAY_ID, 1, 300),
+        ],
+    });
+
+    harness.advance(Duration::from_secs(3));
+    assert!(
+        !harness
+            .app
+            .world()
+            .contains_resource::<crate::ecs::restore::SessionRestore>(),
+        "the grace period is over"
+    );
+    harness.advance(Duration::from_millis(100));
+
+    let world = harness.world();
+    let mut query = world.query::<(
+        &LayoutStrip,
+        Has<crate::ecs::ActiveWorkspaceMarker>,
+        Has<crate::ecs::SelectedVirtualMarker>,
+    )>();
+    let mut rows = query
+        .iter(world)
+        .map(|(strip, active, selected)| {
+            let ids = strip
+                .all_windows()
+                .iter()
+                .filter_map(|entity| world.get::<crate::manager::Window>(*entity))
+                .map(|window| window.id())
+                .collect::<Vec<_>>();
+            (strip.id(), strip.virtual_index, active || selected, ids)
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    let mut expected = vec![
+        (TEST_WORKSPACE_ID, 0, true, vec![100]),
+        (EXT_WORKSPACE_ID, 0, true, vec![300]),
+    ];
+    expected.sort();
+    assert_eq!(rows, expected);
+}

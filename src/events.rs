@@ -28,6 +28,13 @@ pub enum DestroySource {
     SpaceNotification,
 }
 
+/// The mouse button a press or release is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+}
+
 /// Where a client's answer goes.
 ///
 /// Bounded to one: exactly one answer is ever sent, and the ECS side answers
@@ -43,12 +50,6 @@ pub type Reply = async_channel::Sender<Response>;
 /// appear on [`Event`] too, for the Lua bridge and IPC subscribers.
 #[derive(Clone, Debug, Message)]
 pub struct InputEvent(pub Event);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MouseButton {
-    Left,
-    Right,
-}
 
 /// Overview commands, gestures, capture completions, and environment changes
 /// that invalidate an open overview, republished on their own stream by
@@ -164,13 +165,14 @@ pub enum Event {
         modifiers: Modifiers,
         button: MouseButton,
     },
-    /// Escape was pressed during a tiled title-bar drag.
-    CancelDrag,
     /// A mouse move event has occurred.
     MouseMoved {
         point: CGPoint,
         modifiers: Modifiers,
     },
+    /// Escape was pressed during a window drag: the drag is called off, and
+    /// the pointer moves without it till the button comes up.
+    CancelDrag,
 
     /// A swipe gesture has been detected.
     Swipe {
@@ -294,14 +296,14 @@ pub enum Event {
         respond_to: Reply,
     },
 
-    /// A client wants ordered outcomes for a layout batch.
+    /// A client wants to wait for layout motion to finish.
+    AwaitLayout { respond_to: Reply },
+
+    /// A client wants one outcome per operation.
     Apply {
         ops: Vec<crate::types::windowset::LayoutOp>,
         respond_to: Reply,
     },
-
-    /// A client wants to wait for layout motion to settle, up to two seconds.
-    AwaitLayout { respond_to: Reply },
 
     /// A client has asked for the window set: the same layout value a
     /// `paneru.windows` handler is given inside the daemon.

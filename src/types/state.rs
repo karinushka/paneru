@@ -181,6 +181,12 @@ pub struct WindowState {
     /// from a daemon that predates it.
     #[serde(default)]
     pub tabbed: bool,
+    /// The width a tiled window is meant to have, as a share of its display's
+    /// padded viewport: it is that wide on whichever display it is on, up to
+    /// the viewport's width. `None` for floating windows, and from a daemon
+    /// that predates it.
+    #[serde(default)]
+    pub width_share: Option<f64>,
 }
 
 impl QueryState {
@@ -366,6 +372,7 @@ mod tests {
                 column: Some(0),
                 row: Some(0),
                 tabbed: false,
+                width_share: None,
             }],
             active: ActiveState::default(),
         };
@@ -447,6 +454,7 @@ mod tests {
             column: None,
             row: None,
             tabbed: false,
+            width_share: None,
         };
 
         let state = QueryState {

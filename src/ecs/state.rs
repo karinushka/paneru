@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -765,7 +765,6 @@ impl QueryState for PaneruQueryState {
             .find_map(|(_, strip, active, _)| active.then_some(strip.id()));
 
         let mut virtual_workspaces = Vec::new();
-        let mut workspace_max_numbers: HashMap<WorkspaceId, u32> = HashMap::new();
         let mut active = PaneruActiveState {
             display_id: active_display.map(|(display_id, _)| display_id),
             ..PaneruActiveState::default()
@@ -829,15 +828,15 @@ impl QueryState for PaneruQueryState {
                         column,
                         row,
                         tabbed: strip.is_tabbed_display(entity),
+                        width_share: strip
+                            .contains(entity)
+                            .then(|| windows.width_ratio(entity))
+                            .flatten(),
                     })
                 })
                 .collect::<Vec<_>>();
 
             let number = strip.virtual_index + 1;
-            workspace_max_numbers
-                .entry(strip.id())
-                .and_modify(|max| *max = (*max).max(number))
-                .or_insert(number);
             if active_workspace {
                 active.native_workspace_id = Some(strip.id());
                 active.virtual_workspace_number = Some(number);
@@ -865,24 +864,6 @@ impl QueryState for PaneruQueryState {
                 && child.parent() == display_entity
             {
                 active.display_id = Some(display_id);
-            }
-        }
-
-        let present_numbers = virtual_workspaces
-            .iter()
-            .map(|workspace| (workspace.native_workspace_id, workspace.number))
-            .collect::<HashSet<_>>();
-        for (workspace_id, max_number) in workspace_max_numbers {
-            for number in 1..=max_number {
-                if !present_numbers.contains(&(workspace_id, number)) {
-                    virtual_workspaces.push(PaneruVirtualWorkspaceState {
-                        number,
-                        native_workspace_id: workspace_id,
-                        active: false,
-                        shown: false,
-                        windows: Vec::new(),
-                    });
-                }
             }
         }
 

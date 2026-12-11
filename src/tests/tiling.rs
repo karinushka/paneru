@@ -77,7 +77,7 @@ fn new_window_starts_full_width_after_full_width_focus() {
 }
 
 #[test]
-fn configured_width_uses_raw_display_bounds_with_edge_padding() {
+fn configured_width_is_a_share_of_the_padded_viewport() {
     let options = MainOptions {
         padding_left: Some(20),
         padding_right: Some(30),
@@ -96,7 +96,7 @@ fn configured_width_uses_raw_display_bounds_with_edge_padding() {
             world.trigger(SpawnWindowTrigger(vec![window]));
         })
         .on_iteration(1, |world, _state| {
-            assert_window_size!(world, 1, TEST_DISPLAY_WIDTH / 2, 748);
+            assert_window_size!(world, 1, (TEST_DISPLAY_WIDTH - 20 - 30) / 2, 748);
             let mut query = world.query::<(&crate::manager::Window, &crate::ecs::WidthRatio)>();
             let ratio = query
                 .iter(world)
@@ -753,15 +753,16 @@ fn test_window_can_resize_to_two_display_widths_and_scroll() {
         .with_windows(1)
         .on_iteration(1, |world, _state| {
             assert_window_size!(world, 0, 2048, 748);
-            assert_oversized_window_is_pannable(world, 0);
+            assert_oversized_window_is_pannable(world, 0, 0);
         })
         .on_iteration(2, |world, _state| {
             assert_window_size!(world, 0, 2048, 748);
-            assert_oversized_window_is_pannable(world, 0);
+            // The swipe's glide into the end bounces a little past it.
+            assert_oversized_window_is_pannable(world, 0, 120);
         })
         .on_iteration(3, |world, _state| {
             assert_window_size!(world, 0, 2048, 748);
-            assert_oversized_window_is_pannable(world, 0);
+            assert_oversized_window_is_pannable(world, 0, 0);
         })
         .run(commands);
 }
@@ -827,7 +828,8 @@ fn test_lua_set_width_layout_op_resizes_an_unfocused_window() {
         .run(commands);
 }
 
-fn assert_oversized_window_is_pannable(world: &mut World, id: i32) {
+/// Within its pannable range, or past it by no more than `bounce`.
+fn assert_oversized_window_is_pannable(world: &mut World, id: i32, bounce: i32) {
     let mut query = world.query::<&crate::manager::Window>();
     let window = query
         .iter(world)
@@ -835,7 +837,7 @@ fn assert_oversized_window_is_pannable(world: &mut World, id: i32) {
         .expect("window not found");
     let x = window.frame().min.x;
     assert!(
-        (-TEST_DISPLAY_WIDTH..=0).contains(&x),
+        (-TEST_DISPLAY_WIDTH - bounce..=bounce).contains(&x),
         "oversized window must stay within its pannable range, got x={x}"
     );
 }

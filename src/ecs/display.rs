@@ -18,7 +18,7 @@ use objc2_core_graphics::CGDirectDisplayID;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::Duration;
-use tracing::{Level, debug, error, instrument, warn};
+use tracing::{Level, debug, error, info, instrument, warn};
 
 use crate::config::Config;
 use crate::ecs::layout::{LayoutStrip, PARKED_STRIP_SLIVER};
@@ -161,9 +161,11 @@ fn apply_width_ratios(world: &mut World, display_entity: Entity, ratios: EntityH
         let size = world
             .get::<ResizeMarker>(entity)
             .map_or(size, |resize| resize.0);
-        world
-            .commands()
-            .resize_entity(entity, size.with_x(round_px(ratio * f64::from(width))));
+        world.commands().set_width_share(entity, ratio);
+        world.commands().resize_entity(
+            entity,
+            size.with_x(round_px(ratio * f64::from(width)).min(width)),
+        );
     }
 }
 
@@ -285,6 +287,7 @@ fn display_change_handler(
 /// macOS may report an empty or incomplete display list during reconfiguration;
 /// applying that transient list would orphan every workspace. A successful
 /// scan refreshes both display ownership and the positions of its strips.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn reconcile_displays(
     mut messages: MessageReader<Event>,
     workspaces: Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
@@ -458,6 +461,7 @@ pub(crate) fn migrate_moved_windows_for_space(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn migrate_moved_windows_to_space(
     world: &mut World,
     display_entity: Entity,
@@ -507,6 +511,14 @@ fn migrate_moved_windows_to_space(
         return;
     }
 
+    // The workspaces of a space no display lists, gone with its display, are
+    // moved whole by `find_orphaned_workspaces`, not window by window here.
+    let listed: HashSet<WorkspaceId> = world
+        .resource::<WindowManager>()
+        .present_displays()
+        .into_iter()
+        .flat_map(|(_, spaces)| spaces)
+        .collect();
     let mut source_strips = world.query::<(
         Entity,
         &LayoutStrip,
@@ -519,7 +531,8 @@ fn migrate_moved_windows_to_space(
     let mut source_groups: Vec<(Entity, WorkspaceId, u32, EntityHashSet)> = source_strips
         .iter(world)
         .filter_map(|(src_entity, src_strip, fullscreen, attached)| {
-            if fullscreen || src_strip.id() == target_space_id {
+            if fullscreen || src_strip.id() == target_space_id || !listed.contains(&src_strip.id())
+            {
                 return None;
             }
             let matching: EntityHashSet = src_strip
@@ -553,6 +566,18 @@ fn migrate_moved_windows_to_space(
         let mut extracted = LayoutStrip::new(target_space_id, 0);
         if let Some(mut src_strip) = world.get_mut::<LayoutStrip>(src_entity) {
             src_strip.extract_windows_into(&moved_in_src, &mut extracted);
+        }
+        let crossing = world
+            .get::<ChildOf>(src_entity)
+            .is_none_or(|parent| parent.parent() != display_entity);
+        if crossing {
+            let windows = extracted.all_windows();
+            crate::ecs::layout_ops::convert_widths(
+                world,
+                &windows,
+                display_entity,
+                "macOS moved it",
+            );
         }
         if extracted.len() > 0 {
             place_extracted_strip(
@@ -894,33 +919,6 @@ fn add_display(
     );
 }
 
-/// After the orphan timeout, the windows of the strip float.
-pub(crate) fn orphan_strip(
-    strip: &LayoutStrip,
-    entity: Entity,
-    display_entity: Entity,
-    commands: &mut Commands,
-) {
-    // Queue this before detaching ChildOf or despawning the source Display.
-    commands.queue(move |world: &mut World| {
-        remember_strip_widths(world, entity, display_entity);
-    });
-    let timeout = Timeout::new(
-        Duration::from_secs(ORPHANED_SPACES_TIMEOUT_SEC),
-        Some(format!(
-            "Orphaned strip {} ({strip}) could not be re-inserted after {ORPHANED_SPACES_TIMEOUT_SEC}s.",
-            strip.id()
-        )),
-        commands,
-    );
-    if let Ok(mut commands) = commands.get_entity(entity) {
-        commands.try_insert(timeout);
-    }
-    if let Ok(mut commands) = commands.get_entity(display_entity) {
-        commands.detach_child(entity);
-    }
-}
-
 #[instrument(level = Level::DEBUG, skip_all, fields(display_id))]
 fn remove_display(
     display: &Display,
@@ -943,15 +941,36 @@ fn remove_display(
         .filter(|(_, _, child)| child.is_some_and(|child| child.parent() == display_entity))
     {
         let display_id = display.id();
-        debug!(
+        info!(
             "orphaning strip {} after removal of display {display_id}.",
             strip.id(),
         );
-        orphan_strip(strip, entity, display_entity, commands);
+        orphan_strip(entity, display_entity, commands);
     }
 
     if let Ok(mut commands) = commands.get_entity(display_entity) {
         commands.try_despawn();
+    }
+}
+
+/// Detaches workspace `strip` from `display`, gone or no longer showing its
+/// space, until `find_orphaned_workspaces` finds it a home. Its `Timeout` only
+/// says how long it has waited: an orphan is never despawned with its windows.
+pub(crate) fn orphan_strip(strip: Entity, display: Entity, commands: &mut Commands) {
+    commands.queue(move |world: &mut World| remember_strip_widths(world, strip, display));
+    let timeout = Timeout {
+        timer: Timer::new(
+            Duration::from_secs(ORPHANED_SPACES_TIMEOUT_SEC),
+            TimerMode::Once,
+        ),
+        system_id: None,
+        on_expire: Some(|_| {}),
+    };
+    if let Ok(mut commands) = commands.get_entity(strip) {
+        commands.try_insert(timeout);
+    }
+    if let Ok(mut commands) = commands.get_entity(display) {
+        commands.detach_child(strip);
     }
 }
 
@@ -972,8 +991,26 @@ fn move_display(
         error!("Unable to find moved display!");
         return;
     };
+    let resized = display.bounds().size() != moved_display.bounds().size();
     *display = moved_display;
     commands.trigger(ReadDisplayProperties(display_entity));
+    if resized {
+        // A new resolution: its windows take their share of the new viewport.
+        commands.queue(move |world: &mut World| {
+            let windows: Vec<Entity> = world
+                .query::<(&LayoutStrip, &ChildOf)>()
+                .iter(world)
+                .filter(|(_, parent)| parent.parent() == display_entity)
+                .flat_map(|(strip, _)| strip.all_windows())
+                .collect();
+            crate::ecs::layout_ops::convert_widths(
+                world,
+                &windows,
+                display_entity,
+                "display resized",
+            );
+        });
+    }
 
     reparent_existing_workspaces(
         workspace_ids,
@@ -1005,7 +1042,19 @@ fn reparent_existing_workspaces(
                     }
                     // Re-parent this workspace
                     if let Ok(mut cmd) = commands.get_entity(entity) {
-                        debug!("reparenting workspace {id} to display {display_entity}");
+                        info!(
+                            "workspace {} of space {id} moves from display {:?} to {display_entity}",
+                            strip.virtual_index + 1,
+                            child.map(ChildOf::parent),
+                        );
+                        // Its windows take their share of this display's width.
+                        cmd.commands().queue(move |world: &mut World| {
+                            crate::ecs::workspace::rescale_reparented(
+                                world,
+                                entity,
+                                display_entity,
+                            );
+                        });
                         cmd.try_remove::<Timeout>()
                             .try_remove::<ChildOf>()
                             .try_insert(ChildOf(display_entity));

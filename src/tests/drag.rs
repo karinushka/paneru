@@ -985,8 +985,115 @@ fn tap_flag_tracks_drag_lifecycle_and_resets_on_drop() {
     );
 }
 
-// The strip of `three` is 1200 wide on a 1024-wide display: it scrolls as far
-// as x -176, its right end at the display's right edge.
+fn strip_x_of(h: &mut TestHarness, space: WorkspaceId) -> i32 {
+    let world = h.world();
+    let mut strips = world.query::<(&LayoutStrip, &Position, Has<SelectedVirtualMarker>)>();
+    strips
+        .iter(world)
+        .filter(|(strip, ..)| strip.id() == space)
+        .min_by_key(|(strip, _, selected)| (!*selected, strip.virtual_index))
+        .expect("a strip")
+        .1
+        .0
+        .x
+}
+
+#[test]
+fn a_press_on_a_window_is_held_until_release() {
+    let mut h = three();
+    let at = title_bar(&mut h, 1);
+    press(&mut h, at);
+    assert!(held(&mut h));
+    release(&mut h, at);
+    assert!(!held(&mut h));
+}
+
+#[test]
+fn the_right_button_leaves_a_press_alone() {
+    let mut h = three();
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    let elsewhere = title_bar(&mut h, 1);
+    button_down(&mut h, elsewhere, MouseButton::Right);
+    button_up(&mut h, elsewhere, MouseButton::Right);
+    // Still window 0's press: dragging it reorders.
+    let at = drag(&mut h, 0, start, &[50; 5]);
+    h.advance(SETTLE);
+    assert!(dragging(&mut h));
+    assert_eq!(order(&mut h), [1, 0, 2]);
+    release(&mut h, at);
+}
+
+#[test]
+fn a_pointer_in_the_menu_bar_is_on_its_display() {
+    let mut h = three();
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    let in_menu_bar = Origin::new(start.x, TEST_MENUBAR_HEIGHT / 2);
+    let at = drag(&mut h, 0, in_menu_bar, &[50; 10]);
+    h.advance(SETTLE);
+    assert_eq!(order(&mut h), [1, 0, 2]);
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert_eq!(x(&mut h, 0), 400);
+}
+
+#[test]
+fn the_pointer_not_the_window_decides_the_display() {
+    let mut h = three();
+    // Held near its left edge, the window's middle passes the display's
+    // right edge, at 1024, well before the pointer does.
+    let start = os_frame(&mut h, 0).min + IVec2::new(20, 10);
+    press(&mut h, start);
+    let at = drag(&mut h, 0, start, &[50; 18]);
+    assert!(os_frame(&mut h, 0).center().x > 1024);
+    assert!(at.x < 1024);
+    h.advance(SETTLE);
+    assert_eq!(order(&mut h), [1, 2, 0]);
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert_eq!(order(&mut h), [1, 2, 0]);
+}
+
+#[test]
+fn a_lone_column_glides_back() {
+    let mut h = TestHarness::new().with_windows(1);
+    h.advance(SETTLE);
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    let at = drag(&mut h, 0, start, &[50; 6]);
+    assert_eq!(x(&mut h, 0), 300);
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert_eq!(x(&mut h, 0), 0);
+}
+
+#[test]
+fn the_slots_move_with_the_strip_under_a_held_window() {
+    let mut h = three();
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    // Its left edge at 100 is nearest its own slot at 0.
+    let at = drag(&mut h, 0, start, &[50, 50]);
+    h.advance(SETTLE);
+    assert_eq!(order(&mut h), [0, 1, 2]);
+    // Bringing window 2 into view slides the strip left under the held
+    // window, so the second slot is now the nearest.
+    send(
+        &mut h,
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        },
+    );
+    h.advance(SETTLE);
+    assert_eq!(order(&mut h), [1, 0, 2]);
+    assert_eq!(x(&mut h, 0), 100);
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert!(!held(&mut h));
+    let next_to_1 = x(&mut h, 1) + 400;
+    assert_eq!(x(&mut h, 0), next_to_1);
+}
 
 #[test]
 fn at_the_edge_the_strip_scrolls_to_the_columns_beyond() {
@@ -1078,6 +1185,261 @@ fn a_release_at_the_edge_lands_the_window_in_its_slot() {
     let strip = strip_x(&mut h);
     assert_eq!(x(&mut h, 0), strip + 800);
     assert_eq!(x(&mut h, 1), strip);
+}
+
+#[test]
+fn its_old_strip_shown_mid_drag_keeps_none_of_a_stacked_column() {
+    let mut h = three_beside_two();
+    for command in [
+        Command::Window(Operation::Focus(Direction::First)),
+        Command::Window(Operation::Focus(Direction::East)),
+        Command::Window(Operation::Stack(true)),
+    ] {
+        send(&mut h, Event::Command { command });
+    }
+    h.mock_state.focus_window(1);
+    h.advance(SETTLE);
+    h.mock_state.focus_window(100);
+    h.advance(SETTLE);
+    assert_eq!(active_space(&mut h), EXT_WORKSPACE_ID);
+    let start = title_bar(&mut h, 1);
+    press(&mut h, start);
+    drag(&mut h, 1, start, &[100; 9]);
+    // Activated, the strip it left finds the two windows macOS still lists
+    // on its Space and would take them back as a workspace of their own,
+    // left there empty once the drag carries them on.
+    h.mock_state.focus_window(2);
+    h.advance(SETTLE);
+    assert_eq!(active_space(&mut h), TEST_WORKSPACE_ID);
+    assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [2]);
+    assert_eq!(order_of(&mut h, EXT_WORKSPACE_ID), [0, 100, 101]);
+    let world = h.world();
+    let mut strips = world.query::<&LayoutStrip>();
+    let rows = strips
+        .iter(world)
+        .filter(|strip| strip.id() == TEST_WORKSPACE_ID)
+        .count();
+    assert_eq!(rows, 1);
+}
+
+#[test]
+fn over_a_full_screen_space_the_column_goes_back() {
+    let mut h = three_beside_a_full_screen_one();
+    onto_the_second(&mut h);
+    assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [0, 1, 2]);
+    assert_eq!(order_of(&mut h, FULLSCREEN_WORKSPACE_ID), [101]);
+}
+
+#[test]
+fn let_go_over_a_full_screen_space_the_window_glides_back() {
+    let mut h = three_beside_a_full_screen_one();
+    let at = onto_the_second(&mut h);
+    // macOS keeps it off that display, at the edge of its own.
+    let y = os_frame(&mut h, 0).min.y;
+    h.mock_state
+        .os_move_window(0, Origin::new(TEST_DISPLAY_WIDTH - 400, y));
+    h.advance(Duration::from_millis(20));
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert!(!held(&mut h));
+    assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [0, 1, 2]);
+    assert_eq!(x(&mut h, 0), 0);
+}
+
+#[test]
+fn a_pointer_in_another_displays_menu_bar_is_on_it() {
+    let mut h = TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(3)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {});
+    h.advance(SETTLE);
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    let to_menu_bar = -EXT_DISPLAY_HEIGHT + TEST_MENUBAR_HEIGHT / 2 - start.y;
+    drag_by(&mut h, 0, start, &[IVec2::new(0, to_menu_bar)]);
+    h.advance(SETTLE);
+    assert_eq!(order_of(&mut h, EXT_WORKSPACE_ID), [0, 100]);
+}
+
+#[test]
+fn a_window_closed_while_carried_ends_the_drag() {
+    let mut h = three_beside_two();
+    onto_the_second(&mut h);
+    h.mock_state.os_close_window(0);
+    h.advance(SETTLE);
+    assert!(!held(&mut h));
+    assert_eq!(order_of(&mut h, EXT_WORKSPACE_ID), [100, 101]);
+    assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [1, 2]);
+}
+
+fn one_beside_five() -> TestHarness {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(10.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut h = TestHarness::new()
+        .with_config(config)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(
+                TEST_DISPLAY_WIDTH,
+                0,
+                TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+                EXT_DISPLAY_HEIGHT,
+            ),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(1);
+    for id in 100..105 {
+        h = h.with_workspace_window(id, EXT_WORKSPACE_ID, |_| {});
+    }
+    h.advance(SETTLE);
+    h
+}
+
+#[test]
+fn at_another_displays_edge_its_strip_scrolls() {
+    let mut h = one_beside_five();
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    // To the second display's right edge, at 2944.
+    let at = drag(&mut h, 0, start, &[300; 9]);
+    assert!(at.x >= TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH - 48);
+    h.advance(SETTLE);
+    let world = h.world();
+    let mut strips = world.query::<(&LayoutStrip, &Position)>();
+    let (_, position) = strips
+        .iter(world)
+        .find(|(strip, _)| strip.id() == EXT_WORKSPACE_ID)
+        .expect("its strip");
+    assert!(position.0.x < TEST_DISPLAY_WIDTH, "{}", position.0.x);
+    release(&mut h, at);
+}
+
+#[test]
+fn a_strip_the_column_leaves_goes_back_where_it_was() {
+    let mut h = one_beside_five();
+    let before = strip_x_of(&mut h, EXT_WORKSPACE_ID);
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    // To the second display's right edge, which scrolls its strip.
+    let at = drag(&mut h, 0, start, &[300; 9]);
+    h.advance(SETTLE);
+    assert!(strip_x_of(&mut h, EXT_WORKSPACE_ID) < before);
+    // Back on the first display.
+    let at = drag(&mut h, 0, at, &[-300; 8]);
+    assert!(at.x < TEST_DISPLAY_WIDTH);
+    h.advance(SETTLE);
+    assert_eq!(
+        order_of(&mut h, EXT_WORKSPACE_ID),
+        [100, 101, 102, 103, 104]
+    );
+    assert_eq!(strip_x_of(&mut h, EXT_WORKSPACE_ID), before);
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert_eq!(strip_x_of(&mut h, EXT_WORKSPACE_ID), before);
+}
+
+fn three_right_of_two() -> TestHarness {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(10.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut h = TestHarness::new()
+        .with_config(config)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(-EXT_DISPLAY_WIDTH, 0, 0, EXT_DISPLAY_HEIGHT),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(3)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |_| {});
+    h.advance(SETTLE);
+    assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [0, 1, 2]);
+    h
+}
+
+fn scrolled_then_onto_the_left(h: &mut TestHarness) -> Origin {
+    let start = title_bar(h, 2);
+    press(h, start);
+    let at = drag(h, 2, start, &[10, 10]);
+    h.advance(SETTLE);
+    assert_eq!(strip_x_of(h, TEST_WORKSPACE_ID), -176);
+    let at = drag(h, 2, at, &[-300; 5]);
+    assert!(at.x < 0);
+    h.advance(SETTLE);
+    at
+}
+
+#[test]
+fn dropped_on_another_display_its_own_strip_goes_back_where_it_was() {
+    let mut h = three_right_of_two();
+    let at = scrolled_then_onto_the_left(&mut h);
+    assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [0, 1]);
+    assert_eq!(strip_x_of(&mut h, TEST_WORKSPACE_ID), 0);
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert!(order_of(&mut h, EXT_WORKSPACE_ID).contains(&2));
+    assert_eq!(strip_x_of(&mut h, TEST_WORKSPACE_ID), 0);
+}
+
+#[test]
+fn over_a_full_screen_space_its_own_strip_goes_back_where_it_was() {
+    let mut h = full_screen_on_the_second(three_right_of_two());
+    let at = scrolled_then_onto_the_left(&mut h);
+    assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [0, 1, 2]);
+    assert_eq!(strip_x_of(&mut h, TEST_WORKSPACE_ID), 0);
+    release(&mut h, at);
+}
+
+#[test]
+fn escape_after_the_edge_scroll_scrolls_the_strip_back() {
+    let mut h = three_gliding();
+    let start = title_bar(&mut h, 2);
+    press(&mut h, start);
+    drag(&mut h, 2, start, &[10, 10]);
+    h.advance(SETTLE);
+    assert_eq!(strip_x(&mut h), -176);
+    send(&mut h, Event::CancelDrag);
+    h.advance(SETTLE);
+    assert_eq!(strip_x(&mut h), 0);
+    assert_eq!(order(&mut h), [0, 1, 2]);
+    assert_eq!(x(&mut h, 2), 800);
+}
+
+#[test]
+fn escape_on_another_display_brings_the_column_home() {
+    let mut h = one_beside_five();
+    let before = strip_x_of(&mut h, EXT_WORKSPACE_ID);
+    let frame = os_frame(&mut h, 0);
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    drag(&mut h, 0, start, &[300; 9]);
+    h.advance(SETTLE);
+    assert!(order_of(&mut h, EXT_WORKSPACE_ID).contains(&0));
+    assert!(strip_x_of(&mut h, EXT_WORKSPACE_ID) < before);
+    send(&mut h, Event::CancelDrag);
+    h.advance(SETTLE);
+    assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [0]);
+    assert_eq!(
+        order_of(&mut h, EXT_WORKSPACE_ID),
+        [100, 101, 102, 103, 104]
+    );
+    assert_eq!(strip_x_of(&mut h, EXT_WORKSPACE_ID), before);
+    assert_eq!(os_frame(&mut h, 0), frame);
 }
 
 #[test]

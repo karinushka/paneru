@@ -22,15 +22,14 @@ use crate::ecs::layout::LayoutStrip;
 use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, FocusedMarker,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, DroppedResize, FocusedMarker,
     LayoutPosition, ManualStripOffset, MissionControlActive, MouseHeldMarker, Position,
     RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt as _,
-    Timeout, UpdateSet, VerifyWindowPosition,
+    Timeout, UpdateSet, VerifyWindowPosition, WidthRatio,
 };
 use crate::events::{Event, MouseButton};
 use crate::manager::{Display, Origin, Window, WindowManager, origin_from};
 use crate::platform::WorkspaceId;
-use crate::util::round_px;
 
 /// How near a display's edge the pointer scrolls the strip, in points, at an
 /// edge with no display beyond it.
@@ -85,15 +84,8 @@ struct Press {
     frame: IRect,
     pointer: Option<Origin>,
     end: Option<End>,
+    resizing: bool,
     drag: Option<Drag>,
-    edge: Option<EdgeScroll>,
-}
-
-#[derive(Default)]
-struct EdgeScroll {
-    held_for: f64,
-    carry: f64,
-    side: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -104,17 +96,28 @@ enum End {
 
 struct Drag {
     home: Entity,
-    home_width: i32,
-    members: Vec<(Entity, Option<i32>)>,
+    edge: Option<EdgeScroll>,
+    /// Original strip origin captured the first time [`edge_scroll`] translates
+    /// a strip, so a cancel or cross-display carry scrolls it back.
+    offsets: Vec<(Entity, Origin)>,
+    members: Vec<Entity>,
     // The last display under the pointer and its Space when the census is unavailable.
     entered: Option<(Entity, Option<WorkspaceId>)>,
     crossed: bool,
     origin: usize,
-    /// Original strip `x` captured the first time [`edge_scroll`] translates a
-    /// strip, so canceling the drag (`Escape`) scrolls each touched strip back.
-    scrolled_offsets: Vec<(Entity, i32)>,
     held: Vec<Entity>,
     _tap_guard: DragFlagGuard,
+}
+
+#[derive(Default)]
+struct EdgeScroll {
+    /// How long the pointer has been at the edge, in seconds.
+    held_for: f64,
+    /// The fraction of a pixel the strip is still to move.
+    carry: f64,
+    /// How far the strip has scrolled, for the log.
+    scrolled: i32,
+    side: f64,
 }
 
 /// How long to ignore stale Space membership while a column crossing displays
@@ -146,6 +149,15 @@ impl WindowDrag {
         Arc::clone(&self.tap_flag)
     }
 
+    pub(super) fn resizing_by_hand(&self, entity: Entity) -> bool {
+        self.press.as_ref().is_some_and(|press| {
+            press.window == entity
+                && press.pointer.is_some()
+                && press.end.is_none()
+                && press.drag.is_none()
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn pressed(&self) -> bool {
         self.press.is_some()
@@ -158,8 +170,8 @@ impl WindowDrag {
             frame,
             pointer: None,
             end: None,
+            resizing: false,
             drag: None,
-            edge: None,
         });
     }
 
@@ -200,7 +212,7 @@ impl WindowDrag {
         self.press
             .as_ref()
             .and_then(|press| press.drag.as_ref())
-            .is_some_and(|drag| drag.members.iter().any(|(member, _)| *member == entity))
+            .is_some_and(|drag| drag.members.contains(&entity))
     }
 
     pub(super) fn keeps_strip(&self, entity: Entity) -> bool {
@@ -213,7 +225,8 @@ impl WindowDrag {
     pub(super) fn edge_scrolling(&self) -> bool {
         self.press
             .as_ref()
-            .is_some_and(|press| press.edge.is_some())
+            .and_then(|press| press.drag.as_ref())
+            .is_some_and(|drag| drag.edge.is_some())
     }
 
     pub(crate) fn dragging(&self) -> bool {
@@ -308,6 +321,7 @@ fn shift_strip_windows(
 /// display's edge, toward the columns beyond it, faster the nearer the edge.
 /// The columns the window passes glide aside as they do without a scroll; the
 /// others move with the strip, a frame at a time, as a swipe moves them.
+#[allow(clippy::too_many_lines)]
 fn edge_scroll(
     mut drag: ResMut<WindowDrag>,
     mut strips: ScrolledStrips,
@@ -319,7 +333,7 @@ fn edge_scroll(
     let Some(press) = drag.press.as_mut() else {
         return;
     };
-    let Some(active) = press.drag.as_mut() else {
+    let Some(active) = &mut press.drag else {
         return;
     };
     let at_edge = strips.get_mut(press.strip).ok().and_then(|strip| {
@@ -350,24 +364,27 @@ fn edge_scroll(
         dock,
     )) = at_edge
     else {
-        press.edge = None;
+        if let Some(edge) = active.edge.take() {
+            debug!("drag edge scroll stopped after {} px", edge.scrolled);
+        }
         return;
     };
     let viewport = display.actual_display_bounds(dock, &env.config);
     let strip_x = reposition.as_ref().map_or(position.0, |target| target.0).x;
     let Some(span) = strip_span(strip, &windows) else {
-        press.edge = None;
+        active.edge = None;
         return;
     };
     let (min, max) = (viewport.max.x - span, viewport.min.x);
     if min >= max || (depth > 0.0 && strip_x <= min) || (depth < 0.0 && strip_x >= max) {
-        press.edge = None;
+        active.edge = None;
         return;
     }
-    let edge = press.edge.get_or_insert_with(EdgeScroll::default);
+    let edge = active.edge.get_or_insert_with(EdgeScroll::default);
     if edge.side * depth <= 0.0 {
         *edge = EdgeScroll {
             side: depth.signum(),
+            scrolled: edge.scrolled,
             ..Default::default()
         };
     }
@@ -403,16 +420,19 @@ fn edge_scroll(
     }
 
     if !active
-        .scrolled_offsets
+        .offsets
         .iter()
         .any(|(entity, _)| *entity == press.strip)
     {
-        active.scrolled_offsets.push((press.strip, strip_x));
+        active
+            .offsets
+            .push((press.strip, Origin::new(strip_x, position.0.y)));
     }
     if has_manual_offset && let Ok(mut strip_commands) = commands.get_entity(press.strip) {
         strip_commands.try_remove::<ManualStripOffset>();
     }
 
+    edge.scrolled += step;
     position.0.x += step;
     if let Some(target) = reposition.as_mut() {
         target.0.x += step;
@@ -449,7 +469,7 @@ type DragStrips<'w, 's> = Query<
         &'static mut LayoutStrip,
         &'static ChildOf,
         &'static Position,
-        Has<RepositionMarker>,
+        Option<&'static RepositionMarker>,
         Has<Scrolling>,
         Has<PreviousStripPosition>,
         Has<SelectedVirtualMarker>,
@@ -483,6 +503,7 @@ struct DragEnv<'w, 's> {
     overview: Option<Res<'w, crate::ecs::overview::OverviewPhase>>,
     config: Res<'w, Config>,
     mouse_held: Query<'w, 's, (Entity, &'static MouseHeldMarker)>,
+    width_shares: Query<'w, 's, (&'static WidthRatio, Has<ResizeMarker>)>,
 }
 
 impl DragEnv<'_, '_> {
@@ -540,15 +561,7 @@ fn reorder_column(
         let Ok((strip, ..)) = strips.get(press.strip) else {
             return;
         };
-        match try_start_drag(
-            press,
-            strip,
-            &snapshot,
-            &tap_flag,
-            &geometry.p0(),
-            &env,
-            &mut commands,
-        ) {
+        match try_start_drag(press, strip, &snapshot, &tap_flag, &env, &mut commands) {
             StartResult::Started => {}
             StartResult::Pending => return,
             StartResult::Abort => {
@@ -586,11 +599,11 @@ fn reorder_column(
                 commands.reshuffle_around(press.window);
             }
         } else if let Some(drag) = press.drag.as_ref() {
-            for &(strip_entity, original_x) in &drag.scrolled_offsets {
+            for &(strip_entity, original) in &drag.offsets {
                 if let Ok((_, _, pos, moving, ..)) = strips.get(strip_entity)
-                    && (pos.0.x != original_x || moving)
+                    && (pos.0.x != original.x || moving.is_some())
                 {
-                    commands.reposition_entity(strip_entity, Origin::new(original_x, pos.0.y));
+                    commands.reposition_entity(strip_entity, Origin::new(original.x, pos.0.y));
                 }
             }
         }
@@ -623,7 +636,7 @@ fn read_drag_snapshot(
         frame: window.frame(),
         parent_display: parent.parent(),
         parked,
-        layout_moving: moving || scrolling || repositioning || resizing,
+        layout_moving: moving.is_some() || scrolling || repositioning || resizing,
         focused,
     })
 }
@@ -633,7 +646,6 @@ fn try_start_drag(
     strip: &LayoutStrip,
     snapshot: &DragSnapshot,
     tap_flag: &Arc<AtomicBool>,
-    windows: &Windows,
     env: &DragEnv,
     commands: &mut Commands,
 ) -> StartResult {
@@ -652,6 +664,16 @@ fn try_start_drag(
     {
         return StartResult::Abort;
     }
+    // Keep tracking an edge resize so the persistent width share follows
+    // the whole resize, even after the first size change.
+    if press.resizing || (press.pointer.is_some() && snapshot.frame.size() != press.frame.size()) {
+        press.resizing = true;
+        return if press.end.is_some() {
+            StartResult::Abort
+        } else {
+            StartResult::Pending
+        };
+    }
     if snapshot.layout_moving || press.pointer.is_none() || snapshot.frame.min == press.frame.min {
         if press.end.is_some() {
             return StartResult::Abort;
@@ -661,30 +683,14 @@ fn try_start_drag(
         }
         return StartResult::Pending;
     }
-    if snapshot.frame.size() != press.frame.size() {
-        return StartResult::Abort;
-    }
 
     let held = strip
         .tab_group(press.window)
         .unwrap_or_else(|| vec![press.window]);
     let members = strip
         .get(snapshot.index)
-        .map(|column| {
-            column
-                .window_iter()
-                .map(|entity| {
-                    (
-                        entity,
-                        windows.moving_frame(entity).map(|rect| rect.width()),
-                    )
-                })
-                .collect()
-        })
+        .map(|column| column.window_iter().collect())
         .unwrap_or_default();
-    let home_width = display.map_or(0, |(_, display, dock)| {
-        display.actual_display_bounds(dock, &env.config).width()
-    });
     for &entity in &held {
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_remove::<(RepositionMarker, VerifyWindowPosition)>();
@@ -697,12 +703,12 @@ fn try_start_drag(
     );
     press.drag = Some(Drag {
         home: press.strip,
-        home_width,
+        edge: None,
+        offsets: Vec::new(),
         members,
         entered: None,
         crossed: false,
         origin: snapshot.index,
-        scrolled_offsets: Vec::new(),
         held,
         _tap_guard: DragFlagGuard::new(tap_flag),
     });
@@ -733,20 +739,23 @@ fn apply_drag_move(
     };
     let dest = target.unwrap_or(drag.home);
     let current = press.strip;
-    let drop_slot = strips.get(dest).ok().map(|(strip, _, offset, ..)| {
-        if target.is_some() {
-            slot(
-                strip,
-                (dest == current).then_some(snapshot.index),
-                offset.0.x,
-                snapshot.frame.min.x,
-                &geometry.p0(),
-            )
-        } else {
-            drag.origin
-                .min(strip.len().saturating_sub(usize::from(dest == current)))
-        }
-    });
+    let drop_slot = strips
+        .get(dest)
+        .ok()
+        .map(|(strip, _, offset, reposition, ..)| {
+            if target.is_some() {
+                slot(
+                    strip,
+                    (dest == current).then_some(snapshot.index),
+                    reposition.map_or(offset.0, |target| target.0).x,
+                    snapshot.frame.min.x,
+                    &geometry.p0(),
+                )
+            } else {
+                drag.origin
+                    .min(strip.len().saturating_sub(usize::from(dest == current)))
+            }
+        });
 
     if let Some(drop_slot) = drop_slot {
         if dest == current {
@@ -759,11 +768,10 @@ fn apply_drag_move(
             && let Ok((_, target_display, dock)) = env.displays.get(to.1.parent())
             && from.0.transfer_column(&mut to.0, snapshot.index, drop_slot)
         {
-            let width = target_display
-                .actual_display_bounds(dock, &env.config)
-                .width();
             let (_, mut bounds) = geometry.p1();
-            size_column(drag, width, &mut bounds, commands);
+            size_column(drag, target_display, dock, env, &mut bounds, commands);
+            restore_edge_offset(drag, current, strips, commands);
+            drag.edge = None;
             press.strip = dest;
             drag.crossed = true;
             debug!(
@@ -774,7 +782,27 @@ fn apply_drag_move(
             );
         }
     }
+    if target.is_none() {
+        restore_edge_offset(drag, drag.home, strips, commands);
+    }
     target
+}
+
+fn restore_edge_offset(
+    drag: &mut Drag,
+    strip: Entity,
+    strips: &DragStrips,
+    commands: &mut Commands,
+) {
+    let Some(index) = drag.offsets.iter().position(|(entity, _)| *entity == strip) else {
+        return;
+    };
+    let (_, before) = drag.offsets.remove(index);
+    if let Ok((_, _, position, reposition, ..)) = strips.get(strip)
+        && reposition.map_or(position.0, |target| target.0) != before
+    {
+        commands.reposition_entity(strip, before);
+    }
 }
 
 fn destination(
@@ -813,24 +841,28 @@ fn destination(
         .map(|(.., strip_entity)| strip_entity)
 }
 
-fn size_column(drag: &Drag, width: i32, bounds: &mut Query<&mut Bounds>, commands: &mut Commands) {
-    if drag.home_width <= 0 || width <= 0 {
-        return;
-    }
-    for &(entity, original) in &drag.members {
-        if let Some(original) = original
-            && let Ok(mut size) = bounds.get_mut(entity)
+fn size_column(
+    drag: &Drag,
+    display: &Display,
+    dock: Option<&DockPosition>,
+    env: &DragEnv,
+    bounds: &mut Query<&mut Bounds>,
+    commands: &mut Commands,
+) {
+    for &entity in &drag.members {
+        let Ok((share, resizing)) = env.width_shares.get(entity) else {
+            continue;
+        };
+        let width = crate::ecs::layout_ops::width_on(share.0, display, dock, &env.config);
+        if let Ok(mut size) = bounds.get_mut(entity)
+            && width > 0
+            && size.0.x != width
         {
-            let scaled =
-                round_px(f64::from(original) * f64::from(width) / f64::from(drag.home_width));
-            size.0.x = if width == drag.home_width {
-                original
-            } else {
-                scaled.clamp(1, width)
-            };
-            if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                entity_commands.try_remove::<ResizeMarker>();
-            }
+            size.0.x = width;
+        }
+        if resizing && let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<ResizeMarker>();
+            entity_commands.try_insert(DroppedResize);
         }
     }
 }
@@ -857,10 +889,7 @@ fn finish(
         home.set_changed();
     }
     if drag.crossed {
-        ColumnInTransit::spawn(
-            drag.members.into_iter().map(|(entity, _)| entity).collect(),
-            commands,
-        );
+        ColumnInTransit::spawn(drag.members, commands);
     }
     let (positions, sizes) = geometry;
     for entity in drag.held {

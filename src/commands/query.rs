@@ -65,6 +65,8 @@ struct StateBroadcastCache {
     desktops: Option<Vec<PaneruDesktopState>>,
     on_screen: Option<Vec<PaneruWindowState>>,
     titles: BTreeMap<WinID, String>,
+    /// A geometry change seen while the screen was still animating, held back
+    /// until the motion settles. See `state_event_broadcast_handler`.
     pending_on_screen: bool,
 }
 
@@ -533,6 +535,7 @@ fn state_event_broadcast_handler(
         window_focused: !focused_changes.is_empty(),
     };
     let mut intent = StateBroadcastIntent::from_events(events, signals);
+
     if defer_geometry_intent(
         &mut intent,
         activity.mid_frame(),
@@ -648,6 +651,7 @@ mod tests {
                 column: Some(0),
                 row: Some(0),
                 tabbed: false,
+                width_share: None,
             })
             .collect();
 
@@ -1051,6 +1055,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_layout_focus_view_and_focused_set_width_broadcast_correctly() {
         use bevy::ecs::message::Messages;
         use std::time::Duration;
@@ -1136,9 +1141,11 @@ mod tests {
         );
 
         // 3. View-only layout batch switches workspaces without emitting WindowsChanged.
-        harness
-            .world()
-            .write_message(layout(vec![LayoutOp::View { workspace: 2 }]));
+        harness.world().write_message(layout(vec![LayoutOp::View {
+            workspace: 2,
+            snap: false,
+            space: None,
+        }]));
         harness.app.update();
         assert_eq!(
             cursor

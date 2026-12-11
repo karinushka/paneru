@@ -462,14 +462,14 @@ fn click_focus_leaves_the_pointer_where_the_user_clicked() {
                     y: f64::from(corner.y),
                 };
                 world.write_message(Event::MouseDown {
+ button: crate::events::MouseButton::Left,
                     point,
-                    button: crate::events::MouseButton::Left,
                     modifiers: Modifiers::empty(),
                 });
                 if focus_after_release {
                     world.write_message(Event::MouseUp {
+ button: crate::events::MouseButton::Left,
                         point,
-                        button: crate::events::MouseButton::Left,
                         modifiers: Modifiers::empty(),
                     });
                 }
@@ -564,13 +564,13 @@ fn clicking_already_focused_window_does_not_recenter_strip() {
 
             let point = CGPoint { x: 100.0, y: 100.0 };
             world.write_message(Event::MouseDown {
-                point,
                 button: crate::events::MouseButton::Left,
+                point,
                 modifiers: Modifiers::empty(),
             });
             world.write_message(Event::MouseUp {
-                point,
                 button: crate::events::MouseButton::Left,
+                point,
                 modifiers: Modifiers::empty(),
             });
         })
@@ -641,13 +641,13 @@ fn clicking_partially_offscreen_focused_window_brings_it_into_view() {
 
             let point = CGPoint { x: 100.0, y: 100.0 };
             world.write_message(Event::MouseDown {
-                point,
                 button: crate::events::MouseButton::Left,
+                point,
                 modifiers: Modifiers::empty(),
             });
             world.write_message(Event::MouseUp {
-                point,
                 button: crate::events::MouseButton::Left,
+                point,
                 modifiers: Modifiers::empty(),
             });
         })
@@ -726,7 +726,6 @@ fn mouse_focus_ignores_windows_sliding_out_of_view() {
         "the pointer over a window sliding out must not switch back to its workspace"
     );
 }
-
 /// Even on the switch frame itself — before `show_active_workspace` runs to
 /// attach `RepositionMarker` (or when `virtual_workspace_animations` is off
 /// and windows snap without `RepositionMarker`) — a `MouseMoved` landing over

@@ -77,49 +77,65 @@ impl GlobalState<'_> {
     }
 }
 
-/// A Bevy `SystemParam` that provides immutable access to the currently active `Display` and other displays.
-/// It ensures that only one display is marked as active at any given time.
+/// The active workspace's strip, with the display it is laid out on.
+type ActiveStrip = (
+    &'static LayoutStrip,
+    Entity,
+    Option<&'static NativeFullscreenMarker>,
+    Option<&'static ChildOf>,
+);
+
+/// A Bevy `SystemParam` that provides immutable access to the active workspace's strip, the
+/// display it is laid out on, and the other displays.
+///
+/// The display is the strip's own, not the one `ActiveDisplayMarker` names: the two markers
+/// move separately (focus marks a strip at once, macOS says the display changed a moment
+/// later, and a gesture or a script may show a workspace on a display without focus), and a
+/// strip laid out with another display's bounds is pulled between the two. The marked display
+/// stands in only for a strip on no display.
 #[derive(SystemParam)]
 pub struct ActiveDisplay<'w, 's> {
-    strip: Single<
-        'w,
-        's,
-        (
-            &'static LayoutStrip,
-            Entity,
-            Option<&'static NativeFullscreenMarker>,
-        ),
-        With<ActiveWorkspaceMarker>,
-    >,
-    /// The single active `Display` component, marked with `ActiveDisplayMarker`.
-    display: Single<
+    strip: Single<'w, 's, ActiveStrip, With<ActiveWorkspaceMarker>>,
+    /// The display macOS says is active, marked with `ActiveDisplayMarker`.
+    marked: Single<
         'w,
         's,
         (&'static Display, Entity, Option<&'static DockPosition>),
         With<ActiveDisplayMarker>,
     >,
-    /// A query for all other `Display` components that are not marked as active.
-    other_displays: Query<'w, 's, &'static Display, Without<ActiveDisplayMarker>>,
+    displays: Query<'w, 's, (&'static Display, Entity, Option<&'static DockPosition>)>,
 }
 
 impl ActiveDisplay<'_, '_> {
+    /// The active strip's display, its entity and its dock.
+    fn current(&self) -> (&Display, Entity, Option<&DockPosition>) {
+        self.strip
+            .3
+            .and_then(|parent| self.displays.get(parent.parent()).ok())
+            .unwrap_or(*self.marked)
+    }
+
     /// Returns an immutable reference to the active `Display`.
     pub fn display(&self) -> &Display {
-        self.display.0
+        self.current().0
     }
 
     /// Returns the `CGDirectDisplayID` of the active display.
     pub fn id(&self) -> CGDirectDisplayID {
-        self.display.0.id()
+        self.display().id()
     }
 
     pub fn entity(&self) -> Entity {
-        self.display.1
+        self.current().1
     }
 
     /// Returns an iterator over immutable references to all other displays (non-active).
     pub fn other(&self) -> impl Iterator<Item = &Display> {
-        self.other_displays.iter()
+        let current = self.entity();
+        self.displays
+            .iter()
+            .filter(move |(_, entity, _)| *entity != current)
+            .map(|(display, _, _)| display)
     }
 
     pub fn active_strip(&self) -> &LayoutStrip {
@@ -136,11 +152,11 @@ impl ActiveDisplay<'_, '_> {
 
     /// Returns the `IRect` representing the bounds of the active display.
     pub fn bounds(&self) -> IRect {
-        self.display.0.bounds()
+        self.display().bounds()
     }
 
     pub fn dock(&self) -> Option<&DockPosition> {
-        self.display.2
+        self.current().2
     }
 
     /// Returns the `IRect` representing the bounds of the active display, correctly padded by
@@ -150,34 +166,52 @@ impl ActiveDisplay<'_, '_> {
     }
 }
 
-/// A Bevy `SystemParam` that provides mutable access to the currently active `Display` and other displays.
-/// It allows systems to modify the active display and its associated `LayoutStrip`s.
+/// A Bevy `SystemParam` that provides mutable access to the active workspace's strip, the
+/// display it is laid out on, and the other displays. The display is the strip's own, as in
+/// [`ActiveDisplay`].
 #[derive(SystemParam)]
 pub struct ActiveDisplayMut<'w, 's> {
-    strip: Single<'w, 's, (&'static mut LayoutStrip, Entity), With<ActiveWorkspaceMarker>>,
-    /// The single active `Display` component, marked with `ActiveDisplayMarker`.
-    display: Single<
+    strip: Single<
         'w,
         's,
-        (&'static mut Display, Entity, Option<&'static DockPosition>),
-        With<ActiveDisplayMarker>,
+        (&'static mut LayoutStrip, Option<&'static ChildOf>, Entity),
+        With<ActiveWorkspaceMarker>,
     >,
-    /// A query for all other `Display` components that are not marked as active.
-    other_displays: Query<'w, 's, &'static Display, Without<ActiveDisplayMarker>>,
+    /// The display macOS says is active, marked with `ActiveDisplayMarker`.
+    marked: Single<'w, 's, Entity, (With<ActiveDisplayMarker>, With<Display>)>,
+    displays: Query<'w, 's, (&'static mut Display, Entity, Option<&'static DockPosition>)>,
 }
 
 impl ActiveDisplayMut<'_, '_> {
+    /// The active strip's display entity.
+    fn current(&self) -> Entity {
+        self.strip
+            .1
+            .map(ChildOf::parent)
+            .filter(|parent| self.displays.contains(*parent))
+            .unwrap_or(*self.marked)
+    }
+
     pub fn display(&self) -> &Display {
-        &self.display.0
+        self.displays
+            .get(self.current())
+            .map(|(display, _, _)| display)
+            .expect("the active display has a Display")
     }
 
     pub fn dock(&self) -> Option<&DockPosition> {
-        self.display.2
+        self.displays
+            .get(self.current())
+            .ok()
+            .and_then(|(_, _, dock)| dock)
     }
 
     /// Returns an iterator over immutable references to all other displays (non-active).
     pub fn other(&self) -> impl Iterator<Item = &Display> {
-        self.other_displays.iter()
+        self.displays
+            .iter()
+            .filter(|(_, entity, _)| *entity != self.current())
+            .map(|(display, _, _)| display)
     }
 
     pub fn strip(&self) -> &LayoutStrip {
@@ -189,7 +223,7 @@ impl ActiveDisplayMut<'_, '_> {
     }
 
     pub fn active_strip_entity(&self) -> Entity {
-        self.strip.1
+        self.strip.2
     }
 
     /// Returns the `CGRect` representing the bounds of the active display.

@@ -12,16 +12,16 @@ use tracing::{debug, trace, warn};
 
 use super::{ClickFocusMarker, MouseHeldMarker, Timeout};
 use crate::config::Config;
+use crate::ecs::drag::{self, WindowDrag};
 use crate::ecs::focus::PendingFocusLayout;
 use crate::ecs::layout::LayoutStrip;
-use crate::ecs::params::{GlobalState, WindowCtx, Windows};
+use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, MissionControlActive, Position, RepositionMarker,
     Scrolling, SelectedVirtualMarker, SpawnCommandsExt, UpdateSet,
 };
 use bevy::ecs::schedule::common_conditions::on_message;
 
-use crate::ecs::drag::{self, WindowDrag};
 use crate::events::{Event, InputEvent, MouseButton};
 use crate::manager::{Display, Origin, WindowManager, origin_from};
 use crate::platform::WinID;
@@ -304,7 +304,8 @@ fn is_window_obscured_beyond_ratio(
 /// * `active_display` - A query for the active display.
 /// * `main_cid` - The main connection ID resource.
 /// * `commands` - Bevy commands to trigger a reshuffle.
-fn mouse_down_trigger(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mouse_down_trigger(
     mut messages: MessageReader<InputEvent>,
     workspaces: ClickableWorkspaces,
     displays: Query<(&Display, Option<&DockPosition>)>,
@@ -385,7 +386,8 @@ fn mouse_down_trigger(
 }
 
 /// Handles mouse-up events. Triggers the deferred reshuffle so the clicked
-/// window slides into view after the user releases the button.
+/// window slides into view after the user releases the button. A drag's
+/// release reshuffles by itself, and another button's does nothing to it.
 fn mouse_up_trigger(
     mut messages: MessageReader<InputEvent>,
     mouse_held: Query<(Entity, &MouseHeldMarker)>,
@@ -417,10 +419,12 @@ pub(super) struct MouseResizeState {
     window_id: Option<WinID>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mouse_resize_trigger(
     mut messages: MessageReader<InputEvent>,
     windows: Windows,
     active_workspace: Single<(Entity, &LayoutStrip, &Position), With<ActiveWorkspaceMarker>>,
+    active_display: ActiveDisplay,
     window_manager: Res<WindowManager>,
     config: Res<Config>,
     mut state: Local<MouseResizeState>,
@@ -489,6 +493,10 @@ fn mouse_resize_trigger(
             frame.max.x += dx;
         }
         commands.resize_entity(entity, frame.size());
+        let viewport = active_display.actual_bounds(&config).width();
+        if !floating && viewport > 0 {
+            commands.set_width_share(entity, f64::from(frame.width()) / f64::from(viewport));
+        }
     }
 }
 

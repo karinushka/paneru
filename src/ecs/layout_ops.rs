@@ -1,4 +1,5 @@
-//! Replays a client or Lua handler's [`LayoutOp`]s against the live world.
+//! Replays a script's [`LayoutOp`]s (returned by a Lua handler that
+//! transformed a `WindowSet`) against the live world.
 //!
 //! Unlike other command handlers, each op names a window explicitly rather
 //! than acting on the focused one. Because the snapshot a script transformed
@@ -11,10 +12,14 @@ use bevy::ecs::entity::Entity;
 use bevy::ecs::message::{Message, MessageReader, MessageWriter};
 use bevy::ecs::query::With;
 use bevy::ecs::resource::Resource;
-use bevy::ecs::system::{Commands, Query, Res, ResMut, SystemParam};
+use bevy::ecs::system::ResMut;
+use bevy::ecs::system::{Commands, Query, Res, SystemParam};
+use bevy::ecs::world::World;
+use bevy::math::IRect;
 use bevy::platform::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tracing::debug;
+use tracing::info;
 
 use crate::commands::{Command, MoveFocus, Operation, schedule_cross_display_resize};
 use crate::config::Config;
@@ -23,13 +28,16 @@ use crate::ecs::layout::{
     Column, DisplayViewports, PARKED_STRIP_SLIVER, RemovableStrips, compensate_left_removal,
 };
 use crate::ecs::params::{FrameActivity, Windows};
-use crate::ecs::workspace::{PreviousStripPosition, VirtualMoveMarker};
+use crate::ecs::workspace::{
+    PreviousStripPosition, SnapNextSwitch, VirtualMoveMarker, move_workspace, view_workspace,
+};
 use crate::ecs::{
-    FocusedMarker, FullWidthMarker, RepositionMarker, ReshuffleAroundMarker, ResizeAnchor,
-    Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Unmanaged,
+    Bounds, DockPosition, DroppedResize, FocusedMarker, FullWidthMarker, RepositionMarker,
+    ReshuffleAroundMarker, ResizeAnchor, ResizeMarker, Scrolling, SelectedVirtualMarker,
+    SendMessageTrigger, SpawnCommandsExt, Unmanaged, WidthRatio,
 };
 use crate::events::{Event, Reply};
-use crate::manager::{Origin, Size, WindowManager};
+use crate::manager::{Display, Origin, Size, Window, WindowManager};
 use crate::platform::WorkspaceId;
 use crate::types::wire::{OpOutcome, Response};
 use crate::util::round_px;
@@ -133,34 +141,11 @@ impl LayoutBatch {
 /// subscriber check in `PostUpdate` after the layout systems run.
 #[derive(Message)]
 pub(crate) struct LayoutOpsProcessed;
-
 /// Explicit waiters for a still layout, separate from operation replies.
 #[derive(Default, Resource)]
 pub(crate) struct LayoutWaiters(Vec<(Reply, Instant, bool)>);
 
-pub(crate) fn answer_layout_waiters(
-    mut messages: MessageReader<Event>,
-    mut pending: ResMut<LayoutWaiters>,
-    activity: FrameActivity,
-) {
-    pending
-        .0
-        .extend(messages.read().filter_map(|event| match event {
-            Event::AwaitLayout { respond_to } => Some((respond_to.clone(), Instant::now(), true)),
-            _ => None,
-        }));
-    let moving = activity.has_layout_motion();
-    pending.0.retain_mut(|(reply, since, first_tick)| {
-        // Give deferred layout changes a tick to register before answering.
-        if (std::mem::take(first_tick) || moving) && since.elapsed() < Duration::from_secs(2) {
-            return true;
-        }
-        _ = reply.try_send(Response::LayoutWaitComplete);
-        false
-    });
-}
-
-/// Applies layout batches from clients and Lua handlers.
+/// Applies the layout operations a Lua handler returned, or a client sent.
 pub(crate) fn apply_layout_ops(
     mut messages: MessageReader<Event>,
     windows: Windows,
@@ -209,7 +194,7 @@ pub(crate) fn apply_layout_ops(
         let mut outcomes = reply.as_ref().map(|_| Vec::with_capacity(ops.len()));
         for op in ops {
             let result = apply(
-                &op,
+                op,
                 &windows,
                 &mut workspaces,
                 &displays,
@@ -217,13 +202,10 @@ pub(crate) fn apply_layout_ops(
                 &mut batch,
                 &mut commands,
             );
-            if let Err(reason) = &result {
-                debug!(target: "paneru::lua", "skipping {op:?}: {reason}");
-            }
             if let Some(outcomes) = &mut outcomes {
                 outcomes.push(match result {
                     Ok(()) => OpOutcome::Applied,
-                    Err(reason) => OpOutcome::Refused(reason),
+                    Err(why) => OpOutcome::Refused(why),
                 });
             }
         }
@@ -234,7 +216,7 @@ pub(crate) fn apply_layout_ops(
     let notify_subscribers = batch.notify_subscribers;
     batch.finish(original_focus, &workspaces, &mut commands);
     for (reply, outcomes) in replies {
-        commands.queue(move |_: &mut bevy::ecs::world::World| {
+        commands.queue(move |_: &mut World| {
             _ = reply.try_send(Response::Applied(outcomes));
         });
     }
@@ -244,10 +226,32 @@ pub(crate) fn apply_layout_ops(
     }
 }
 
-/// Applies one op, or explains why it could not be.
+pub(crate) fn answer_layout_waiters(
+    mut messages: MessageReader<Event>,
+    mut pending: ResMut<LayoutWaiters>,
+    activity: FrameActivity,
+) {
+    pending
+        .0
+        .extend(messages.read().filter_map(|event| match event {
+            Event::AwaitLayout { respond_to } => Some((respond_to.clone(), Instant::now(), true)),
+            _ => None,
+        }));
+    let moving = activity.has_layout_motion();
+    pending.0.retain_mut(|(reply, since, first_tick)| {
+        // Give deferred layout changes a tick to register before answering.
+        if (std::mem::take(first_tick) || moving) && since.elapsed() < Duration::from_secs(2) {
+            return true;
+        }
+        _ = reply.try_send(Response::LayoutWaitComplete);
+        false
+    });
+}
+
+/// Applies one op, or says why it could not be.
 #[allow(clippy::too_many_lines)]
 fn apply(
-    op: &LayoutOp,
+    op: LayoutOp,
     windows: &Windows,
     workspaces: &mut RemovableStrips,
     displays: &LayoutDisplays,
@@ -258,14 +262,14 @@ fn apply(
     // Resolve up front so every arm below can assume the window still exists.
     let entity = if let Some(window_id) = op.target() {
         let Some((_, entity)) = windows.find(window_id) else {
-            return Err(format!("window {window_id} is gone"));
+            return refuse(&op, format!("window {window_id} is gone"));
         };
         Some(entity)
     } else {
         None
     };
 
-    match *op {
+    match op {
         LayoutOp::Focus(_) => {
             let entity = entity.expect("Focus names a window");
             if batch.has_placement {
@@ -278,7 +282,7 @@ fn apply(
         LayoutOp::Swap(_, other) => {
             let entity = entity.expect("Swap names a window");
             let Some((_, other_entity)) = windows.find(other) else {
-                return Err(format!("window {other} is gone"));
+                return refuse(&op, format!("window {other} is gone"));
             };
             if batch.floated.contains(&entity) || batch.floated.contains(&other_entity) {
                 return Err("window was floated in this batch".into());
@@ -308,7 +312,7 @@ fn apply(
             // Virtual workspaces are numbered from one for a script and from
             // zero inside the layout.
             let Some(target_virtual_index) = workspace.checked_sub(1) else {
-                return Err("workspaces are numbered from 1".into());
+                return refuse(&op, "workspaces are numbered from 1".to_string());
             };
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_insert(VirtualMoveMarker {
@@ -321,6 +325,52 @@ fn apply(
                 });
                 batch.notify_subscribers = true;
             }
+        }
+
+        LayoutOp::View {
+            workspace,
+            snap,
+            space,
+        } => {
+            let Some(index) = workspace.checked_sub(1) else {
+                return refuse(&op, "workspaces are numbered from 1".to_string());
+            };
+            let active = workspaces
+                .iter()
+                .find_map(|item| item.active.then(|| item.strip.id()));
+            // Another space's workspace is shown on its own display, not the
+            // active one's.
+            if let Some(space) = space.filter(|space| Some(*space) != active) {
+                if !workspaces.iter().any(|item| item.strip.id() == space) {
+                    return refuse(&op, format!("no such space {space}"));
+                }
+                commands.queue(move |world: &mut bevy::ecs::world::World| {
+                    view_workspace(world, space, index, snap);
+                });
+                return Ok(());
+            }
+            if snap {
+                commands.insert_resource(SnapNextSwitch);
+            }
+            commands.trigger(SendMessageTrigger(Event::Command {
+                command: Command::Window(Operation::VirtualNumber(index)),
+            }));
+        }
+
+        LayoutOp::MoveWorkspace {
+            space,
+            workspace,
+            to_space,
+            to_workspace,
+        } => {
+            let (Some(from), Some(to)) = (workspace.checked_sub(1), to_workspace.checked_sub(1))
+            else {
+                return refuse(&op, "workspaces are numbered from 1".to_string());
+            };
+            commands.queue(move |world: &mut bevy::ecs::world::World| {
+                move_workspace(world, space, from, to_space, to);
+            });
+            batch.notify_subscribers = true;
         }
 
         LayoutOp::Place {
@@ -345,15 +395,6 @@ fn apply(
                 )
             };
             batch.notify_subscribers |= result?;
-        }
-
-        LayoutOp::View { workspace } => {
-            let Some(index) = workspace.checked_sub(1) else {
-                return Err("workspaces are numbered from 1".into());
-            };
-            commands.trigger(SendMessageTrigger(Event::Command {
-                command: Command::Window(Operation::VirtualNumber(index)),
-            }));
         }
 
         LayoutOp::SetFloating { floating, .. } => {
@@ -381,7 +422,7 @@ fn apply(
         LayoutOp::SetWidth { ratio, .. } => {
             let entity = entity.expect("SetWidth names a window");
             if !ratio.is_finite() || ratio <= 0.0 {
-                return Err("a width ratio must be positive".into());
+                return refuse(&op, "a width ratio must be positive".to_string());
             }
             if batch.floated.contains(&entity) {
                 return Err("window was floated in this batch".into());
@@ -430,7 +471,7 @@ fn apply(
                 .and_then(|parent| displays.viewports.get(parent.parent()).ok())
                 .map(|(display, dock)| display.actual_display_bounds(dock, config))
             else {
-                return Err("the strip is on no display".into());
+                return refuse(&op, "the strip is on no display".to_string());
             };
             let width = round_px(ratio * f64::from(viewport.width()));
             // Stacked siblings share a column, and so its width.
@@ -444,6 +485,7 @@ fn apply(
                 if let Some(size) = windows.size(member) {
                     commands.resize_entity(member, size.with_x(width));
                 }
+                commands.set_width_share(member, ratio);
             }
             if windows.full_width(entity).is_some()
                 && let Ok(mut entity_commands) = commands.get_entity(entity)
@@ -478,7 +520,7 @@ fn apply(
         LayoutOp::Stack { onto, tabs, .. } => {
             let entity = entity.expect("Stack names a window");
             let Some((_, onto_entity)) = windows.find(onto) else {
-                return Err(format!("window {onto} is gone"));
+                return refuse(&op, format!("window {onto} is gone"));
             };
             if entity == onto_entity {
                 return Err("cannot stack a window onto itself".into());
@@ -505,7 +547,7 @@ fn apply(
                     ))
                 })
             else {
-                return Err("the two windows share no strip".into());
+                return refuse(&op, "the two windows share no strip".to_string());
             };
             if has_fullscreen {
                 return Err("cannot stack a fullscreen window".into());
@@ -543,11 +585,11 @@ fn apply(
             // not in whichever one happened to sit to its left.
             strip.remove(entity);
             let Ok(index) = strip.index_of(onto_entity) else {
-                return Err("the target window is missing from its strip".into());
+                return refuse(&op, "the target column is gone");
             };
             strip.insert_at(index + 1, entity);
             if strip.stack(entity).is_err() {
-                return Err("the layout refused the stack".into());
+                return refuse(&op, "the layout refused the stack".to_string());
             }
             if tabs != strip.is_tabbed_display(entity) {
                 let active = windows
@@ -588,13 +630,20 @@ fn apply(
             };
             let strip = &mut item.strip;
             if strip.unstack(entity).is_err() {
-                return Err("the window is not in a stack".into());
+                return refuse(&op, "the window is not in a stack".to_string());
             }
             commands.reshuffle_around(entity);
             batch.notify_subscribers = true;
         }
     }
     Ok(())
+}
+
+/// Logs why an op was not applied and hands the reason back for the client.
+fn refuse(op: &LayoutOp, why: impl Into<String>) -> Result<(), String> {
+    let why = why.into();
+    debug!(target: "paneru::lua", "skipping {op:?}: {why}");
+    Err(why)
 }
 
 /// Place a whole tiled column without switching displays or workspaces.
@@ -751,7 +800,7 @@ fn place_column(
                 .entry(window)
                 .or_insert(InitialColumnWidth {
                     display: source_display,
-                    ratio,
+                    ratio: windows.width_ratio(window).or(ratio),
                 });
         }
     }
@@ -781,5 +830,84 @@ fn set_floating(
     {
         item.strip.append(entity);
         commands.reshuffle_around(entity);
+    }
+}
+
+/// How wide a window whose [`WidthRatio`] is `share` is on `display`: that
+/// share of its padded viewport, and never wider than the viewport. A share
+/// over 1 stays as it is, so the window is that wide again on a display that
+/// has the room.
+pub(crate) fn width_on(
+    share: f64,
+    display: &Display,
+    dock: Option<&DockPosition>,
+    config: &Config,
+) -> i32 {
+    let most = display.actual_display_bounds(dock, config).width();
+    round_px(share * f64::from(most)).min(most)
+}
+
+/// The padded viewport's width of the display showing most of `frame`, if any
+/// shows it.
+pub(crate) fn viewport_under<'a>(
+    frame: IRect,
+    displays: impl IntoIterator<Item = (&'a Display, Option<&'a DockPosition>)>,
+    config: &Config,
+) -> Option<i32> {
+    displays
+        .into_iter()
+        .map(|(display, dock)| {
+            let overlap = frame.intersect(display.bounds());
+            let area = i64::from(overlap.width().max(0)) * i64::from(overlap.height().max(0));
+            (area, display, dock)
+        })
+        .filter(|(area, ..)| *area > 0)
+        .max_by_key(|(area, ..)| *area)
+        .map(|(_, display, dock)| display.actual_display_bounds(dock, config).width())
+        .filter(|width| *width > 0)
+}
+
+/// Gives `windows`, arriving on `display` from another, their width there for
+/// their [`WidthRatio`], at once: their height is the new display's layout's
+/// to set, and a `ResizeMarker` would fight it with a height of its own. A
+/// resize under way is dropped, its target being of the display they left.
+/// `path` names what moved them, for the log.
+pub(crate) fn convert_widths(world: &mut World, windows: &[Entity], display: Entity, path: &str) {
+    let Some(found) = world.get::<Display>(display) else {
+        return;
+    };
+    let (display_id, display_width) = (
+        found.id(),
+        found
+            .actual_display_bounds(
+                world.get::<DockPosition>(display),
+                world.resource::<Config>(),
+            )
+            .width(),
+    );
+    if display_width <= 0 {
+        return;
+    }
+    for &window in windows {
+        let Ok(mut entity) = world.get_entity_mut(window) else {
+            continue;
+        };
+        let Some(share) = entity.get::<WidthRatio>().map(|share| share.0) else {
+            continue;
+        };
+        let width = round_px(share * f64::from(display_width)).min(display_width);
+        if entity.take::<ResizeMarker>().is_some() {
+            entity.insert(DroppedResize);
+        }
+        let id = entity.get::<Window>().map(|window| window.id());
+        if let Some(mut bounds) = entity.get_mut::<Bounds>()
+            && width > 0
+            && bounds.0.x != width
+        {
+            bounds.0.x = width;
+        }
+        info!(
+            "width: window {id:?} share {share:.3} -> {width} px on display {display_id} ({path})"
+        );
     }
 }

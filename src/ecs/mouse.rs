@@ -7,11 +7,12 @@ use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::system::{Commands, Local, Query, Res, ResMut, Single};
 use bevy::math::IRect;
 use bevy::time::Time;
+use objc2_core_foundation::CGPoint;
 use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
 
 use super::{ClickFocusMarker, MouseHeldMarker, Timeout};
-use crate::config::Config;
+use crate::config::{Config, FocusFollowsMouseTrigger};
 use crate::ecs::focus::PendingFocusLayout;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::params::{GlobalState, WindowCtx, Windows};
@@ -24,7 +25,7 @@ use bevy::ecs::schedule::common_conditions::on_message;
 use crate::ecs::drag::{self, WindowDrag};
 use crate::events::{Event, InputEvent, MouseButton};
 use crate::manager::{Display, Origin, WindowManager, origin_from};
-use crate::platform::WinID;
+use crate::platform::{Modifiers, WinID};
 use crate::util::round_px;
 
 /// Bottom-right corner region (`NxN` pixels) where focus events are suppressed.
@@ -97,8 +98,35 @@ fn in_hidden_workspace(entity: Entity, hidden_workspaces: &HiddenWorkspaces) -> 
     hidden_workspaces.iter().any(|strip| strip.contains(entity))
 }
 
-/// Handles mouse moved events.
+/// The pointer position and modifiers of `event` when it should focus the
+/// window under the cursor in `trigger` mode, else `None`. Right-click
+/// focuses on release: activating the app on the press can close the context
+/// menu that same press opens.
+fn focus_trigger_point(
+    trigger: FocusFollowsMouseTrigger,
+    event: &Event,
+) -> Option<(&CGPoint, Modifiers)> {
+    match (trigger, event) {
+        (FocusFollowsMouseTrigger::Move, Event::MouseMoved { point, modifiers })
+        | (
+            FocusFollowsMouseTrigger::Activity,
+            Event::MouseUp {
+                point,
+                modifiers,
+                button: MouseButton::Right,
+            },
+        ) => Some((point, *modifiers)),
+        (FocusFollowsMouseTrigger::Activity, Event::MouseScrolled { point }) => {
+            Some((point, Modifiers::empty()))
+        }
+        _ => None,
+    }
+}
+
+/// Handles focus follows mouse.
 ///
+/// Driven by `MouseMoved`, or with `focus_follows_mouse_trigger = "activity"`
+/// by `MouseScrolled` and right-button `MouseUp` instead.
 /// If "focus follows mouse" is enabled, this function finds the window under the cursor and
 /// focuses it. It also handles child windows like sheets and drawers to ensure the correct
 /// window receives focus.
@@ -148,14 +176,15 @@ fn mouse_moved_trigger(
         return;
     }
 
+    let trigger = config.focus_follows_mouse_trigger();
     for InputEvent(event) in messages.read() {
-        let Event::MouseMoved { point, modifiers } = event else {
+        let Some((point, modifiers)) = focus_trigger_point(trigger, event) else {
             continue;
         };
 
         if config
             .mouse_resize_modifier()
-            .is_some_and(|modifier| modifier.matches(*modifiers))
+            .is_some_and(|modifier| modifier.matches(modifiers))
         {
             // Resizing is handled by a separate trigger or logic.
             // For now, let's just intercept it here to prevent focus changes during resize.
@@ -846,6 +875,53 @@ mod tests {
     use crate::ecs::DockPosition;
     use crate::manager::{Display, Origin};
     use bevy::math::IRect;
+
+    #[test]
+    fn focus_trigger_point_picks_events_for_each_mode() {
+        use FocusFollowsMouseTrigger::{Activity, Move};
+        let point = CGPoint { x: 5.0, y: 7.0 };
+        let modifiers = Modifiers::ALT;
+        let moved = Event::MouseMoved { point, modifiers };
+        let scrolled = Event::MouseScrolled { point };
+        let up = |button| Event::MouseUp {
+            point,
+            modifiers,
+            button,
+        };
+        let down = |button| Event::MouseDown {
+            point,
+            modifiers,
+            button,
+        };
+
+        // Move mode: only pointer movement, keeping its modifiers.
+        assert_eq!(focus_trigger_point(Move, &moved), Some((&point, modifiers)));
+        assert_eq!(focus_trigger_point(Move, &scrolled), None);
+        assert_eq!(focus_trigger_point(Move, &up(MouseButton::Right)), None);
+
+        // Activity mode: scroll (no modifiers) and right-button release only.
+        assert_eq!(focus_trigger_point(Activity, &moved), None);
+        assert_eq!(
+            focus_trigger_point(Activity, &scrolled),
+            Some((&point, Modifiers::empty()))
+        );
+        let right_up = up(MouseButton::Right);
+        assert_eq!(
+            focus_trigger_point(Activity, &right_up),
+            Some((&point, modifiers))
+        );
+        // The press would close the context menu it opens; left clicks are
+        // focused by macOS itself.
+        assert_eq!(
+            focus_trigger_point(Activity, &down(MouseButton::Right)),
+            None
+        );
+        assert_eq!(focus_trigger_point(Activity, &up(MouseButton::Left)), None);
+        assert_eq!(
+            focus_trigger_point(Activity, &down(MouseButton::Left)),
+            None
+        );
+    }
 
     fn make_display() -> Display {
         // 1024x768 test display with a 20px menubar, mirrors the values in src/tests.rs.

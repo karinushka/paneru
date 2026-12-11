@@ -785,3 +785,124 @@ fn mouse_focus_ignores_outgoing_workspace_on_the_switch_frame() {
         );
     }
 }
+
+fn activity_focus_config() -> Config {
+    (
+        MainOptions {
+            focus_follows_mouse: Some(true),
+            focus_follows_mouse_trigger: Some(crate::config::FocusFollowsMouseTrigger::Activity),
+            mouse_follows_focus: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into()
+}
+
+/// Settles a two-window layout with window 0 focused and returns the centre
+/// of window 1, the unfocused target.
+fn settle_and_target_center(harness: &mut TestHarness) -> CGPoint {
+    harness.run(vec![
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::First)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+    assert_focused!(harness.world(), 0);
+    let target = find_window_entity(1, harness.world());
+    let center = harness
+        .world()
+        .get::<Window>(target)
+        .unwrap()
+        .frame()
+        .center();
+    CGPoint {
+        x: f64::from(center.x),
+        y: f64::from(center.y),
+    }
+}
+
+#[test]
+fn activity_trigger_ignores_plain_mouse_movement() {
+    let mut harness = TestHarness::new()
+        .with_config(activity_focus_config())
+        .with_windows(2);
+    let point = settle_and_target_center(&mut harness);
+
+    harness.world().write_message(Event::MouseMoved {
+        point,
+        modifiers: Modifiers::empty(),
+    });
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 0);
+}
+
+#[test]
+fn activity_trigger_focuses_window_on_scroll() {
+    let mut harness = TestHarness::new()
+        .with_config(activity_focus_config())
+        .with_windows(2);
+    let point = settle_and_target_center(&mut harness);
+
+    harness
+        .world()
+        .write_message(Event::MouseScrolled { point });
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 1);
+}
+
+#[test]
+fn activity_trigger_focuses_window_on_right_click_release() {
+    let mut harness = TestHarness::new()
+        .with_config(activity_focus_config())
+        .with_windows(2);
+    let point = settle_and_target_center(&mut harness);
+
+    // The press alone must not focus: activating the app then can close the
+    // context menu that same press opens.
+    harness.world().write_message(Event::MouseDown {
+        point,
+        modifiers: Modifiers::empty(),
+        button: crate::events::MouseButton::Right,
+    });
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 0);
+
+    harness.world().write_message(Event::MouseUp {
+        point,
+        modifiers: Modifiers::empty(),
+        button: crate::events::MouseButton::Right,
+    });
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 1);
+}
+
+#[test]
+fn move_trigger_ignores_scroll_and_right_click() {
+    let config: Config = (
+        MainOptions {
+            focus_follows_mouse: Some(true),
+            mouse_follows_focus: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    let point = settle_and_target_center(&mut harness);
+
+    // In move mode only pointer movement drives focus; these stay no-ops.
+    harness
+        .world()
+        .write_message(Event::MouseScrolled { point });
+    harness.world().write_message(Event::MouseUp {
+        point,
+        modifiers: Modifiers::empty(),
+        button: crate::events::MouseButton::Right,
+    });
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 0);
+}

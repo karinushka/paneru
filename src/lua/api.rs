@@ -642,6 +642,7 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
     // compile error until it is explicitly mapped onto `options` below.
     let MainOptions {
         focus_follows_mouse: _,
+        focus_follows_mouse_trigger: _,
         mouse_follows_focus: _,
         horizontal_mouse_warp: _,
         horizontal_mouse_warp_offset: _,
@@ -682,6 +683,13 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
     } = &raw_opts;
 
     options.set("focus_follows_mouse", config.focus_follows_mouse())?;
+    options.set(
+        "focus_follows_mouse_trigger",
+        match config.focus_follows_mouse_trigger() {
+            crate::config::FocusFollowsMouseTrigger::Move => "move",
+            crate::config::FocusFollowsMouseTrigger::Activity => "activity",
+        },
+    )?;
     options.set("mouse_follows_focus", config.mouse_follows_focus())?;
     options.set("horizontal_mouse_warp", config.horizontal_mouse_warp())?;
     options.set(

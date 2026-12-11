@@ -281,7 +281,9 @@ impl TryFrom<&Event> for LuaEvent {
             | Event::OverviewCaptureLanded
             | Event::SpaceCurrentChanged { .. }
             | Event::SpaceMembershipChanged
-            | Event::ScreenUnlocked => return Err(NotMarshallable),
+            | Event::ScreenUnlocked
+            // Focus plumbing, sent only in activity-triggered focus mode.
+            | Event::MouseScrolled { .. } => return Err(NotMarshallable),
         })
     }
 }

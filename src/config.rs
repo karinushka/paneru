@@ -1025,6 +1025,13 @@ impl Config {
         self.options().focus_follows_mouse.is_none_or(|ffm| ffm)
     }
 
+    /// Which pointer input drives focus follows mouse. Defaults to `Move`.
+    pub fn focus_follows_mouse_trigger(&self) -> FocusFollowsMouseTrigger {
+        self.options()
+            .focus_follows_mouse_trigger
+            .unwrap_or_default()
+    }
+
     /// Returns `true` if the mouse cursor should follow the focused window based on the current configuration.
     /// If the configuration option is not set, it defaults to `true`.
     pub fn mouse_follows_focus(&self) -> bool {
@@ -1435,6 +1442,19 @@ impl InnerConfig {
     }
 }
 
+/// Which pointer input focuses the window under the cursor when
+/// `focus_follows_mouse` is enabled. A left click always focuses.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(rename_all = "snake_case")]
+pub enum FocusFollowsMouseTrigger {
+    /// Any pointer movement.
+    #[default]
+    Move,
+    /// Only a scroll or a right-click release over the window.
+    Activity,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "snake_case")]
@@ -1457,6 +1477,9 @@ pub struct RestoreOptions {
 pub struct MainOptions {
     /// Enables or disables focus follows mouse behavior.
     pub focus_follows_mouse: Option<bool>,
+    /// What makes focus follow the mouse: pointer movement (default) or
+    /// pointer activity (scroll, right-click).
+    pub focus_follows_mouse_trigger: Option<FocusFollowsMouseTrigger>,
     /// Enables or disables mouse follows focus behavior.
     pub mouse_follows_focus: Option<bool>,
     /// Warps the mouse to the closest screen when at the edge.
@@ -2433,6 +2456,25 @@ fn test_virtual_keymap() -> Vec<(String, u8)> {
     virtual_keycode()
         .map(|(key, code)| ((*key).to_string(), *code))
         .collect()
+}
+
+#[test]
+fn test_focus_follows_mouse_trigger_parsing() {
+    let parse = |input: &str| Config {
+        inner: Arc::new(ArcSwap::from_pointee(
+            InnerConfig::parse_config_with_virtual_keys(input, &test_virtual_keymap())
+                .expect("Failed to parse config"),
+        )),
+    };
+    assert_eq!(
+        parse("[options]\n").focus_follows_mouse_trigger(),
+        FocusFollowsMouseTrigger::Move
+    );
+    assert_eq!(
+        parse("[options]\nfocus_follows_mouse_trigger = \"activity\"\n")
+            .focus_follows_mouse_trigger(),
+        FocusFollowsMouseTrigger::Activity
+    );
 }
 
 #[test]

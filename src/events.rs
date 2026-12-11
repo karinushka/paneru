@@ -300,6 +300,9 @@ pub enum Event {
         respond_to: Reply,
     },
 
+    /// A client wants to wait for layout motion to settle, up to two seconds.
+    AwaitLayout { respond_to: Reply },
+
     /// A client has asked for the window set: the same layout value a
     /// `paneru.windows` handler is given inside the daemon.
     WindowSetQuery { respond_to: Reply },

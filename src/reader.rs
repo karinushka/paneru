@@ -88,10 +88,17 @@ impl CommandReader {
             }
 
             Request::Apply(ops) => {
-                answer(events, reply, "layout batch", move |respond_to| {
+                answer(events, reply, "apply request", move |respond_to| {
                     Event::Apply { ops, respond_to }
                 });
             }
+
+            Request::AwaitLayout => {
+                answer(events, reply, "layout wait", |respond_to| {
+                    Event::AwaitLayout { respond_to }
+                });
+            }
+
             Request::Query(kind) => {
                 answer(events, reply, "state query", move |respond_to| {
                     Event::StateQuery { kind, respond_to }
@@ -179,4 +186,123 @@ fn answer(
             }
         })
         .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_mach_ports::SendPort;
+    use bevy::ecs::system::SystemState;
+    use futures_lite::future::{block_on, poll_once};
+    use std::pin::pin;
+    use std::time::{Duration, Instant};
+
+    use crate::commands::Command;
+    use crate::config::Config;
+    use crate::ecs::state::{PaneruQueryState, QueryStateParams, StateEvent};
+    use crate::tests::TestHarness;
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::{OpOutcome, Response};
+
+    fn check_hidden_layout_notification(answered: bool) {
+        let config = Config::try_from("default_workspaces = 2\n").unwrap();
+        let mut harness = TestHarness::new().with_config(config).with_windows(3);
+        harness.advance(Duration::from_millis(500));
+        harness.world().write_message(Event::Command {
+            command: Command::Layout(
+                [1, 2]
+                    .into_iter()
+                    .map(|window| LayoutOp::MoveToWorkspace {
+                        window,
+                        workspace: 2,
+                        follow: false,
+                    })
+                    .collect(),
+            ),
+        });
+        harness.advance(Duration::from_millis(1100));
+
+        let mut query = SystemState::<QueryStateParams>::new(harness.world());
+        let hidden_order = |state: &PaneruQueryState| {
+            state
+                .virtual_workspaces
+                .iter()
+                .find(|row| row.number == 2 && !row.shown)
+                .expect("hidden workspace")
+                .windows
+                .iter()
+                .map(|window| window.window_id)
+                .collect::<Vec<_>>()
+        };
+        let before = hidden_order(&query.get(harness.world()).unwrap().extract().unwrap());
+        assert_eq!(before.len(), 2);
+
+        // Bind only a unique test name. The real Paneru service and live layout
+        // are left alone. Feed received deliveries to the regular IPC reader.
+        let service = format!(
+            "com.github.karinushka.paneru.test.layout-notifications.{}.{}",
+            std::process::id(),
+            u8::from(answered)
+        );
+        let receiver = wire::bind::<Request>(&service).unwrap();
+        let sender = wire::connect::<Request>(&service).unwrap();
+        let subscriber = sender
+            .subscribe_blocking::<StateEvent>(&Request::Subscribe)
+            .unwrap();
+        let (events, pending) = EventSender::new();
+        let reader = CommandReader::new(events);
+        let dispatch = |harness: &mut TestHarness| {
+            reader.dispatch(receiver.try_recv().unwrap());
+            for event in pending.try_iter() {
+                harness.world().write_message(event);
+            }
+        };
+        dispatch(&mut harness);
+        harness.app.update();
+        while subscriber.try_recv().is_ok() {}
+
+        let ops = vec![LayoutOp::Swap(1, 2)];
+        let request = if answered {
+            Request::Apply(ops)
+        } else {
+            Request::WindowSetApply(ops)
+        };
+        let mut response = pin!(sender.call::<Response>(&request));
+        if answered {
+            assert!(block_on(poll_once(response.as_mut())).is_none());
+        } else {
+            sender.send_blocking(&request).unwrap();
+        }
+        dispatch(&mut harness);
+        harness.advance(Duration::from_millis(600));
+
+        let after = hidden_order(&query.get(harness.world()).unwrap().extract().unwrap());
+        assert_eq!(after, vec![before[1], before[0]]);
+        if answered {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let reply = loop {
+                if let Some(reply) = block_on(poll_once(response.as_mut())) {
+                    break reply.unwrap();
+                }
+                assert!(Instant::now() < deadline, "missing Apply reply");
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(reply, Response::Applied(vec![OpOutcome::Applied]));
+        }
+        assert!(
+            std::iter::from_fn(|| subscriber.try_recv().ok())
+                .any(|event| matches!(event.value, StateEvent::WindowsChanged { .. })),
+            "missing windows_changed after {request:?}"
+        );
+    }
+
+    #[test]
+    fn test_window_set_apply_ipc_notifies_hidden_workspace_edit() {
+        check_hidden_layout_notification(false);
+    }
+
+    #[test]
+    fn test_answered_apply_ipc_notifies_hidden_workspace_edit() {
+        check_hidden_layout_notification(true);
+    }
 }

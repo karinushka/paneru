@@ -140,6 +140,12 @@ pub fn register_commands(app: &mut bevy::app::App) {
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
             .run_if(on_message::<Event>),
     );
+    app.init_resource::<crate::ecs::layout_ops::LayoutWaiters>();
+    app.add_systems(
+        PostUpdate,
+        crate::ecs::layout_ops::answer_layout_waiters
+            .in_set(crate::ecs::PostUpdateSet::Bookkeeping),
+    );
 
     query::register_query_commands(app);
     // Empty store so the mock harness and saveless runs still have one to

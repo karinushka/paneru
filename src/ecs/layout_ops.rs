@@ -10,8 +10,10 @@ use crate::types::windowset::LayoutOp;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::message::{Message, MessageReader, MessageWriter};
 use bevy::ecs::query::With;
-use bevy::ecs::system::{Commands, Query, Res, SystemParam};
+use bevy::ecs::resource::Resource;
+use bevy::ecs::system::{Commands, Query, Res, ResMut, SystemParam};
 use bevy::platform::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 use crate::commands::{Command, MoveFocus, Operation, schedule_cross_display_resize};
@@ -20,7 +22,7 @@ use crate::ecs::drag::ColumnInTransit;
 use crate::ecs::layout::{
     Column, DisplayViewports, PARKED_STRIP_SLIVER, RemovableStrips, compensate_left_removal,
 };
-use crate::ecs::params::Windows;
+use crate::ecs::params::{FrameActivity, Windows};
 use crate::ecs::workspace::{PreviousStripPosition, VirtualMoveMarker};
 use crate::ecs::{
     FocusedMarker, FullWidthMarker, RepositionMarker, ReshuffleAroundMarker, ResizeAnchor,
@@ -131,6 +133,32 @@ impl LayoutBatch {
 /// subscriber check in `PostUpdate` after the layout systems run.
 #[derive(Message)]
 pub(crate) struct LayoutOpsProcessed;
+
+/// Explicit waiters for a still layout, separate from operation replies.
+#[derive(Default, Resource)]
+pub(crate) struct LayoutWaiters(Vec<(Reply, Instant, bool)>);
+
+pub(crate) fn answer_layout_waiters(
+    mut messages: MessageReader<Event>,
+    mut pending: ResMut<LayoutWaiters>,
+    activity: FrameActivity,
+) {
+    pending
+        .0
+        .extend(messages.read().filter_map(|event| match event {
+            Event::AwaitLayout { respond_to } => Some((respond_to.clone(), Instant::now(), true)),
+            _ => None,
+        }));
+    let moving = activity.has_layout_motion();
+    pending.0.retain_mut(|(reply, since, first_tick)| {
+        // Give deferred layout changes a tick to register before answering.
+        if (std::mem::take(first_tick) || moving) && since.elapsed() < Duration::from_secs(2) {
+            return true;
+        }
+        _ = reply.try_send(Response::LayoutWaitComplete);
+        false
+    });
+}
 
 /// Applies layout batches from clients and Lua handlers.
 pub(crate) fn apply_layout_ops(

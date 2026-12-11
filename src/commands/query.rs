@@ -302,6 +302,7 @@ pub(super) fn register_query_commands(app: &mut App) {
 
     app.init_resource::<StateSubscribers>();
     app.init_resource::<StateBroadcastCache>();
+    app.add_message::<LayoutOpsProcessed>();
     app.add_systems(
         PreUpdate,
         (state_subscribe_handler, state_query_handler).in_set(crate::ecs::PreUpdateSet::Dispatch),
@@ -539,6 +540,7 @@ fn state_event_broadcast_handler(
     ) {
         return;
     }
+
     if intent.is_empty() {
         return;
     }
@@ -570,6 +572,11 @@ fn state_event_broadcast_handler(
         return;
     }
 
+    send(&mut subscribers, &outgoing);
+}
+
+/// Pushes `events` to every live subscriber.
+fn send(subscribers: &mut StateSubscribers, events: &[StateEvent]) {
     // Each send is non-blocking and bounded, so a stalled reader just drops the
     // event instead of blocking the main thread; an exited subscriber is
     // marked below and reaped here on the next broadcast.
@@ -577,9 +584,8 @@ fn state_event_broadcast_handler(
         .streams
         .retain(|subscriber| subscriber.alive.load(Ordering::Relaxed));
 
-    let events = Arc::new(outgoing);
     for subscriber in &subscribers.streams {
-        for event in events.iter() {
+        for event in events {
             match subscriber.channel.try_send(event) {
                 Ok(()) => {}
                 // The subscriber's process is gone; reaped on the next

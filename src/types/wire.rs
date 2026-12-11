@@ -101,8 +101,11 @@ pub enum Request {
     /// Replay a transform's recorded operations against the live world.
     /// Fire-and-forget, for the same reason [`Request::Command`] is.
     WindowSetApply(Vec<LayoutOp>),
-    /// Replay operations and report an outcome for each, in request order.
+    /// Apply operations and answer with one [`OpOutcome`] per operation, in
+    /// order, after processing the batch.
     Apply(Vec<LayoutOp>),
+    /// Wait for the current layout motion to settle, up to two seconds.
+    AwaitLayout,
     /// Read or write the script-state store.
     ScriptState(ScriptStateRequest),
     /// Ask for state events to be pushed as they happen.
@@ -125,7 +128,9 @@ pub enum Response {
     Query(QueryPayload),
     WindowSet(Box<WindowSet>),
     ScriptState(ScriptStateResponse),
+    /// The answer to [`Request::Apply`]: one outcome per operation.
     Applied(Vec<OpOutcome>),
+    LayoutWaitComplete,
     /// The request could not be answered. Carries the message a client should
     /// show.
     Error(String),
@@ -134,8 +139,8 @@ pub enum Response {
 /// The result of processing one operation in a layout batch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpOutcome {
-    /// Accepted by the layout handler. Window motion may still be in progress.
     Applied,
+    /// Not applied; carries the reason a client may show.
     Refused(String),
 }
 
@@ -197,6 +202,9 @@ mod tests {
         round_trip(&Request::Command(Command::Window(Operation::Focus(
             Direction::East,
         ))));
+        round_trip(&Request::Apply(vec![LayoutOp::Focus(7)]));
+        round_trip(&Request::AwaitLayout);
+        round_trip(&Response::LayoutWaitComplete);
         round_trip(&Request::Query(StateQueryKind::Active));
         round_trip(&Request::Query(StateQueryKind::Desktops));
         round_trip(&Request::WindowSet);
@@ -238,6 +246,10 @@ mod tests {
             OpOutcome::Refused("window is gone".to_string()),
         ]));
         round_trip(&Response::Error("no such window".to_string()));
+        round_trip(&Response::Applied(vec![
+            OpOutcome::Applied,
+            OpOutcome::Refused("window 7 is gone".to_string()),
+        ]));
     }
 
     /// The layout tree is the largest thing that crosses the wire, and the one

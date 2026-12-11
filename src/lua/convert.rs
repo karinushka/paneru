@@ -263,6 +263,7 @@ impl TryFrom<&Event> for LuaEvent {
             | Event::WindowCreated { .. }
             | Event::Command { .. }
             | Event::TabIndicatorClicked { .. }
+            | Event::AwaitLayout { .. }
             | Event::CancelDrag
             | Event::StateQuery { .. }
             | Event::WindowSetQuery { .. }

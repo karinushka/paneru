@@ -102,7 +102,8 @@ fn test_layout_op_place_keeps_native_tabs_together() {
                     window: 1,
                     space: EXT_WORKSPACE_ID,
                     workspace: 1,
-                    index: 0,
+                    index: Some(0),
+                    onto: None,
                 }]),
             },
         ]);

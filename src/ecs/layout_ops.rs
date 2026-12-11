@@ -8,7 +8,10 @@
 //! the rest.
 
 use crate::types::windowset::LayoutOp;
+use bevy::ecs::change_detection::DetectChangesMut;
+use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
+use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::{Message, MessageReader, MessageWriter};
 use bevy::ecs::query::With;
 use bevy::ecs::resource::Resource;
@@ -25,16 +28,17 @@ use crate::commands::{Command, MoveFocus, Operation, schedule_cross_display_resi
 use crate::config::Config;
 use crate::ecs::drag::ColumnInTransit;
 use crate::ecs::layout::{
-    Column, DisplayViewports, PARKED_STRIP_SLIVER, RemovableStrips, compensate_left_removal,
+    Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, RemovableStrips,
+    compensate_left_removal,
 };
 use crate::ecs::params::{FrameActivity, Windows};
 use crate::ecs::workspace::{
     PreviousStripPosition, SnapNextSwitch, VirtualMoveMarker, move_workspace, view_workspace,
 };
 use crate::ecs::{
-    Bounds, DockPosition, DroppedResize, FocusedMarker, FullWidthMarker, RepositionMarker,
-    ReshuffleAroundMarker, ResizeAnchor, ResizeMarker, Scrolling, SelectedVirtualMarker,
-    SendMessageTrigger, SpawnCommandsExt, Unmanaged, WidthRatio,
+    Bounds, DockPosition, DroppedResize, FocusedMarker, FullWidthMarker, Position,
+    RepositionMarker, ReshuffleAroundMarker, ResizeAnchor, ResizeMarker, Scrolling,
+    SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Unmanaged, WidthRatio,
 };
 use crate::events::{Event, Reply};
 use crate::manager::{Display, Origin, Size, Window, WindowManager};
@@ -141,6 +145,12 @@ impl LayoutBatch {
 /// subscriber check in `PostUpdate` after the layout systems run.
 #[derive(Message)]
 pub(crate) struct LayoutOpsProcessed;
+/// Marks a floating window that [`LayoutOp::Place`] has already inserted into
+/// its target strip, so [`window_managed_trigger`](super::triggers::window_managed_trigger)
+/// leaves it in that slot instead of re-inserting it at its previous slot.
+#[derive(Component)]
+pub(crate) struct PlacedInStrip;
+
 /// Explicit waiters for a still layout, separate from operation replies.
 #[derive(Default, Resource)]
 pub(crate) struct LayoutWaiters(Vec<(Reply, Instant, bool)>);
@@ -377,24 +387,246 @@ fn apply(
             space,
             workspace,
             index,
+            onto,
             ..
         } => {
             let entity = entity.expect("Place names a window");
-            let result = if batch.floated.contains(&entity) {
-                Err("window was floated in this batch")
-            } else {
-                place_column(
+            let Some(target_index) = workspace.checked_sub(1) else {
+                return refuse(&op, "workspaces are numbered from 1");
+            };
+            let unmanaged = windows
+                .get_managed(entity)
+                .and_then(|(_, _, unmanaged)| unmanaged);
+            match unmanaged {
+                Some(Unmanaged::Minimized) => return refuse(&op, "the window is minimized"),
+                Some(Unmanaged::Hidden) => return refuse(&op, "the window is hidden"),
+                Some(Unmanaged::Floating) | None => {}
+            }
+            let floating = unmanaged.is_some();
+            if batch.floated.contains(&entity) {
+                return refuse(&op, "window was floated in this batch");
+            }
+            if !floating
+                && onto.is_none()
+                && let Some(target) = workspaces.iter().find(|item| {
+                    item.strip.id() == space && item.strip.virtual_index == target_index
+                })
+            {
+                let append = target
+                    .strip
+                    .len()
+                    .saturating_sub(usize::from(target.strip.contains(entity)));
+                let slot = index.unwrap_or(append);
+                match place_column(
                     entity,
-                    (space, workspace, index),
+                    (space, workspace, slot),
                     windows,
                     workspaces,
                     displays,
                     config,
                     batch,
                     commands,
-                )
+                ) {
+                    Ok(changed) => batch.notify_subscribers |= changed,
+                    Err(reason) => return refuse(&op, reason),
+                }
+                return Ok(());
+            }
+
+            // The workspaces of the space: where the target is, and whether it
+            // can be made (only the next number, so the numbers stay whole).
+            let mut next_number = 0;
+            let mut display_entity = None;
+            let mut target_exists = false;
+            for item in workspaces.iter() {
+                let (strip, parent) = (item.strip, item.child_of);
+                if strip.id() != space {
+                    continue;
+                }
+                next_number = next_number.max(strip.virtual_index + 1);
+                display_entity = display_entity.or(parent.map(ChildOf::parent));
+                target_exists |= strip.virtual_index == target_index;
+            }
+            let Some(display_entity) = display_entity else {
+                return refuse(&op, format!("there is no desktop {space}"));
             };
-            batch.notify_subscribers |= result?;
+            if !target_exists && target_index != next_number {
+                return refuse(
+                    &op,
+                    format!("workspace {workspace} doesn't exist, and isn't the next one"),
+                );
+            }
+
+            let onto_entity = match onto {
+                Some(onto) => {
+                    let Some((_, onto_entity)) = windows.find(onto) else {
+                        return refuse(&op, format!("window {onto} is gone"));
+                    };
+                    if onto_entity == entity {
+                        return Ok(());
+                    }
+                    let in_target = workspaces.iter().any(|item| {
+                        let strip = item.strip;
+                        strip.id() == space
+                            && strip.virtual_index == target_index
+                            && strip.contains(onto_entity)
+                    });
+                    if !in_target {
+                        return refuse(&op, "that column isn't on that workspace");
+                    }
+                    Some(onto_entity)
+                }
+                None => None,
+            };
+
+            // Out of where it is: the whole column, or a float alone.
+            let mut source = None;
+            let mut taken = None;
+            for item in workspaces.iter_mut() {
+                let (mut strip, active, parent) = (item.strip, item.active, item.child_of);
+                if !strip.contains(entity) {
+                    continue;
+                }
+                source = Some((
+                    strip.id(),
+                    strip.virtual_index,
+                    active,
+                    parent.map(ChildOf::parent),
+                    strip
+                        .left_neighbour(entity)
+                        .or_else(|| strip.right_neighbour(entity)),
+                    strip.index_of(entity).ok(),
+                ));
+                taken = if floating {
+                    strip.remove(entity);
+                    Some((Column::Single(entity), None))
+                } else {
+                    strip.take_column(entity)
+                };
+                break;
+            }
+            let (column, tabbed) = taken.unwrap_or((Column::Single(entity), None));
+            let members: Vec<Entity> = column.window_iter().collect();
+            if onto_entity.is_some() && members.len() > 1 {
+                // Put it back where it was.
+                if let Some((id, number, _, _, _, Some(at))) = source {
+                    for item in workspaces.iter_mut() {
+                        let mut strip = item.strip;
+                        if strip.id() == id && strip.virtual_index == number {
+                            strip.insert_column(at, column, tabbed);
+                            break;
+                        }
+                    }
+                }
+                return refuse(
+                    &op,
+                    "a stack can't be stacked onto a column; take a window out of it first",
+                );
+            }
+
+            // Into the target.
+            if let Some(onto_entity) = onto_entity {
+                let stacked = workspaces.iter_mut().find_map(|item| {
+                    let mut strip = item.strip;
+                    (strip.id() == space && strip.virtual_index == target_index).then(|| {
+                        let at = strip.index_of(onto_entity).ok()?;
+                        strip.insert_at(at + 1, entity);
+                        strip.stack(entity).ok()
+                    })
+                });
+                if stacked.flatten().is_none() {
+                    // Back where it was, still a column of its own.
+                    for item in workspaces.iter_mut() {
+                        let mut strip = item.strip;
+                        strip.remove(entity);
+                    }
+                    if let Some((id, number, _, _, _, Some(at))) = source {
+                        for item in workspaces.iter_mut() {
+                            let mut strip = item.strip;
+                            if strip.id() == id && strip.virtual_index == number {
+                                strip.insert_column(at, column, tabbed);
+                                break;
+                            }
+                        }
+                    }
+                    return refuse(&op, "the layout refused the stack");
+                }
+                if windows.full_width(entity).is_some()
+                    && let Ok(mut entity_commands) = commands.get_entity(entity)
+                {
+                    entity_commands.try_remove::<FullWidthMarker>();
+                }
+            } else if target_exists {
+                for item in workspaces.iter_mut() {
+                    let mut strip = item.strip;
+                    if strip.id() == space && strip.virtual_index == target_index {
+                        let at = index.unwrap_or(strip.len());
+                        strip.insert_column(at, column, tabbed);
+                        break;
+                    }
+                }
+            } else if let Ok((display, dock)) = displays.viewports.get(display_entity) {
+                // A new workspace is kept out of sight, as the display's own
+                // is still the one shown.
+                let viewport = display.actual_display_bounds(dock, config);
+                let mut strip = LayoutStrip::new(space, target_index);
+                strip.insert_column(0, column, tabbed);
+                commands.spawn_parked_strip(
+                    strip,
+                    viewport.max - PARKED_STRIP_SLIVER,
+                    display_entity,
+                    PreviousStripPosition {
+                        origin: viewport.min,
+                        focus: Some(entity),
+                    },
+                );
+            } else {
+                return refuse(&op, "the desktop is on no display");
+            }
+
+            if floating {
+                batch.floated.remove(&entity);
+                if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                    entity_commands.try_insert(PlacedInStrip);
+                    entity_commands.try_remove::<Unmanaged>();
+                }
+            }
+
+            // On another display, its share of that display's viewport.
+            if let Some((_, _, _, Some(from_display), _, _)) = source
+                && from_display != display_entity
+            {
+                let members = members.clone();
+                commands.queue(move |world: &mut World| {
+                    convert_widths(world, &members, display_entity, "place");
+                });
+            }
+
+            // A strip out of sight needs a nudge to take the window out of
+            // sight with it.
+            commands.queue(move |world: &mut bevy::ecs::world::World| {
+                let mut strips = world.query::<(&LayoutStrip, &mut Position)>();
+                for (strip, mut position) in strips.iter_mut(world) {
+                    if strip.id() == space && strip.virtual_index == target_index {
+                        position.set_changed();
+                    }
+                }
+            });
+
+            // Focus goes to what was beside it, if it had it from a strip
+            // that stays on show.
+            if let Some((_, _, true, _, Some(neighbour), _)) = source
+                && windows
+                    .focused()
+                    .is_some_and(|(_, focused)| members.contains(&focused))
+            {
+                commands.focus_entity(neighbour, false);
+            }
+            if let Some((_, _, _, _, Some(neighbour), _)) = source {
+                commands.reshuffle_around(neighbour);
+            }
+            commands.reshuffle_around(entity);
+            batch.notify_subscribers = true;
         }
 
         LayoutOp::SetFloating { floating, .. } => {

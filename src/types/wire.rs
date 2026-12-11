@@ -215,7 +215,8 @@ mod tests {
             window: 7,
             space: 123,
             workspace: 2,
-            index: 0,
+            index: Some(0),
+            onto: None,
         }]));
         round_trip(&Request::Subscribe);
         round_trip(&Request::ScriptState(ScriptStateRequest::Get {

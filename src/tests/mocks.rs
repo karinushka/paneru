@@ -7,7 +7,7 @@ use objc2_core_graphics::CGDirectDisplayID;
 use stdext::prelude::RwLockExt;
 
 use crate::errors::Error;
-use crate::events::{DestroySource, Event};
+use crate::events::{DestroySource, Event, MouseButton};
 use crate::manager::app::MockApplicationApi;
 use crate::manager::{
     Application, Display, MockProcessApi, MockWindowApi, MockWindowManagerApi, Origin, Size,
@@ -138,6 +138,9 @@ pub(super) struct MockStateInner {
     /// modelling the lag real apps show right after a window closes.
     pub(super) stale_window_ids: HashMap<WinID, Pid>,
     pub(super) unordered_windows: HashSet<WinID>,
+    /// AX answers no read, as while the Mac goes to sleep with no display:
+    /// every window's liveness check fails though none has closed.
+    ax_asleep: bool,
     /// Windows the app keeps out of its accessibility window list while the
     /// window server still reports them on screen: a background native tab.
     pub(super) background_tabs: HashSet<WinID>,
@@ -148,6 +151,7 @@ pub(super) struct MockStateInner {
     /// window list, so a test can check who a lookup bothers.
     pub(super) app_reads: HashMap<Pid, usize>,
     pub(super) next_space_id: WorkspaceId,
+    pub(super) cursor_probes: usize,
     pub(super) screen_locked: bool,
     pub(super) defer_desktop_ops: bool,
     pub(super) deferred_desktop_ops: Vec<DeferredDesktopMockOp>,
@@ -176,9 +180,11 @@ impl MockState {
                 event_queue: VecDeque::new(),
                 stale_window_ids: HashMap::new(),
                 unordered_windows: HashSet::new(),
+                ax_asleep: false,
                 background_tabs: HashSet::new(),
                 raised: Vec::new(),
                 app_reads: HashMap::new(),
+                cursor_probes: 0,
                 next_space_id: 500,
                 screen_locked: false,
                 defer_desktop_ops: false,
@@ -209,6 +215,11 @@ impl MockState {
     /// list since this was last called.
     pub fn take_app_reads(&self, pid: Pid) -> usize {
         self.inner.force_write().app_reads.remove(&pid).unwrap_or(0)
+    }
+
+    /// Puts AX to sleep, or wakes it: asleep, no window answers a read.
+    pub fn set_ax_asleep(&self, asleep: bool) {
+        self.inner.force_write().ax_asleep = asleep;
     }
 
     /// Makes `window_id` a background native tab: on screen as far as the
@@ -341,6 +352,12 @@ impl MockState {
         assert!(inner.displays.contains_key(&id), "finding display");
         inner.active_display_id = id;
         inner.event_queue.push_back(Event::DisplayChanged);
+    }
+
+    /// The display with the menu bar, as a click or a focused window on it
+    /// makes it.
+    pub fn set_active_display(&self, id: CGDirectDisplayID) {
+        self.inner.force_write().active_display_id = id;
     }
 
     pub(crate) fn activate_workspace(
@@ -480,12 +497,12 @@ impl MockState {
         let point = CGPoint::new(point.x.into(), point.y.into());
         inner.event_queue.push_back(Event::MouseDown {
             point,
-            button: crate::events::MouseButton::Left,
+            button: MouseButton::Left,
             modifiers: Modifiers::empty(),
         });
         inner.event_queue.push_back(Event::MouseUp {
             point,
-            button: crate::events::MouseButton::Left,
+            button: MouseButton::Left,
             modifiers: Modifiers::empty(),
         });
     }
@@ -507,23 +524,27 @@ impl MockState {
         let end_p = CGPoint::new(end.x.into(), end.y.into());
         inner.event_queue.push_back(Event::MouseDown {
             point: start_p,
-            button: crate::events::MouseButton::Left,
+            button: MouseButton::Left,
             modifiers: Modifiers::empty(),
         });
         inner.event_queue.push_back(Event::MouseDragged {
             point: end_p,
-            button: crate::events::MouseButton::Left,
+            button: MouseButton::Left,
             modifiers: Modifiers::empty(),
         });
         inner.event_queue.push_back(Event::MouseUp {
             point: end_p,
-            button: crate::events::MouseButton::Left,
+            button: MouseButton::Left,
             modifiers: Modifiers::empty(),
         });
     }
 
     pub fn cursor_position(&self) -> IVec2 {
         self.inner.force_read().cursor_position
+    }
+
+    pub fn set_cursor_position(&self, origin: Origin) {
+        self.inner.force_write().cursor_position = origin;
     }
 
     // --- Mock Factory Methods ---
@@ -676,8 +697,10 @@ impl MockState {
         });
 
         let s = self.clone();
-        mw.expect_is_alive()
-            .returning(move || s.inner.force_read().windows.contains_key(&id));
+        mw.expect_is_alive().returning(move || {
+            let inner = s.inner.force_read();
+            !inner.ax_asleep && inner.windows.contains_key(&id)
+        });
 
         let s = self.clone();
         // An empty subrole models a window without an `AXSubrole` attribute,
@@ -910,6 +933,10 @@ impl MockState {
         wm.expect_dim_windows().returning(|_, _| ());
 
         let s = self.clone();
+        wm.expect_screen_locked()
+            .returning(move || s.inner.force_read().screen_locked);
+
+        let s = self.clone();
         wm.expect_window_is_unordered().returning(move |window_id| {
             let inner = s.inner.force_read();
             inner.unordered_windows.contains(&window_id) || !inner.windows.contains_key(&window_id)
@@ -1033,8 +1060,11 @@ impl MockState {
             .returning(move |origin| s.inner.force_write().cursor_position = origin);
 
         let s = self.clone();
-        wm.expect_cursor_position()
-            .returning(move || Some(origin_to(s.inner.force_read().cursor_position)));
+        wm.expect_cursor_position().returning(move || {
+            let mut inner = s.inner.force_write();
+            inner.cursor_probes += 1;
+            Some(origin_to(inner.cursor_position))
+        });
 
         wm.expect_get_associated_windows().return_const(vec![]);
         wm.expect_dim_windows().return_const(());

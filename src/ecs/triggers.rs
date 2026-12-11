@@ -1024,6 +1024,7 @@ pub(super) fn window_managed_trigger(
         Without<Window>,
     >,
     previous_strips: Query<&PreviousManagedStrip>,
+    placed_in_strip: Query<(), With<crate::ecs::layout_ops::PlacedInStrip>>,
     initializing: Option<Res<Initializing>>,
     mut ctx: WindowCtx,
 ) {
@@ -1074,14 +1075,30 @@ pub(super) fn window_managed_trigger(
         }
     }
 
-    for (_, mut strip, _, _) in &mut workspaces {
-        strip.remove(entity);
+    // A window already placed in a strip (by `LayoutOp::Place`) stays where it
+    // was put; a floating one toggled via `Operation::Manage` is re-inserted at
+    // its previous slot.
+    let placed = placed_in_strip
+        .contains(entity)
+        .then(|| {
+            workspaces
+                .iter()
+                .find(|(_, strip, _, _)| strip.contains(entity))
+                .map(|(strip_entity, _, _, active)| (strip_entity, active))
+        })
+        .flatten();
+    if placed.is_none() {
+        for (_, mut strip, _, _) in &mut workspaces {
+            strip.remove(entity);
+        }
     }
 
     // The strip the window ended up in, and whether that strip is the one
     // currently on screen.
-    let mut landed_in = None;
-    if let Some(previous) = previous {
+    let mut landed_in = placed;
+    if placed.is_none()
+        && let Some(previous) = previous
+    {
         for (strip_entity, mut strip, _, active) in &mut workspaces {
             if previous.came_from(&strip) {
                 strip.insert_at(insert_at.unwrap_or(previous.index), entity);
@@ -1117,7 +1134,8 @@ pub(super) fn window_managed_trigger(
     if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
         entity_commands
             .try_remove::<PreviousManagedStrip>()
-            .try_remove::<FloatsWhenRestored>();
+            .try_remove::<FloatsWhenRestored>()
+            .try_remove::<crate::ecs::layout_ops::PlacedInStrip>();
     }
 
     if let Some((strip_entity, false)) = landed_in {

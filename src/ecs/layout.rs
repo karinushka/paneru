@@ -880,6 +880,31 @@ impl LayoutStrip {
         }
     }
 
+    /// Takes the whole column holding `entity` out of the strip, a stack with
+    /// all its windows, and whether it was shown as tabs.
+    pub(crate) fn take_column(&mut self, entity: Entity) -> Option<(Column, Option<Entity>)> {
+        let index = self.index_of(entity).ok()?;
+        let column = self.columns.remove(index)?;
+        let tabbed = column
+            .window_iter()
+            .find_map(|e| self.tabbed_stacks.get(&e).copied());
+        for e in column.window_iter() {
+            self.tabbed_stacks.remove(&e);
+        }
+        Some((column, tabbed))
+    }
+
+    /// Puts a column taken from a strip at `index` (clamped to the column
+    /// count), shown as tabs if it was.
+    pub(crate) fn insert_column(&mut self, index: usize, column: Column, tabbed: Option<Entity>) {
+        if let Some(active) = tabbed {
+            self.tabbed_stacks
+                .extend(column.window_iter().map(|e| (e, active)));
+        }
+        let index = index.min(self.len());
+        self.columns.insert(index, column);
+    }
+
     /// Retrieves the `Panel` at a specified index in the pane.
     ///
     /// # Arguments
@@ -2835,6 +2860,30 @@ mod tests {
         // e3 (single) gets full viewport height.
         let e3_frame = out.iter().find(|(e, _)| *e == entities[3]).unwrap().1;
         assert_eq!(e3_frame.height(), 600);
+    }
+
+    #[test]
+    fn moving_a_column_preserves_its_active_tab() {
+        let mut world = World::new();
+        let entities = world.spawn_batch(vec![(), (), ()]).collect::<Vec<Entity>>();
+        let mut source = LayoutStrip::default();
+        for &entity in &entities {
+            source.append(entity);
+        }
+        source.stack(entities[1]).unwrap();
+        source.stack(entities[2]).unwrap();
+        source.toggle_tabbed_display(entities[2]);
+        let (column, active) = source.take_column(entities[0]).unwrap();
+        assert!(
+            entities
+                .iter()
+                .all(|&entity| source.active_tab(entity).is_none())
+        );
+        let mut destination = LayoutStrip::default();
+        destination.insert_column(0, column, active);
+        for &entity in &entities {
+            assert_eq!(destination.active_tab(entity), Some(entities[2]));
+        }
     }
 
     #[test]

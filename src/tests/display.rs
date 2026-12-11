@@ -309,7 +309,8 @@ fn test_layout_op_place_carries_the_tabbed_column_without_following() {
             window: 2,
             space: EXT_WORKSPACE_ID,
             workspace: 1,
-            index: 0,
+            index: Some(0),
+            onto: None,
         }]),
     });
     harness.advance(Duration::from_millis(900));
@@ -366,7 +367,8 @@ fn test_layout_op_unstack_then_place_moves_only_one_window() {
                 window: 2,
                 space: EXT_WORKSPACE_ID,
                 workspace: 1,
-                index: 0,
+                index: Some(0),
+                onto: None,
             },
         ]),
     });
@@ -414,7 +416,8 @@ fn test_layout_op_place_leaves_the_column_when_native_space_is_inactive() {
                 window: 0,
                 space: inactive_space,
                 workspace: 1,
-                index: 0,
+                index: Some(0),
+                onto: None,
             }]),
         });
         harness.advance(Duration::from_millis(900));
@@ -431,7 +434,8 @@ fn test_layout_op_place_leaves_the_column_when_native_space_is_inactive() {
             window: 0,
             space: EXT_WORKSPACE_ID,
             workspace: 1,
-            index: 0,
+            index: Some(0),
+            onto: None,
         }]),
     });
     harness.advance(Duration::from_millis(900));
@@ -475,7 +479,8 @@ fn test_layout_op_place_parks_an_unselected_workspace_on_either_display() {
                     window,
                     space,
                     workspace: 2,
-                    index,
+                    index: Some(index),
+                    onto: None,
                 }]),
             });
             harness.advance(Duration::from_millis(900));
@@ -535,7 +540,8 @@ fn test_layout_op_place_left_of_focus_keeps_the_focused_window_stationary() {
             window: 3,
             space: TEST_WORKSPACE_ID,
             workspace: 2,
-            index: 0,
+            index: Some(0),
+            onto: None,
         }]),
     });
     harness.advance(Duration::from_millis(900));
@@ -568,7 +574,8 @@ fn test_layout_op_place_keeps_a_reordered_focused_column_visible() {
             window: 0,
             space: TEST_WORKSPACE_ID,
             workspace: 1,
-            index: 5,
+            index: Some(5),
+            onto: None,
         }]),
     });
     harness.advance(Duration::from_millis(900));
@@ -609,7 +616,8 @@ fn test_layout_op_place_rejects_a_fullscreen_strip() {
             window: 0,
             space: EXT_WORKSPACE_ID,
             workspace: 1,
-            index: 0,
+            index: Some(0),
+            onto: None,
         }]),
     });
     harness.app.update();
@@ -646,13 +654,15 @@ fn test_layout_op_place_batch_round_trip_preserves_width() {
                 window: 1,
                 space: EXT_WORKSPACE_ID,
                 workspace: 1,
-                index: 0,
+                index: Some(0),
+                onto: None,
             },
             LayoutOp::Place {
                 window: 1,
                 space: TEST_WORKSPACE_ID,
                 workspace: 1,
-                index: 1,
+                index: Some(1),
+                onto: None,
             },
         ]),
     });
@@ -680,13 +690,15 @@ fn test_layout_op_place_batch_does_not_focus_an_offscreen_neighbour() {
                 window: 0,
                 space: TEST_WORKSPACE_ID,
                 workspace: 2,
-                index: 0,
+                index: Some(0),
+                onto: None,
             },
             LayoutOp::Place {
                 window: 1,
                 space: TEST_WORKSPACE_ID,
                 workspace: 2,
-                index: 1,
+                index: Some(1),
+                onto: None,
             },
         ]),
     });
@@ -744,13 +756,15 @@ fn test_layout_op_place_batch_saves_startup_workspace_origin_once() {
                 window: 0,
                 space: EXT_WORKSPACE_ID,
                 workspace: 2,
-                index: 0,
+                index: Some(0),
+                onto: None,
             },
             LayoutOp::Place {
                 window: 1,
                 space: EXT_WORKSPACE_ID,
                 workspace: 2,
-                index: 1,
+                index: Some(1),
+                onto: None,
             },
         ]),
     });
@@ -796,7 +810,8 @@ fn test_layout_op_place_then_set_width_keeps_the_requested_width() {
                 window: 0,
                 space: EXT_WORKSPACE_ID,
                 workspace: 1,
-                index: 0,
+                index: Some(0),
+                onto: None,
             },
             LayoutOp::SetWidth {
                 window: 0,

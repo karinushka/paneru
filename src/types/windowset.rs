@@ -75,14 +75,18 @@ pub enum LayoutOp {
         to_space: u64,
         to_workspace: u32,
     },
-    /// Move the window's tiled column to an existing virtual workspace.
-    /// The workspace number is one-based. The column index is zero-based and
-    /// refers to the order after lifting the column from its source.
+    /// Put `window`'s whole column, a stack with all its windows, into
+    /// workspace `workspace` of macOS space `space`: at column `index` (once
+    /// the column has left its place, so as it will be numbered afterwards),
+    /// or at the end; or, with `onto`, into that window's column. A floating
+    /// window is tiled as it goes. A workspace one past the last is made.
+    /// Focus and what is shown stay as they are.
     Place {
         window: WinID,
         space: u64,
         workspace: u32,
-        index: usize,
+        index: Option<usize>,
+        onto: Option<WinID>,
     },
 }
 

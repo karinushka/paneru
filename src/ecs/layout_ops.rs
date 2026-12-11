@@ -10,8 +10,10 @@ use crate::types::windowset::LayoutOp;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::message::{Message, MessageReader, MessageWriter};
 use bevy::ecs::query::With;
-use bevy::ecs::system::{Commands, Query, Res, SystemParam};
+use bevy::ecs::resource::Resource;
+use bevy::ecs::system::{Commands, Query, Res, ResMut, SystemParam};
 use bevy::platform::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 use crate::commands::{Command, MoveFocus, Operation, schedule_cross_display_resize};
@@ -20,7 +22,7 @@ use crate::ecs::drag::ColumnInTransit;
 use crate::ecs::layout::{
     Column, DisplayViewports, PARKED_STRIP_SLIVER, RemovableStrips, compensate_left_removal,
 };
-use crate::ecs::params::Windows;
+use crate::ecs::params::{LayoutMotion, Windows};
 use crate::ecs::workspace::{PreviousStripPosition, VirtualMoveMarker};
 use crate::ecs::{
     FocusedMarker, FullWidthMarker, RepositionMarker, ReshuffleAroundMarker, ResizeAnchor,
@@ -131,6 +133,70 @@ impl LayoutBatch {
 /// subscriber check in `PostUpdate` after the layout systems run.
 #[derive(Message)]
 pub(crate) struct LayoutOpsProcessed;
+
+const LAYOUT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct LayoutWaiter {
+    reply: Reply,
+    deadline: Instant,
+    first_tick: bool,
+}
+
+/// Explicit waiters for a still layout, separate from operation replies.
+#[derive(Default, Resource)]
+pub(crate) struct LayoutWaiters(Vec<LayoutWaiter>);
+
+impl LayoutWaiters {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&mut self) {
+        for waiter in &mut self.0 {
+            waiter.deadline = Instant::now();
+        }
+    }
+}
+
+pub(crate) fn answer_layout_waiters(
+    mut messages: MessageReader<Event>,
+    mut pending: ResMut<LayoutWaiters>,
+    motion: LayoutMotion,
+) {
+    let now = Instant::now();
+    pending
+        .0
+        .extend(messages.read().filter_map(|event| match event {
+            Event::AwaitLayout { respond_to } => Some(LayoutWaiter {
+                reply: respond_to.clone(),
+                deadline: now + LAYOUT_WAIT_TIMEOUT,
+                first_tick: true,
+            }),
+            _ => None,
+        }));
+    if pending.0.is_empty() {
+        return;
+    }
+    let moving = motion.is_animating();
+    pending.0.retain_mut(|waiter| {
+        // Drops in-process waiters whose receiver was already closed. Mach IPC
+        // callers stay bounded by `deadline` because `reader::answer` holds
+        // the receiver until a reply is sent and reports `PeerGone` on send.
+        if waiter.reply.is_closed() {
+            return false;
+        }
+        // Wait at least one full frame after arrival so follow-up commands
+        // emitted via `SendMessageTrigger` (e.g. focused `LayoutOp::SetWidth`,
+        // handled on the next frame's PreUpdate) insert their motion markers
+        // before settling.
+        if (std::mem::take(&mut waiter.first_tick) || moving) && now < waiter.deadline {
+            return true;
+        }
+        _ = waiter.reply.try_send(Response::LayoutWaitComplete);
+        false
+    });
+}
 
 /// Applies layout batches from clients and Lua handlers.
 pub(crate) fn apply_layout_ops(

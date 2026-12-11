@@ -2301,3 +2301,219 @@ fn test_apply_event_cancels_resize_intent_except_focused_set_width() {
         "non-SetWidth Event::Apply must cancel ResizeAnchor"
     );
 }
+
+/// Updates the app until `rx` holds an answer, at most `limit` times.
+fn answer_within(
+    harness: &mut crate::tests::harness::TestHarness,
+    rx: &async_channel::Receiver<crate::types::wire::Response>,
+    limit: usize,
+) -> Option<crate::types::wire::Response> {
+    for _ in 0..limit {
+        harness.app.update();
+        if let Ok(response) = rx.try_recv() {
+            return Some(response);
+        }
+    }
+    None
+}
+
+#[test]
+fn layout_waiter_waits_for_motion_but_apply_does_not() {
+    use crate::ecs::RepositionMarker;
+    use crate::manager::Origin;
+    use crate::tests::harness::TestHarness;
+    use crate::types::wire::Response;
+
+    let mut harness = TestHarness::new();
+    let moving = harness
+        .world()
+        .spawn(RepositionMarker(Origin::new(0, 0)))
+        .id();
+    let (settled_to, settled) = async_channel::bounded(1);
+    let (applied_to, applied) = async_channel::bounded(1);
+    harness.world().write_message(Event::AwaitLayout {
+        respond_to: settled_to,
+    });
+    harness.world().write_message(Event::Apply {
+        ops: vec![],
+        respond_to: applied_to,
+    });
+    assert_eq!(
+        answer_within(&mut harness, &applied, 1),
+        Some(Response::Applied(vec![]))
+    );
+    assert_eq!(answer_within(&mut harness, &settled, 2), None);
+
+    harness
+        .world()
+        .entity_mut(moving)
+        .remove::<RepositionMarker>();
+    assert_eq!(
+        answer_within(&mut harness, &settled, 1),
+        Some(Response::LayoutWaitComplete)
+    );
+}
+
+#[test]
+fn layout_waiter_replies_on_next_tick_when_idle() {
+    use crate::tests::harness::TestHarness;
+    use crate::types::wire::Response;
+
+    let mut harness = TestHarness::new();
+    let (tx, rx) = async_channel::bounded(1);
+    harness
+        .world()
+        .write_message(Event::AwaitLayout { respond_to: tx });
+
+    // Consumes the first_tick grace frame on the arrival tick, then settles on the next.
+    assert_eq!(answer_within(&mut harness, &rx, 1), None);
+    assert_eq!(
+        answer_within(&mut harness, &rx, 1),
+        Some(Response::LayoutWaitComplete)
+    );
+}
+
+#[test]
+fn layout_waiter_times_out_after_two_seconds() {
+    use crate::ecs::RepositionMarker;
+    use crate::ecs::layout_ops::LayoutWaiters;
+    use crate::manager::Origin;
+    use crate::tests::harness::TestHarness;
+    use crate::types::wire::Response;
+    use std::time::Duration;
+
+    let mut harness = TestHarness::new();
+    harness.world().spawn(RepositionMarker(Origin::new(0, 0)));
+    let (tx, rx) = async_channel::bounded(1);
+    harness
+        .world()
+        .write_message(Event::AwaitLayout { respond_to: tx });
+
+    // A large frame-clock jump must not consume the wall-clock deadline.
+    harness.advance(Duration::from_secs(3));
+    assert!(rx.try_recv().is_err());
+
+    harness
+        .world()
+        .resource_mut::<LayoutWaiters>()
+        .expire_for_test();
+    harness.app.update();
+    assert_eq!(rx.try_recv().ok(), Some(Response::LayoutWaitComplete));
+}
+
+#[test]
+fn layout_waiter_observes_motion_from_applied_swap() {
+    use crate::config::Config;
+    use crate::tests::harness::TestHarness;
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::{OpOutcome, Response};
+    use std::time::Duration;
+
+    let config = Config::try_from("[options]\nanimation_speed = 12.0\n").expect("config");
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness.advance(Duration::from_secs(2));
+    let (settled_to, settled) = async_channel::bounded(1);
+    let (applied_to, applied) = async_channel::bounded(1);
+    harness.world().write_message(Event::Apply {
+        ops: vec![LayoutOp::Swap(0, 1)],
+        respond_to: applied_to,
+    });
+    harness.world().write_message(Event::AwaitLayout {
+        respond_to: settled_to,
+    });
+
+    assert_eq!(
+        answer_within(&mut harness, &applied, 1),
+        Some(Response::Applied(vec![OpOutcome::Applied]))
+    );
+    assert_eq!(answer_within(&mut harness, &settled, 1), None);
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(settled.try_recv().ok(), Some(Response::LayoutWaitComplete));
+}
+
+#[test]
+fn layout_waiters_answer_multiple_concurrent_and_drop_closed_receivers() {
+    use crate::ecs::RepositionMarker;
+    use crate::ecs::layout_ops::LayoutWaiters;
+    use crate::manager::Origin;
+    use crate::tests::harness::TestHarness;
+    use crate::types::wire::Response;
+
+    let mut harness = TestHarness::new();
+    let moving = harness
+        .world()
+        .spawn(RepositionMarker(Origin::new(0, 0)))
+        .id();
+    let (tx1, rx1) = async_channel::bounded(1);
+    let (tx2, rx2) = async_channel::bounded(1);
+    let (tx_dropped, rx_dropped) = async_channel::bounded(1);
+    drop(rx_dropped);
+
+    harness
+        .world()
+        .write_message(Event::AwaitLayout { respond_to: tx1 });
+    harness
+        .world()
+        .write_message(Event::AwaitLayout { respond_to: tx2 });
+    harness.world().write_message(Event::AwaitLayout {
+        respond_to: tx_dropped,
+    });
+
+    harness.app.update();
+    assert!(!harness.world().resource::<LayoutWaiters>().is_empty());
+    assert!(rx1.try_recv().is_err());
+    assert!(rx2.try_recv().is_err());
+
+    harness
+        .world()
+        .entity_mut(moving)
+        .remove::<RepositionMarker>();
+    harness.app.update();
+
+    assert_eq!(rx1.try_recv().ok(), Some(Response::LayoutWaitComplete));
+    assert_eq!(rx2.try_recv().ok(), Some(Response::LayoutWaitComplete));
+    assert!(harness.world().resource::<LayoutWaiters>().is_empty());
+}
+
+#[test]
+fn layout_waiter_observes_motion_from_focused_set_width() {
+    use crate::config::Config;
+    use crate::tests::harness::TestHarness;
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::{OpOutcome, Response};
+    use std::time::Duration;
+
+    let config = Config::try_from("[options]\nanimation_speed = 12.0\n").expect("config");
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness.advance(Duration::from_secs(2));
+    let focused_id = {
+        let world = harness.world();
+        let mut query =
+            world.query_filtered::<&crate::manager::Window, bevy::prelude::With<crate::ecs::FocusedMarker>>();
+        query.iter(world).next().expect("focused window").id()
+    };
+
+    let (settled_to, settled) = async_channel::bounded(1);
+    let (applied_to, applied) = async_channel::bounded(1);
+    harness.world().write_message(Event::Apply {
+        ops: vec![LayoutOp::SetWidth {
+            window: focused_id,
+            ratio: 0.75,
+        }],
+        respond_to: applied_to,
+    });
+    harness.world().write_message(Event::AwaitLayout {
+        respond_to: settled_to,
+    });
+
+    assert_eq!(
+        answer_within(&mut harness, &applied, 1),
+        Some(Response::Applied(vec![OpOutcome::Applied]))
+    );
+    // Focused SetWidth dispatches Event::Command via SendMessageTrigger for the
+    // next frame; the first_tick grace frame ensures the resulting ResizeMarker
+    // keeps the waiter parked until the resize animation settles.
+    assert_eq!(answer_within(&mut harness, &settled, 2), None);
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(settled.try_recv().ok(), Some(Response::LayoutWaitComplete));
+}

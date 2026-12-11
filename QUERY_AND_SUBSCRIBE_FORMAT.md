@@ -305,3 +305,7 @@ does not stop later operations. An empty batch returns an empty list.
 
 The reply reports processing of the batch. Window motion and deferred system
 work can continue after it arrives. Subscribe for changes to the shared layout.
+
+Send `"AwaitLayout"` to wait until layout motion is idle (up to two seconds).
+Paneru replies with `"LayoutWaitComplete"` both when motion settles and when the
+two-second timeout expires.

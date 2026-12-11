@@ -97,6 +97,12 @@ impl CommandReader {
                     Event::Apply { ops, respond_to }
                 });
             }
+
+            Request::AwaitLayout => {
+                answer(events, reply, "layout wait", |respond_to| {
+                    Event::AwaitLayout { respond_to }
+                });
+            }
             Request::Query(kind) => {
                 answer(events, reply, "state query", move |respond_to| {
                     Event::StateQuery { kind, respond_to }

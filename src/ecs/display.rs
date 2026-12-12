@@ -26,9 +26,9 @@ use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker,
     FocusedMarker, LayoutPosition, ManualStripOffset, NativeFullscreenMarker, Position,
-    ReadDisplayProperties, RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker,
-    SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged, VerifyWindowPosition,
-    VerifyWindowSize,
+    ReadDisplayProperties, ReparkSuppressed, RepositionMarker, ResizeMarker, Scrolling,
+    SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged,
+    VerifyWindowPosition, VerifyWindowSize,
 };
 use crate::events::Event;
 use crate::manager::{Display, Window, WindowManager, irect_from};
@@ -872,6 +872,7 @@ fn refresh_strip_layout(
         if !scrolling && world.get::<Unmanaged>(window).is_none() {
             world
                 .entity_mut(window)
+                .remove::<ReparkSuppressed>()
                 .insert(VerifyWindowPosition::after_slide());
         }
     }

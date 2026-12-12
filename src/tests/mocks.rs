@@ -61,6 +61,9 @@ pub(crate) struct MockWindowData {
     pub(crate) clamp_height_to_display: bool,
     /// Moves still to be lost, as an app that misses a write would.
     pub(crate) drops_moves: u32,
+    /// Number of `reposition()` calls that reached the OS layer (past the
+    /// `cached_origin` short-circuit).
+    pub(crate) reposition_calls: u32,
     /// Models `WindowOS`'s cached `self.frame.min` when `Some`: `reposition(origin)`
     /// short-circuits as a no-op if `cached_origin == Some(origin)`, and
     /// `update_frame()` refreshes it from the live `frame.min`.
@@ -93,6 +96,7 @@ impl Default for MockWindowData {
             max_width: 0,
             clamp_height_to_display: false,
             drops_moves: 0,
+            reposition_calls: 0,
             cached_origin: None,
             extra_workspaces: HashSet::new(),
             sticky: false,
@@ -209,6 +213,16 @@ impl MockState {
     /// list since this was last called.
     pub fn take_app_reads(&self, pid: Pid) -> usize {
         self.inner.force_write().app_reads.remove(&pid).unwrap_or(0)
+    }
+
+    /// How many `reposition()` calls reached the OS layer for `window_id` since
+    /// this was last called.
+    pub fn take_reposition_calls(&self, window_id: WinID) -> u32 {
+        self.inner
+            .force_write()
+            .windows
+            .get_mut(&window_id)
+            .map_or(0, |window| std::mem::take(&mut window.reposition_calls))
     }
 
     /// Makes `window_id` a background native tab: on screen as far as the
@@ -592,6 +606,7 @@ impl MockState {
                 if w.cached_origin == Some(origin) {
                     return;
                 }
+                w.reposition_calls += 1;
                 if w.drops_moves > 0 {
                     w.drops_moves -= 1;
                     return;

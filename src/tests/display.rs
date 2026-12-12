@@ -4212,7 +4212,7 @@ fn test_wake_reapplies_window_frame_with_stale_frame_cache() {
 
 #[test]
 fn test_parked_window_move_escape_is_reparked_without_looping() {
-    use crate::ecs::{Position, VerifyWindowPosition};
+    use crate::ecs::{Position, ReparkSuppressed, VerifyWindowPosition};
 
     let mut harness = TestHarness::new().with_windows(2);
     harness.run(vec![
@@ -4245,21 +4245,35 @@ fn test_parked_window_move_escape_is_reparked_without_looping() {
             .0,
         parked_origin
     );
+    assert!(
+        harness.world().get::<ReparkSuppressed>(entity_0).is_none(),
+        "successful re-park must not suppress future escapes at the same coordinate"
+    );
 
     // If an app keeps refusing moves at the same escaped coordinate, bounded
-    // verification finishes without spinning endlessly on repeated WindowMoved.
+    // verification finishes after 3 attempts and suppresses repeated echoes.
+    harness.mock_state.take_reposition_calls(0);
     harness.mock_state.update_window(0, |window| {
         window.drops_moves = 10;
     });
     harness.mock_state.os_move_window(0, Origin::new(100, 50));
     harness.advance(Duration::from_secs(1));
 
+    assert_eq!(
+        harness.mock_state.take_reposition_calls(0),
+        3,
+        "refusing app must exhaust the 3 bounded verification attempts"
+    );
     assert!(
         harness
             .world()
             .get::<VerifyWindowPosition>(entity_0)
             .is_none(),
         "verification must terminate after its bounded retries"
+    );
+    assert_eq!(
+        harness.world().get::<ReparkSuppressed>(entity_0).copied(),
+        Some(ReparkSuppressed(Origin::new(100, 50))),
     );
     assert_eq!(
         harness
@@ -4283,6 +4297,16 @@ fn test_parked_window_move_escape_is_reparked_without_looping() {
             .get::<VerifyWindowPosition>(entity_0)
             .is_none(),
         "repeated WindowMoved at same coordinate must not loop verification"
+    );
+    assert_eq!(harness.mock_state.take_reposition_calls(0), 0);
+
+    // Escaping to a different coordinate gets a fresh bounded retry budget.
+    harness.mock_state.os_move_window(0, Origin::new(200, 80));
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(harness.mock_state.take_reposition_calls(0), 3);
+    assert_eq!(
+        harness.world().get::<ReparkSuppressed>(entity_0).copied(),
+        Some(ReparkSuppressed(Origin::new(200, 80))),
     );
 }
 
@@ -4464,5 +4488,91 @@ fn test_reconcile_leaves_no_snap_guard_on_hidden_strips_when_animating() {
     assert_eq!(
         guards, 0,
         "a guard would make a shown workspace jump, not slide"
+    );
+}
+
+#[test]
+fn test_floating_window_clears_in_flight_verification() {
+    use crate::ecs::{ReparkSuppressed, Unmanaged, VerifyWindowPosition};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_millis(500));
+
+    let entity_0 = find_window_entity(0, harness.world());
+    harness.world().entity_mut(entity_0).insert((
+        VerifyWindowPosition::after_slide(),
+        ReparkSuppressed(Origin::new(100, 50)),
+    ));
+    harness
+        .world()
+        .entity_mut(entity_0)
+        .insert(Unmanaged::Floating);
+    harness.advance(Duration::from_millis(200));
+
+    assert!(
+        harness
+            .world()
+            .get::<VerifyWindowPosition>(entity_0)
+            .is_none(),
+        "floating a window must clear any in-flight VerifyWindowPosition"
+    );
+    assert!(
+        harness.world().get::<ReparkSuppressed>(entity_0).is_none(),
+        "floating a window must clear any ReparkSuppressed marker"
+    );
+}
+
+#[test]
+fn test_parked_window_rightward_and_downward_escapes_are_reparked() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+
+    let parked_origin = harness.mock_state.create_window(0).frame().min;
+
+    // Escape right onto an adjacent display via WindowMoved.
+    harness
+        .mock_state
+        .os_move_window(0, Origin::new(parked_origin.x + 200, parked_origin.y));
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(
+        harness.mock_state.create_window(0).frame().min,
+        parked_origin,
+        "parked window pushed right onto a neighboring display must be re-parked"
+    );
+
+    // Escape down onto a display below via WindowMoved.
+    harness
+        .mock_state
+        .os_move_window(0, Origin::new(parked_origin.x, parked_origin.y + 200));
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(
+        harness.mock_state.create_window(0).frame().min,
+        parked_origin,
+        "parked window pushed down onto a lower display must be re-parked"
+    );
+
+    // Silent rightward escape while locked (stale cache) must also be caught
+    // by post-unlock verification.
+    let escaped_right = Origin::new(parked_origin.x + 200, parked_origin.y);
+    harness.mock_state.update_window(0, |window| {
+        window.cached_origin = Some(parked_origin);
+        let size = window.frame.size();
+        window.frame = IRect::from_corners(escaped_right, escaped_right + size);
+    });
+    harness.world().write_message(Event::ScreenUnlocked);
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(
+        harness.mock_state.create_window(0).frame().min,
+        parked_origin,
+        "unlock verification must re-park a window pushed right onto an adjacent display"
     );
 }

@@ -379,7 +379,6 @@ pub fn register_systems(app: &mut bevy::app::App) {
         )
             .in_set(UpdateSet::Housekeeping),
     );
-    app.init_resource::<systems::EscapedParkedWindows>();
     app.add_systems(
         PostUpdate,
         (
@@ -816,6 +815,15 @@ impl VerifyWindowPosition {
         self.remaining == 0
     }
 }
+
+/// Remembers an escaped origin where bounded re-park verification gave up
+/// without moving the window back (e.g. an app refusing AX position writes),
+/// so repeated `WindowMoved` echoes at that same coordinate do not restart
+/// verification in a loop. Cleared on convergence, display refresh, un-parking,
+/// or when the window becomes unmanaged, and automatically cleaned up when the
+/// entity is despawned.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReparkSuppressed(pub Origin);
 
 /// Marker attached to windows after a display change so [`focus::fix_window_size_on_focus`]
 /// re-reads their OS frame once when focused instead of polling AX on every focus change.

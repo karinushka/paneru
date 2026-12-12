@@ -33,8 +33,8 @@ use crate::ecs::state::PaneruState;
 use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
     ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, Initializing, LayoutPosition,
-    Position, RepositionMarker, ResizeAnchor, ResizeMarker, RestoreWindowState, Scrolling,
-    SendMessageTrigger, SpawnCommandsExt, VerifyFocus, VerifyWindowPosition, WidthRatio,
+    Position, ReparkSuppressed, RepositionMarker, ResizeAnchor, ResizeMarker, RestoreWindowState,
+    Scrolling, SendMessageTrigger, SpawnCommandsExt, VerifyFocus, VerifyWindowPosition, WidthRatio,
     WindowProperties,
 };
 use crate::events::{DestroySource, Event};
@@ -771,6 +771,41 @@ pub(super) fn dispatch_application_messages(
     }
 }
 
+fn clamp_origin_to_bounds(origin: IRect, size: Size, bounds: IRect) -> IRect {
+    let max = (bounds.max - size).max(bounds.min);
+    let min = origin.min.clamp(bounds.min, max);
+    IRect::from_corners(min, min + size)
+}
+
+fn offset_frame_within_bounds(frame: IRect, bounds: IRect, offset: i32) -> IRect {
+    let candidates = [
+        (offset, offset),
+        (offset, -offset),
+        (-offset, offset),
+        (-offset, -offset),
+        (offset, 0),
+        (-offset, 0),
+        (0, offset),
+        (0, -offset),
+    ];
+
+    for (dx, dy) in candidates {
+        let moved = IRect::from_corners(
+            Origin::new(frame.min.x + dx, frame.min.y + dy),
+            Origin::new(frame.max.x + dx, frame.max.y + dy),
+        );
+        if moved.min.x >= bounds.min.x
+            && moved.max.x <= bounds.max.x
+            && moved.min.y >= bounds.min.y
+            && moved.max.y <= bounds.max.y
+        {
+            return moved;
+        }
+    }
+
+    frame
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_unmanaged_trigger(
     trigger: On<Add<Unmanaged>>,
@@ -787,47 +822,15 @@ pub(super) fn window_unmanaged_trigger(
     const UNMANAGED_MAX_SCREEN_RATIO_DEN: i32 = 5;
     const UNMANAGED_POP_OFFSET: i32 = 32;
 
-    fn clamp_origin_to_bounds(origin: IRect, size: Size, bounds: IRect) -> IRect {
-        let max = (bounds.max - size).max(bounds.min);
-        let min = origin.min.clamp(bounds.min, max);
-        IRect::from_corners(min, min + size)
-    }
-
-    fn offset_frame_within_bounds(frame: IRect, bounds: IRect, offset: i32) -> IRect {
-        let candidates = [
-            (offset, offset),
-            (offset, -offset),
-            (-offset, offset),
-            (-offset, -offset),
-            (offset, 0),
-            (-offset, 0),
-            (0, offset),
-            (0, -offset),
-        ];
-
-        for (dx, dy) in candidates {
-            let moved = IRect::from_corners(
-                Origin::new(frame.min.x + dx, frame.min.y + dy),
-                Origin::new(frame.max.x + dx, frame.max.y + dy),
-            );
-            if moved.min.x >= bounds.min.x
-                && moved.max.x <= bounds.max.x
-                && moved.min.y >= bounds.min.y
-                && moved.max.y <= bounds.max.y
-            {
-                return moved;
-            }
-        }
-
-        frame
-    }
-
     let entity = trigger.event().entity;
     let Some((_, _, Some(Unmanaged::Floating))) = ctx.windows.get_managed(entity) else {
         return;
     };
 
     debug!("Entity {entity} is floating.");
+    if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+        entity_commands.try_remove::<(VerifyWindowPosition, ReparkSuppressed)>();
+    }
 
     // A window on a virtual row that isn't on screen is off-screen by design;
     // popping it onto the active display would paint it over the row the user
@@ -939,7 +942,7 @@ pub(super) fn window_minimized_trigger(
         let display_bounds = active_display.bounds();
         let opener = openers.get(entity).ok().map(|opened| opened.0);
         if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
-            entity_commands.try_remove::<OpenedFrom>();
+            entity_commands.try_remove::<(OpenedFrom, VerifyWindowPosition, ReparkSuppressed)>();
         }
 
         let focused = (!global_state.initializing())
@@ -1104,7 +1107,8 @@ pub(super) fn window_managed_trigger(
     if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
         entity_commands
             .try_remove::<PreviousManagedStrip>()
-            .try_remove::<FloatsWhenRestored>();
+            .try_remove::<FloatsWhenRestored>()
+            .try_remove::<ReparkSuppressed>();
     }
 
     if let Some((strip_entity, false)) = landed_in {

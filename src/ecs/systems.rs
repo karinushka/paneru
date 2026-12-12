@@ -4,7 +4,6 @@ use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::query::{Added, Changed, Has, Or, With, Without};
-use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{
     Commands, Local, NonSend, NonSendMut, Populated, Query, Res, ResMut, Single,
 };
@@ -20,8 +19,8 @@ use std::time::{Duration, Instant};
 use tracing::{Level, debug, error, info, instrument, trace, warn};
 
 use super::{
-    ActiveDisplayMarker, BProcess, ExistingMarker, FreshMarker, RepositionMarker, ResizeMarker,
-    RetryFrontSwitch, SpawnWindowTrigger, Timeout, VerifyWindowPosition,
+    ActiveDisplayMarker, BProcess, ExistingMarker, FreshMarker, ReparkSuppressed, RepositionMarker,
+    ResizeMarker, RetryFrontSwitch, SpawnWindowTrigger, Timeout, VerifyWindowPosition,
 };
 
 use crate::commands::Command;
@@ -107,6 +106,7 @@ type MovableWindows<'w, 's> = Query<
         Has<RepositionMarker>,
         Has<VerifyWindowPosition>,
         Has<ParkedTabMarker>,
+        Option<&'static ReparkSuppressed>,
     ),
     Without<LayoutStrip>,
 >;
@@ -1106,28 +1106,40 @@ pub(crate) fn window_resized_update_frame(
 }
 
 /// Normal macOS titlebar clamping shifts a parked window upward by ~22-50 px
-/// while keeping it tucked at the display edge. Anything pushed left into the
-/// display or pulled much higher up is an escape back onto the visible screen.
+/// while keeping it tucked at the display edge. Anything pushed horizontally
+/// off its parked x (left into the display or right onto a neighboring display)
+/// or shifted outside the vertical titlebar-clamp window is an escape.
 const PARKED_VERTICAL_CLAMP_TOLERANCE: i32 = 120;
 
 /// Reports whether a parked window (on a hidden virtual strip or as an
-/// inactive tab) was pulled onto the visible screen rather than merely
-/// clamped vertically at the parked corner for its titlebar.
+/// inactive tab) left its parked slot rather than merely being clamped
+/// vertically upward for its titlebar.
 pub(crate) fn parked_window_escaped(
     is_parked_strip: bool,
     target: Origin,
     observed: Origin,
 ) -> bool {
-    observed.x < target.x
-        || (is_parked_strip && observed.y < target.y - PARKED_VERTICAL_CLAMP_TOLERANCE)
+    observed.x != target.x
+        || (is_parked_strip
+            && (observed.y < target.y - PARKED_VERTICAL_CLAMP_TOLERANCE || observed.y > target.y))
 }
 
-/// Where a parked window was last seen escaped, so that a repeat of the same
-/// move event does not restart a verification that has already run out of
-/// retries. Cleared when a re-park is confirmed, so a window that escapes to
-/// the same spot again is parked again.
-#[derive(Resource, Default)]
-pub(crate) struct EscapedParkedWindows(EntityHashMap<Origin>);
+/// Reports whether a window's live OS origin matches its ECS `Position` closely
+/// enough for [`verify_window_position`] to stop retrying. Parked windows allow
+/// macOS's upward titlebar clamping so already-parked windows converge on the
+/// first check instead of burning retries.
+fn position_converged(
+    strip_parked: bool,
+    parked_tab: bool,
+    target: Origin,
+    observed: Origin,
+) -> bool {
+    if strip_parked || parked_tab {
+        !parked_window_escaped(strip_parked, target, observed)
+    } else {
+        observed == target
+    }
+}
 
 #[instrument(level = Level::TRACE, skip_all)]
 pub(crate) fn window_moved_update_frame(
@@ -1138,12 +1150,8 @@ pub(crate) fn window_moved_update_frame(
         Has<crate::ecs::workspace::PreviousStripPosition>,
         Has<RepositionMarker>,
     )>,
-    mut escaped: ResMut<EscapedParkedWindows>,
     mut commands: Commands,
 ) {
-    if !escaped.0.is_empty() {
-        escaped.0.retain(|entity, _| windows.contains(*entity));
-    }
     let mut seen: Vec<WinID> = Vec::new();
     for event in messages.read() {
         let Event::WindowMoved { window_id } = event else {
@@ -1164,6 +1172,7 @@ pub(crate) fn window_moved_update_frame(
             repositioning,
             verifying,
             parked_tab,
+            suppressed,
         )) = windows
             .iter_mut()
             .find(|(_, window, ..)| window.id() == *window_id)
@@ -1197,23 +1206,30 @@ pub(crate) fn window_moved_update_frame(
         // is nobody's to park.
         if (strip_parked || parked_tab) && unmanaged.is_none() {
             if parked_window_escaped(strip_parked, position.0, new_frame.min) {
-                if escaped.0.get(&entity) != Some(&new_frame.min) {
-                    escaped.0.insert(entity, new_frame.min);
+                if suppressed.is_none_or(|suppressed| suppressed.0 != new_frame.min) {
                     info!(
                         "parked window {window_id} escaped to {}, re-parking to {}",
                         new_frame.min, position.0,
                     );
                     if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                        entity_commands.try_insert(VerifyWindowPosition::default());
+                        entity_commands
+                            .try_remove::<ReparkSuppressed>()
+                            .try_insert(VerifyWindowPosition::default());
                     }
                 }
-            } else {
-                escaped.0.remove(&entity);
+            } else if suppressed.is_some()
+                && let Ok(mut entity_commands) = commands.get_entity(entity)
+            {
+                entity_commands.try_remove::<ReparkSuppressed>();
             }
             continue;
         }
 
-        escaped.0.remove(&entity);
+        if suppressed.is_some()
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_remove::<ReparkSuppressed>();
+        }
         let old_frame = IRect::from_corners(position.0, position.0 + bounds.0);
         if old_frame.min != new_frame.min {
             position.0 = new_frame.min;
@@ -1637,28 +1653,35 @@ type VerifiableWindows<'w, 's> = Populated<
     (Without<RepositionMarker>, Without<Unmanaged>),
 >;
 
+enum VerifyOutcome {
+    Done,
+    Suppressed(Origin),
+}
+
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn verify_window_position(
     mut windows: VerifiableWindows,
     drag: Res<crate::ecs::drag::WindowDrag>,
-    scrolling_strips: Query<&LayoutStrip, With<Scrolling>>,
-    hidden_strips: Query<&LayoutStrip, With<crate::ecs::workspace::PreviousStripPosition>>,
-    mut escaped: ResMut<EscapedParkedWindows>,
+    strips: Query<(
+        &LayoutStrip,
+        Has<Scrolling>,
+        Has<crate::ecs::workspace::PreviousStripPosition>,
+    )>,
     mut commands: Commands,
 ) {
-    let scrolling_windows: EntityHashSet = scrolling_strips
-        .iter()
-        .flat_map(LayoutStrip::all_windows)
-        .collect();
-    let parked_strip_windows: EntityHashSet = hidden_strips
-        .iter()
-        .flat_map(LayoutStrip::all_windows)
-        .collect();
-    let done = std::sync::Mutex::new(Vec::new());
-    let confirmed = std::sync::Mutex::new(Vec::new());
-    let mark_done = |entity: Entity| {
-        if let Ok(mut list) = done.lock() {
-            list.push(entity);
+    let mut scrolling_windows = EntityHashSet::default();
+    let mut parked_strip_windows = EntityHashSet::default();
+    for (strip, scrolling, parked) in &strips {
+        if scrolling {
+            scrolling_windows.extend(strip.all_windows());
+        } else if parked {
+            parked_strip_windows.extend(strip.all_windows());
+        }
+    }
+    let outcomes = std::sync::Mutex::new(Vec::new());
+    let record = |entity: Entity, outcome: VerifyOutcome| {
+        if let Ok(mut list) = outcomes.lock() {
+            list.push((entity, outcome));
         }
     };
 
@@ -1671,37 +1694,29 @@ pub(super) fn verify_window_position(
         .for_each(
             |(entity, mut window, position, mut verification, parked_tab)| {
                 if drag.holds(entity) || scrolling_windows.contains(&entity) {
-                    mark_done(entity);
+                    record(entity, VerifyOutcome::Done);
                     return;
                 }
                 if verification.waiting() {
                     return;
                 }
+                let strip_parked = parked_strip_windows.contains(&entity);
                 objc2::rc::autoreleasepool(|_| match window.update_frame() {
                     // A parked window is where it should be unless it escaped: macOS
                     // keeps its title bar on the display, so it never sits exactly
                     // at the parked origin and retrying would only repeat the write.
                     Ok(frame)
-                        if frame.min == position.0
-                            || ((parked_tab || parked_strip_windows.contains(&entity))
-                                && !parked_window_escaped(
-                                    parked_strip_windows.contains(&entity),
-                                    position.0,
-                                    frame.min,
-                                )) =>
+                        if position_converged(strip_parked, parked_tab, position.0, frame.min) =>
                     {
-                        if let Ok(mut list) = confirmed.lock() {
-                            list.push(entity);
-                        }
-                        mark_done(entity);
+                        record(entity, VerifyOutcome::Done);
                     }
                     // An app that cannot answer (frozen, or the window is gone)
                     // costs an AX timeout per read on the main thread: give up
                     // rather than write blindly and read again, the next
                     // reconcile queues a fresh check.
-                    Err(_) => mark_done(entity),
+                    Err(_) => record(entity, VerifyOutcome::Done),
                     Ok(frame) => {
-                        if frame.min.x != position.0.x {
+                        if strip_parked || frame.min.x != position.0.x {
                             info!(
                                 "verify: window {} drifted to {}, restoring to {}",
                                 window.id(),
@@ -1711,20 +1726,29 @@ pub(super) fn verify_window_position(
                         }
                         window.reposition(position.0);
                         if verification.tick() {
-                            mark_done(entity);
+                            let outcome = if strip_parked || parked_tab {
+                                VerifyOutcome::Suppressed(frame.min)
+                            } else {
+                                VerifyOutcome::Done
+                            };
+                            record(entity, outcome);
                         }
                     }
                 });
             },
         );
 
-    // A window back at its target may escape to the same spot again.
-    for entity in confirmed.into_inner().unwrap_or_default() {
-        escaped.0.remove(&entity);
-    }
-    for entity in done.into_inner().unwrap_or_default() {
+    for (entity, outcome) in outcomes.into_inner().unwrap_or_default() {
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_remove::<VerifyWindowPosition>();
+            match outcome {
+                VerifyOutcome::Done => {
+                    entity_commands.try_remove::<ReparkSuppressed>();
+                }
+                VerifyOutcome::Suppressed(origin) => {
+                    entity_commands.try_insert(ReparkSuppressed(origin));
+                }
+            }
         }
     }
 }
@@ -2663,32 +2687,37 @@ mod animation_tests {
 
 #[cfg(test)]
 mod parked_escape_tests {
-    use super::parked_window_escaped;
+    use super::{parked_window_escaped, position_converged};
     use crate::manager::Origin;
 
     #[test]
     fn titlebar_clamp_is_not_treated_as_an_escape() {
         let target = Origin::new(1790, 1159);
-        assert!(!parked_window_escaped(
-            true,
-            target,
-            Origin::new(target.x, target.y - 43),
-        ));
+        let clamped = Origin::new(target.x, target.y - 43);
+        assert!(!parked_window_escaped(true, target, clamped));
+        assert!(position_converged(true, false, target, clamped));
+        assert!(!position_converged(false, false, target, clamped));
     }
 
     #[test]
     fn horizontal_escape_is_detected_for_parked_strip_and_tab() {
         let target = Origin::new(1790, 1159);
-        let escaped = Origin::new(target.x - 500, target.y);
-        assert!(parked_window_escaped(true, target, escaped));
-        assert!(parked_window_escaped(false, target, escaped));
+        let left = Origin::new(target.x - 500, target.y);
+        let right = Origin::new(target.x + 200, target.y);
+        assert!(parked_window_escaped(true, target, left));
+        assert!(parked_window_escaped(false, target, left));
+        assert!(parked_window_escaped(true, target, right));
+        assert!(parked_window_escaped(false, target, right));
     }
 
     #[test]
-    fn large_vertical_escape_is_detected_for_parked_strip_only() {
+    fn vertical_escape_up_or_down_is_detected_for_parked_strip_only() {
         let target = Origin::new(1790, 1159);
-        let escaped = Origin::new(target.x, target.y - 1000);
-        assert!(parked_window_escaped(true, target, escaped));
-        assert!(!parked_window_escaped(false, target, escaped));
+        let up = Origin::new(target.x, target.y - 1000);
+        let down = Origin::new(target.x, target.y + 200);
+        assert!(parked_window_escaped(true, target, up));
+        assert!(!parked_window_escaped(false, target, up));
+        assert!(parked_window_escaped(true, target, down));
+        assert!(!parked_window_escaped(false, target, down));
     }
 }

@@ -34,8 +34,9 @@ use crate::ecs::overview::OverviewInput;
 use crate::ecs::params::{ActiveDisplay, WindowCtx, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, Initializing, ManualStripOffset,
-    NativeFullscreenMarker, PendingDestroyCheck, Position, RaiseWindow, RepositionMarker,
-    Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged,
+    NativeFullscreenMarker, PendingDestroyCheck, Position, RaiseWindow, ReparkSuppressed,
+    RepositionMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt,
+    Timeout, Unmanaged,
 };
 use crate::errors::Result;
 use crate::events::{DestroySource, Event};
@@ -1882,6 +1883,11 @@ pub(crate) fn show_active_workspace(
     if let Some(PreviousStripPosition { origin, focus }) = previous_position {
         if let Ok(mut entity_commands) = commands.get_entity(*activated) {
             entity_commands.try_remove::<PreviousStripPosition>();
+        }
+        for window_entity in strip.all_windows() {
+            if let Ok(mut entity_commands) = commands.get_entity(window_entity) {
+                entity_commands.try_remove::<ReparkSuppressed>();
+            }
         }
 
         // A window of this strip already holding focus is what activated it in

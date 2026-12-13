@@ -39,10 +39,15 @@ impl CommandReader {
     ///
     /// Returns an error if another Paneru daemon already owns the name.
     pub fn start(self) -> Result<()> {
-        let receiver = wire::bind::<Request>(&service_name()).inspect_err(|_| {
-            error!(
-                "can not register a Mach port - maybe another Paneru instance is already running?"
-            );
+        let receiver = wire::bind::<Request>(&service_name()).map_err(|err| {
+            let message = wire::bind_error_message(&err);
+            error!("cannot register Mach service: {message}");
+            match err {
+                wire::Error::Mach(wire::BOOTSTRAP_NOT_PRIVILEGED) => {
+                    crate::errors::Error::PermissionDenied(message)
+                }
+                _ => crate::errors::Error::Generic(message),
+            }
         })?;
 
         thread::spawn(move || {

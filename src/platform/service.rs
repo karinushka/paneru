@@ -88,6 +88,7 @@ impl Service {
                 "existing launch agent detected at `{}`, skipping installation",
                 plist_path.display()
             );
+            self.warn_if_stale_plist();
             return Ok(());
         }
 
@@ -144,7 +145,9 @@ impl Service {
     ///
     /// `Ok(())` if the service starts successfully, otherwise `Err(Error)` from `launchctl`.
     pub fn start(&self) -> Result<()> {
-        if !self.is_installed() {
+        if self.is_installed() {
+            self.warn_if_stale_plist();
+        } else {
             self.install()?;
         }
         info!("starting service...");
@@ -154,6 +157,20 @@ impl Service {
         }
         info!("service started");
         Ok(())
+    }
+
+    fn warn_if_stale_plist(&self) {
+        let plist_path = self.plist_path();
+        let Ok(contents) = fs::read_to_string(plist_path) else {
+            return;
+        };
+        if !plist_has_mach_service(&contents, &self.raw.name) {
+            warn!(
+                "launch agent plist at `{}` is missing MachServices for `{}` (pre-0.6 plist?); run `paneru reinstall` to update it",
+                plist_path.display(),
+                self.raw.name,
+            );
+        }
     }
 
     fn create_log_files(&self) -> Result<()> {
@@ -245,6 +262,20 @@ impl Service {
             rust_log = rust_log,
         )
     }
+}
+
+/// Reports whether an installed launchd plist declares `MachServices` for `name`.
+fn plist_has_mach_service(plist: &str, name: &str) -> bool {
+    let Some((_, after_key)) = plist.split_once("<key>MachServices</key>") else {
+        return false;
+    };
+    let Some((_, dict_body)) = after_key.split_once("<dict>") else {
+        return false;
+    };
+    let Some((dict_body, _)) = dict_body.split_once("</dict>") else {
+        return false;
+    };
+    dict_body.contains(&format!("<key>{name}</key>"))
 }
 
 fn start_commands(service: &launchctl::Service, bootstrapped: bool) -> Vec<Vec<&str>> {
@@ -339,7 +370,7 @@ mod tests {
         }
     }
 
-    use super::start_commands;
+    use super::{plist_has_mach_service, start_commands};
 
     fn service() -> launchctl::Service {
         launchctl::Service::builder()
@@ -370,5 +401,34 @@ mod tests {
                 ]
             ]
         );
+    }
+
+    #[test]
+    fn plist_mach_service_detection_handles_current_and_pre_0_6_plists() {
+        let current = format!(
+            include_str!("../../assets/launchd.plist"),
+            name = "com.github.karinushka.paneru",
+            bin_path = "/opt/homebrew/bin/paneru",
+            out_log_path = "/tmp/paneru.out.log",
+            error_log_path = "/tmp/paneru.err.log",
+            xdg_config_home = "/Users/test/.config",
+            rust_log = "info",
+        );
+        assert!(plist_has_mach_service(
+            &current,
+            "com.github.karinushka.paneru"
+        ));
+        assert!(!plist_has_mach_service(&current, "com.example.other"));
+
+        let legacy = r"
+            <plist><dict>
+                <key>Label</key><string>com.github.karinushka.paneru</string>
+                <key>Program</key><string>/opt/homebrew/bin/paneru</string>
+            </dict></plist>
+        ";
+        assert!(!plist_has_mach_service(
+            legacy,
+            "com.github.karinushka.paneru"
+        ));
     }
 }

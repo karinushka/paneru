@@ -58,6 +58,42 @@ pub type Reply = async_mach_ports::Reply<MessagePack>;
 /// A lasting channel to a client that asked for events.
 pub type Subscriber = async_mach_ports::Subscriber<MessagePack>;
 
+/// `BOOTSTRAP_NOT_PRIVILEGED` from `<servers/bootstrap.h>`.
+///
+/// `async_mach_ports` does not name this status, so it surfaces as
+/// `Error::Mach(1100)` (`0x0000044c`).
+pub const BOOTSTRAP_NOT_PRIVILEGED: i32 = 1100;
+
+/// Formats a client connection error into an actionable message.
+#[must_use]
+pub fn connect_error_message(err: &Error) -> String {
+    match err {
+        Error::NotRunning => "paneru is not running".to_string(),
+        Error::Mach(BOOTSTRAP_NOT_PRIVILEGED) => format!(
+            "Mach service lookup denied ({err}: BOOTSTRAP_NOT_PRIVILEGED). \
+             The calling process may be sandboxed or in a different launchd session, \
+             or the launch agent plist may be outdated (try `paneru reinstall`)."
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// Formats a daemon bind error into an actionable message.
+#[must_use]
+pub fn bind_error_message(err: &Error) -> String {
+    match err {
+        Error::AlreadyRunning => {
+            "another Paneru instance already owns the Mach service".to_string()
+        }
+        Error::Mach(BOOTSTRAP_NOT_PRIVILEGED) => format!(
+            "Mach service registration denied ({err}: BOOTSTRAP_NOT_PRIVILEGED). \
+             Another Paneru instance may already own the service, or the launch agent \
+             plist may be missing MachServices (try `paneru reinstall`)."
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// Connects to a service as a client.
 ///
 /// # Errors
@@ -312,5 +348,26 @@ mod tests {
             "a query request took {} bytes",
             bytes.len()
         );
+    }
+
+    #[test]
+    fn bootstrap_not_privileged_messages_explain_the_error() {
+        let err = Error::Mach(BOOTSTRAP_NOT_PRIVILEGED);
+
+        let client = connect_error_message(&err);
+        assert!(client.contains("0x0000044c"), "{client}");
+        assert!(client.contains("BOOTSTRAP_NOT_PRIVILEGED"), "{client}");
+        assert!(client.contains("paneru reinstall"), "{client}");
+
+        let daemon = bind_error_message(&err);
+        assert!(daemon.contains("0x0000044c"), "{daemon}");
+        assert!(daemon.contains("BOOTSTRAP_NOT_PRIVILEGED"), "{daemon}");
+        assert!(daemon.contains("MachServices"), "{daemon}");
+
+        assert_eq!(
+            connect_error_message(&Error::NotRunning),
+            "paneru is not running"
+        );
+        assert!(bind_error_message(&Error::AlreadyRunning).contains("already owns"));
     }
 }

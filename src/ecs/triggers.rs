@@ -1429,7 +1429,11 @@ pub(super) fn spawn_window_trigger(
         }));
     }
 
-    if initializing.is_none() && restore.is_some() {
+    if initializing.is_none()
+        && restore
+            .as_deref()
+            .is_some_and(crate::ecs::restore::SessionRestore::has_pending_windows)
+    {
         commands.trigger(RestoreWindowState);
     }
 }
@@ -1605,6 +1609,7 @@ pub(super) fn apply_window_positions(
         };
 
         if crate::ecs::restore::matches_startup_restore_state(
+            entity,
             window,
             app,
             restore.as_deref(),

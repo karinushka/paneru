@@ -1459,6 +1459,314 @@ fn saved_window(window_id: i32) -> SavedWindow {
 }
 
 #[test]
+fn test_new_window_during_grace_does_not_clobber_user_workspace_switch() {
+    let mut state = state_with_strips(vec![
+        SavedStrip {
+            virtual_index: 0,
+            columns: vec![SavedColumn::Single(saved_window(0))],
+        },
+        SavedStrip {
+            virtual_index: 1,
+            columns: vec![SavedColumn::Single(saved_window(1))],
+        },
+    ]);
+    state.workspaces[0].active_virtual_index = Some(1);
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 1 },
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(0)),
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+    ];
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.world().insert_resource(state);
+
+    harness
+        .on_iteration(1, |world, _state| {
+            assert!(world.contains_resource::<crate::ecs::restore::SessionRestore>());
+            let mut query = world.query::<(&LayoutStrip, Has<crate::ecs::ActiveWorkspaceMarker>)>();
+            let active_idx = query
+                .iter(world)
+                .find_map(|(strip, active)| {
+                    (strip.id() == TEST_WORKSPACE_ID && active).then_some(strip.virtual_index)
+                })
+                .expect("active strip should exist");
+            assert_eq!(active_idx, 0, "user switched to row 0 during grace");
+        })
+        .on_iteration(2, |world, state| {
+            assert!(world.contains_resource::<crate::ecs::restore::SessionRestore>());
+            let origin = Origin::new(0, 0);
+            let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+            let window = state.spawn_window(
+                TEST_PROCESS_ID,
+                TEST_WORKSPACE_ID,
+                2,
+                IRect::from_corners(origin, origin + size),
+            );
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(3, |world, _state| {
+            let win0 = find_window_entity(0, world);
+            let win1 = find_window_entity(1, world);
+            let win2 = find_window_entity(2, world);
+            let mut query = world.query::<(&LayoutStrip, Has<crate::ecs::ActiveWorkspaceMarker>)>();
+            let strips = query
+                .iter(world)
+                .filter(|(strip, _)| strip.id() == TEST_WORKSPACE_ID)
+                .collect::<Vec<_>>();
+
+            let active = strips
+                .iter()
+                .filter(|(_, active)| *active)
+                .collect::<Vec<_>>();
+            assert_eq!(active.len(), 1);
+            assert_eq!(
+                active[0].0.virtual_index, 0,
+                "spawning a new window during grace must not yank focus back to saved row 1"
+            );
+            assert!(
+                active[0].0.contains(win0) && active[0].0.contains(win2),
+                "new window should land on the user's active row 0 alongside window 0"
+            );
+            assert!(
+                strips.iter().any(|(strip, active)| strip.virtual_index == 1
+                    && !*active
+                    && strip.contains(win1)),
+                "window 1 should remain on parked row 1"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_late_window_during_grace_keeps_user_moves_and_active_row() {
+    let mut state = state_with_strips(vec![
+        SavedStrip {
+            virtual_index: 0,
+            columns: vec![SavedColumn::Single(saved_window(0))],
+        },
+        SavedStrip {
+            virtual_index: 2,
+            columns: vec![SavedColumn::Single(saved_window(99))],
+        },
+    ]);
+    state.workspaces[0].active_virtual_index = Some(2);
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(
+                1,
+                crate::commands::MoveFocus::Follow,
+            )),
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+    ];
+
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.world().insert_resource(state);
+
+    harness
+        .on_iteration(1, |world, _state| {
+            assert!(world.contains_resource::<crate::ecs::restore::SessionRestore>());
+            let win0 = find_window_entity(0, world);
+            let mut query = world.query::<(&LayoutStrip, Has<crate::ecs::ActiveWorkspaceMarker>)>();
+            let active = query
+                .iter(world)
+                .find(|(strip, active)| strip.id() == TEST_WORKSPACE_ID && *active)
+                .expect("active strip should exist");
+            assert_eq!(active.0.virtual_index, 1);
+            assert!(active.0.contains(win0));
+        })
+        .on_iteration(2, |world, state| {
+            assert!(world.contains_resource::<crate::ecs::restore::SessionRestore>());
+            let origin = Origin::new(0, 0);
+            let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+            let window = state.spawn_window(
+                TEST_PROCESS_ID,
+                TEST_WORKSPACE_ID,
+                99,
+                IRect::from_corners(origin, origin + size),
+            );
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(3, |world, _state| {
+            let win0 = find_window_entity(0, world);
+            let win99 = find_window_entity(99, world);
+            let mut query = world.query::<(&LayoutStrip, Has<crate::ecs::ActiveWorkspaceMarker>)>();
+            let strips = query
+                .iter(world)
+                .filter(|(strip, _)| strip.id() == TEST_WORKSPACE_ID)
+                .collect::<Vec<_>>();
+
+            let active = strips
+                .iter()
+                .filter(|(_, active)| *active)
+                .collect::<Vec<_>>();
+            assert_eq!(active.len(), 1);
+            assert_eq!(
+                active[0].0.virtual_index, 1,
+                "late restored window must not steal focus from the user's active row"
+            );
+            assert!(
+                active[0].0.contains(win0),
+                "already-restored window 0 must stay on row 1 where the user moved it"
+            );
+            assert!(
+                strips.iter().any(|(strip, active)| strip.virtual_index == 2
+                    && !*active
+                    && strip.contains(win99)),
+                "late window 99 should restore onto parked saved row 2"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_late_window_respects_user_switch_after_empty_initial_restore() {
+    let mut state = state_with_strips(vec![SavedStrip {
+        virtual_index: 2,
+        columns: vec![SavedColumn::Single(saved_window(99))],
+    }]);
+    state.workspaces[0].active_virtual_index = Some(2);
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 100 },
+        Event::Command {
+            command: Command::Window(Operation::VirtualAdd),
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+    ];
+
+    let mut harness = TestHarness::new();
+    harness.world().insert_resource(state);
+
+    harness
+        .on_iteration(1, |world, _state| {
+            assert!(world.contains_resource::<crate::ecs::restore::SessionRestore>());
+            let mut query = world.query::<(&LayoutStrip, Has<crate::ecs::ActiveWorkspaceMarker>)>();
+            let active_idx = query
+                .iter(world)
+                .find_map(|(strip, active)| {
+                    (strip.id() == TEST_WORKSPACE_ID && active).then_some(strip.virtual_index)
+                })
+                .expect("active strip should exist");
+            assert_eq!(active_idx, 1, "user switched to newly created row 1");
+        })
+        .on_iteration(2, |world, state| {
+            let origin = Origin::new(0, 0);
+            let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+            let window = state.spawn_window(
+                TEST_PROCESS_ID,
+                TEST_WORKSPACE_ID,
+                99,
+                IRect::from_corners(origin, origin + size),
+            );
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(3, |world, _state| {
+            let win99 = find_window_entity(99, world);
+            let mut query = world.query::<(&LayoutStrip, Has<crate::ecs::ActiveWorkspaceMarker>)>();
+            let strips = query
+                .iter(world)
+                .filter(|(strip, _)| strip.id() == TEST_WORKSPACE_ID)
+                .collect::<Vec<_>>();
+
+            let active = strips
+                .iter()
+                .filter(|(_, active)| *active)
+                .collect::<Vec<_>>();
+            assert_eq!(active.len(), 1);
+            assert_eq!(
+                active[0].0.virtual_index, 1,
+                "late restored window must not steal focus after user navigated during grace"
+            );
+            assert!(
+                strips.iter().any(|(strip, active)| strip.virtual_index == 2
+                    && !*active
+                    && strip.contains(win99)),
+                "late window 99 should land on parked saved row 2"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_late_window_merges_into_existing_row_without_inheriting_floating_rule() {
+    let mut params = WindowParams::new(".*", Some("test".to_string()));
+    params.floating = Some(true);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+
+    let state = state_with_strips(vec![SavedStrip {
+        virtual_index: 0,
+        columns: vec![
+            SavedColumn::Single(saved_window(0)),
+            SavedColumn::Single(saved_window(99)),
+        ],
+    }]);
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+    ];
+
+    let mut harness = TestHarness::new().with_config(config).with_windows(1);
+    harness.world().insert_resource(state);
+
+    harness
+        .on_iteration(1, |world, state| {
+            assert!(world.contains_resource::<crate::ecs::restore::SessionRestore>());
+            let origin = Origin::new(0, 0);
+            let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+            let window = state.spawn_window(
+                TEST_PROCESS_ID,
+                TEST_WORKSPACE_ID,
+                99,
+                IRect::from_corners(origin, origin + size),
+            );
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(2, |world, _state| {
+            let win0 = find_window_entity(0, world);
+            let win99 = find_window_entity(99, world);
+            assert!(
+                world.entity(win99).get::<Unmanaged>().is_none(),
+                "late restored window must not inherit floating config after pruning its key"
+            );
+            let mut query = world.query::<(&LayoutStrip, Has<crate::ecs::ActiveWorkspaceMarker>)>();
+            let active = query
+                .iter(world)
+                .find(|(strip, active)| strip.id() == TEST_WORKSPACE_ID && *active)
+                .expect("active strip should exist");
+            assert_eq!(active.0.virtual_index, 0);
+            assert!(active.0.contains(win0) && active.0.contains(win99));
+        })
+        .run(commands);
+}
+
+#[test]
 fn test_startup_waits_for_the_screen_to_be_unlocked() {
     let (_sender, receiver) = crate::events::EventSender::new();
     let polls = std::cell::Cell::new(0);

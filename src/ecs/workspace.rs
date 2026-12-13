@@ -109,6 +109,14 @@ type PopupStrips<'w, 's> = Query<
     ),
 >;
 
+/// Non-restore workspace activations observed during a `SessionRestore` grace window.
+type UserActivatedStrips<'w, 's> = Populated<
+    'w,
+    's,
+    (Entity, &'static LayoutStrip),
+    (Added<ActiveWorkspaceMarker>, Without<RestoredActivation>),
+>;
+
 /// Strips whose layout changed this tick, along with whether they are shown.
 type ChangedStrips<'w, 's> = Populated<
     'w,
@@ -182,7 +190,12 @@ impl Plugin for WorkspaceEventsPlugin {
         );
         app.add_systems(
             Update,
-            show_active_workspace.in_set(super::UpdateSet::Workspace),
+            (
+                show_active_workspace,
+                record_user_workspace_activation
+                    .run_if(resource_exists::<super::restore::SessionRestore>),
+            )
+                .in_set(super::UpdateSet::Workspace),
         );
         app.add_systems(
             PostUpdate,
@@ -1812,6 +1825,22 @@ fn column_closest_to_center(
         })
         .min_by_key(|(_, distance)| *distance)
         .map(|(candidate, _)| candidate)
+}
+
+fn record_user_workspace_activation(
+    activated: UserActivatedStrips,
+    strips: Query<(Entity, &LayoutStrip)>,
+    mut session: ResMut<super::restore::SessionRestore>,
+) {
+    for (entity, strip) in &activated {
+        let workspace_id = strip.id();
+        if strips
+            .iter()
+            .any(|(other, other_strip)| other != entity && other_strip.id() == workspace_id)
+        {
+            session.mark_workspace_activated(workspace_id);
+        }
+    }
 }
 
 #[instrument(level = Level::DEBUG, skip_all)]

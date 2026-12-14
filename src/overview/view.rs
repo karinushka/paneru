@@ -518,27 +518,7 @@ impl OverviewManager {
             );
             panel.window.setAlphaValue(0.0);
             panel.window.orderFrontRegardless();
-            if !self.previews {
-                // Without the permission the wallpaper window can't be
-                // captured (nor even found: window names are hidden), but
-                // the desktop picture file can be read.
-                if let Some(path) = desktop_picture(self.mtm, scene.display_id) {
-                    let shot = Shot::File {
-                        path: path.clone(),
-                        blur: None,
-                    };
-                    let key = format!("desktop picture {path}");
-                    let index = self.target(screen.wallpaper, false, false, false, None, &key);
-                    jobs.push((Rank::Screen, index, shot));
-                    let shot = Shot::File {
-                        blur: Some((b.w, BACKDROP_BLUR)),
-                        path,
-                    };
-                    let key = format!("{key} blurred");
-                    let index = self.target(screen.backdrop, false, false, false, None, &key);
-                    jobs.push((Rank::Backdrop, index, shot));
-                }
-            } else if let Some((id, _)) = wallpaper {
+            if let Some((id, _)) = wallpaper.filter(|_| self.previews) {
                 let shot = Shot::Window {
                     id: *id,
                     best: true,
@@ -553,6 +533,23 @@ impl OverviewManager {
                 };
                 let key = format!("wallpaper {id} blurred");
                 let index = self.target(screen.backdrop, false, true, false, None, &key);
+                jobs.push((Rank::Backdrop, index, shot));
+            } else if let Some(path) = desktop_picture(self.mtm, scene.display_id) {
+                // Without the permission (or if no Wallpaper-* window was matched),
+                // read the desktop picture file instead of leaving the backdrop blank.
+                let shot = Shot::File {
+                    path: path.clone(),
+                    blur: None,
+                };
+                let key = format!("desktop picture {path}");
+                let index = self.target(screen.wallpaper, false, false, false, None, &key);
+                jobs.push((Rank::Screen, index, shot));
+                let shot = Shot::File {
+                    blur: Some((b.w, BACKDROP_BLUR)),
+                    path,
+                };
+                let key = format!("{key} blurred");
+                let index = self.target(screen.backdrop, false, false, false, None, &key);
                 jobs.push((Rank::Backdrop, index, shot));
             }
             if let Some((_, rect)) = menubar.filter(|_| self.previews) {

@@ -1005,9 +1005,8 @@ fn apply_retile_defaults(
     // Re-managing an existing window (e.g. after un-floating it) retains
     // its width under the dynamic rule. Fixed rules keep their old behavior.
     if let Some(width_ratio) = properties.fixed_width_ratio() {
-        let (_, pad_right, _, pad_left) = ctx.config.edge_padding();
-        let padded_width = display_bounds.width() - pad_left - pad_right;
-        let width = round_px(f64::from(padded_width) * width_ratio);
+        // `display_bounds` is the display's viewport, padding already out.
+        let width = round_px(f64::from(display_bounds.width()) * width_ratio);
         let height = display_bounds.height();
         ctx.commands.resize_entity(entity, Size::new(width, height));
     }
@@ -1463,7 +1462,19 @@ pub(super) fn apply_window_defaults(
     config: Res<Config>,
     initializing: Option<Res<Initializing>>,
 ) {
-    let focused_ratio = windows.p1().single().ok().map(|ratio| ratio.0);
+    // A window's WidthRatio is of the display's raw width; a rule's width, and
+    // what the focused window leaves of it, is of the padded viewport.
+    let (raw, padded) = (
+        f64::from(active_display.bounds().width()),
+        f64::from(active_display.actual_bounds(&config).width()),
+    );
+    let focused_ratio = windows.p1().single().ok().map(|ratio| {
+        if padded > 0.0 {
+            ratio.0 * raw / padded
+        } else {
+            ratio.0
+        }
+    });
     for (ref mut window, mut position, mut bounds, mut width_ratio, child) in windows.p0() {
         let Ok((_, app)) = apps.get(child.parent()) else {
             continue;
@@ -1498,11 +1509,11 @@ pub(super) fn apply_window_defaults(
         width_ratio.0 = f64::from(frame.width()) / display_width;
 
         // Apply configured width AFTER update_frame so it isn't overwritten.
-        // WidthRatio and commit_window_size use the display's raw bounds.
+        // A rule's width is of the padded viewport, as a preset's is.
         // Safe during init: this only resizes, it doesn't reposition, so a
         // window on an inactive display stays put.
         if let Some(width) = properties.width_ratio(focused_ratio) {
-            let new_width = round_px(display_width * width);
+            let new_width = round_px(padded * width);
             let height = window.frame().height();
             window.resize(Size::new(new_width, height));
             // `WindowOS::resize` already reads back the post-clamp AX frame

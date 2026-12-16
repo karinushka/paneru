@@ -42,6 +42,40 @@ fn new_window_starts_at_complement_of_focused_width() {
         ]);
 }
 
+/// What the focused window leaves is of the padded viewport, so the two fill it.
+#[test]
+fn new_window_starts_at_complement_of_focused_width_with_padding() {
+    let mut params = WindowParams::new(".*", None);
+    params.width = Some(InitialWindowWidth::Mode(
+        InitialWindowWidthMode::ComplementFocused,
+    ));
+    let options = MainOptions {
+        padding_left: Some(25),
+        padding_right: Some(25),
+        ..MainOptions::default()
+    };
+    let config: Config = (options, vec![params]).into();
+
+    TestHarness::new()
+        .with_windows(1)
+        .with_focused_window(0)
+        .on_iteration(0, move |world, state| {
+            world.insert_resource(config.clone());
+            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(1, |world, _state| {
+            assert_window_size!(world, 1, TEST_DISPLAY_WIDTH - 50 - TEST_WINDOW_WIDTH, 748);
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ]);
+}
+
 #[test]
 fn new_window_starts_full_width_after_full_width_focus() {
     let mut fixed = WindowParams::new(".*", None);
@@ -76,8 +110,80 @@ fn new_window_starts_full_width_after_full_width_focus() {
         ]);
 }
 
+/// Edge padding doesn't make a full-width focused window count as narrower,
+/// which would leave the new one the padding's width.
 #[test]
-fn configured_width_uses_raw_display_bounds_with_edge_padding() {
+fn new_window_starts_full_width_after_full_width_focus_with_padding() {
+    let mut params = WindowParams::new(".*", None);
+    params.width = Some(InitialWindowWidth::Mode(
+        InitialWindowWidthMode::ComplementFocused,
+    ));
+    let options = MainOptions {
+        padding_left: Some(40),
+        padding_right: Some(40),
+        ..MainOptions::default()
+    };
+    let config: Config = (options, vec![params]).into();
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_focused_window(0)
+        .on_iteration(1, |world, state| {
+            assert_window_size!(world, 0, TEST_DISPLAY_WIDTH - 80, 748);
+            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(2, |world, _state| {
+            assert_window_size!(world, 1, TEST_DISPLAY_WIDTH - 80, 748);
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::Window(Operation::FullWidth),
+            },
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ]);
+}
+
+/// A window made tiled again takes its rule's width of the padded viewport,
+/// as it did when it opened.
+#[test]
+fn configured_width_applies_again_when_a_floating_window_is_tiled() {
+    let options = MainOptions {
+        padding_left: Some(20),
+        padding_right: Some(30),
+        ..MainOptions::default()
+    };
+    let mut params = WindowParams::new(".*", None);
+    params.width = Some(InitialWindowWidth::Ratio(0.5));
+    let config: Config = (options, vec![params]).into();
+    let manage = || Event::Command {
+        command: Command::Window(Operation::Manage),
+    };
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_focused_window(0)
+        .on_iteration(2, |world, _state| {
+            assert_window_size!(world, 0, (TEST_DISPLAY_WIDTH - 20 - 30) / 2, 748);
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            manage(),
+            manage(),
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ]);
+}
+
+#[test]
+fn configured_width_is_a_share_of_the_padded_viewport() {
     let options = MainOptions {
         padding_left: Some(20),
         padding_right: Some(30),
@@ -96,12 +202,15 @@ fn configured_width_uses_raw_display_bounds_with_edge_padding() {
             world.trigger(SpawnWindowTrigger(vec![window]));
         })
         .on_iteration(1, |world, _state| {
-            assert_window_size!(world, 1, TEST_DISPLAY_WIDTH / 2, 748);
+            assert_window_size!(world, 1, (TEST_DISPLAY_WIDTH - 20 - 30) / 2, 748);
             let mut query = world.query::<(&crate::manager::Window, &crate::ecs::WidthRatio)>();
             let ratio = query
                 .iter(world)
                 .find_map(|(window, ratio)| (window.id() == 1).then_some(ratio.0));
-            assert_eq!(ratio, Some(0.5));
+            assert_eq!(
+                ratio,
+                Some(f64::from((TEST_DISPLAY_WIDTH - 20 - 30) / 2) / f64::from(TEST_DISPLAY_WIDTH))
+            );
         })
         .run(vec![
             Event::MenuOpened { window_id: 0 },

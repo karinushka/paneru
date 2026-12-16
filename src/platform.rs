@@ -29,6 +29,7 @@ use crate::platform::process::PinnedProcessHandler;
 use display::DisplayHandler;
 use input::InputHandler;
 use mission_control::MissionControlHandler;
+pub(crate) use mission_control::dock_pid;
 use process::ProcessHandler;
 pub use process::ProcessSerialNumber;
 pub use workspace::WorkspaceObserver;

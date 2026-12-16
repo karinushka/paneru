@@ -18,6 +18,14 @@ use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender};
 use crate::util::{AXUIWrapper, add_run_loop, remove_run_loop};
 
+/// Returns the process ID of the Dock in the current session, if running.
+pub(crate) fn dock_pid() -> Option<Pid> {
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(ns_string!("com.apple.dock"))
+        .iter()
+        .next()
+        .map(|running| running.processIdentifier())
+}
+
 /// `MissionControlHandler` manages observation of Mission Control related accessibility events from the Dock process.
 /// It dispatches specific `Event` types when Mission Control actions (e.g., showing all windows, showing desktop) occur.
 #[derive(Debug)]
@@ -85,25 +93,6 @@ impl MissionControlHandler {
             .inspect_err(|err| error!("error sending event: {err}"));
     }
 
-    /// Retrieves the process ID (`Pid`) of the Dock application.
-    /// This function uses `NSRunningApplication` to find the Dock by its bundle identifier.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(Pid)` with the Dock's process ID if found, otherwise `Err(Error)`.
-    fn dock_pid() -> Result<Pid> {
-        let dock = ns_string!("com.apple.dock");
-        let array = NSRunningApplication::runningApplicationsWithBundleIdentifier(dock);
-        array
-            .iter()
-            .next()
-            .map(|running| running.processIdentifier())
-            .ok_or(Error::NotFound(format!(
-                "{}: can not find dock.",
-                function_name!()
-            )))
-    }
-
     /// Starts observing Mission Control accessibility notifications from the Dock process.
     /// It creates an `AXObserver` for the Dock application and registers for specific Mission Control events.
     /// The observer is then added to the run loop.
@@ -112,7 +101,12 @@ impl MissionControlHandler {
     ///
     /// `Ok(())` if observation is started successfully, otherwise `Err(Error)` if permissions are denied or setup fails.
     pub(super) fn observe(&mut self) -> Result<()> {
-        let pid = MissionControlHandler::dock_pid()?;
+        let Some(pid) = dock_pid() else {
+            return Err(Error::NotFound(format!(
+                "{}: can not find dock.",
+                function_name!()
+            )));
+        };
         let element = AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) })?;
         let observer = unsafe {
             let mut observer_ref: AXObserverRef = null_mut();

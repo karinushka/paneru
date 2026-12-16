@@ -701,6 +701,7 @@ mod tests {
                 column: Some(0),
                 row: Some(0),
                 tabbed: false,
+                width_share: None,
             })
             .collect();
 

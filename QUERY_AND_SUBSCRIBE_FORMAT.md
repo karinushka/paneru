@@ -178,6 +178,7 @@ Returns only the active display, workspace, and focused-window state.
 | `floating` | boolean | Whether this window is unmanaged/floating. |
 | `column` | number or null | Zero-based column of a tiled window in its strip, left to right; `null` for floating windows. |
 | `row` | number or null | Zero-based row of a tiled window within its column, top to bottom; windows tabbed together share a row. |
+| `width_share` | number or null | The width a tiled window was given, as a share of its display's padded viewport; the app may show it wider. It can exceed `1`. `null` for floating windows. |
 
 Paneru may include empty `windows` arrays for missing virtual workspace numbers
 inside a native workspace so integrations can render stable numbered slots.

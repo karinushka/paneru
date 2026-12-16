@@ -853,6 +853,44 @@ fn current_window(
     }
 }
 
+/// A tiled window reports the share it was given; a floating one none.
+#[test]
+fn test_query_state_reports_a_tiled_windows_width_share() {
+    use crate::commands::{Command, Operation};
+    use crate::tests::harness::{TestHarness, find_window_entity};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.app.update();
+    let world = harness.world();
+    let entity = find_window_entity(1, world);
+    world.entity_mut(entity).insert(crate::ecs::WidthRatio(0.3));
+
+    let state = extract_query_state(world).expect("query state extraction");
+    let shares: Vec<(i32, Option<f64>)> = state
+        .virtual_workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.windows)
+        .map(|window| (window.window_id, window.width_share))
+        .collect();
+    assert!(shares.contains(&(1, Some(0.3))), "{shares:?}");
+
+    harness.mock_state.focus_window(1);
+    harness.advance(std::time::Duration::from_millis(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Manage),
+    });
+    harness.advance(std::time::Duration::from_millis(500));
+    let state = extract_query_state(harness.world()).expect("query state extraction");
+    let floating = state
+        .virtual_workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.windows)
+        .find(|window| window.window_id == 1)
+        .expect("the window is still reported");
+    assert!(floating.floating);
+    assert_eq!(floating.width_share, None);
+}
+
 #[test]
 fn test_query_state_contract_exposes_active_virtual_workspace_and_windows() {
     use crate::tests::harness::TestHarness;

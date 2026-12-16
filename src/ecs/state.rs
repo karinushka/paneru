@@ -829,6 +829,10 @@ impl QueryState for PaneruQueryState {
                         column,
                         row,
                         tabbed: strip.is_tabbed_display(entity),
+                        width_share: strip
+                            .contains(entity)
+                            .then(|| windows.width_ratio(entity))
+                            .flatten(),
                     })
                 })
                 .collect::<Vec<_>>();

@@ -15,6 +15,7 @@ mod state;
 mod tabbed_display;
 mod tabs;
 mod tiling;
+mod width;
 
 pub(crate) use harness::*;
 pub(crate) use mocks::*;

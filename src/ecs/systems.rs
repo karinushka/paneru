@@ -28,11 +28,11 @@ use crate::config::{Config, decorations::BorderRadiusOption};
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, StackItem};
 use crate::ecs::params::{FrameActivity, LayoutMotion, Windows};
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, BruteforceWindows, CommitAfterWrite, FlashMessage,
+    ActiveWorkspaceMarker, Bounds, BruteforceWindows, CommitAfterWrite, DockPosition, FlashMessage,
     FloatsWhenRestored, FocusedMarker, Initializing, LowPowerMode, MissionControlActive,
     ParkedTabMarker, PendingPositionWrite, Position, ReadDisplayProperties, RecheckFrameEvent,
     RecheckPosition, RecheckSize, RestoreWindowState, Scrolling, SendMessageTrigger,
-    SpawnCommandsExt, SystemTheme, Unmanaged, WidthRatio, WindowProperties,
+    SpawnCommandsExt, SystemTheme, Unmanaged, WindowProperties,
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
@@ -1261,13 +1261,16 @@ pub(crate) fn pump_events(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[instrument(level = Level::TRACE, skip_all)]
 pub(crate) fn window_resized_update_frame(
     mut messages: MessageReader<Event>,
     mut rechecks: MessageReader<RecheckFrameEvent>,
-    drag: Res<crate::ecs::drag::WindowDrag>,
     mut windows: ResizableWindows,
-    mut workspaces: Query<(&LayoutStrip, &mut Position)>,
+    mut workspaces: Query<(&LayoutStrip, &mut Position, Option<&ChildOf>)>,
+    displays: Query<(&Display, Option<&DockPosition>)>,
+    drag: Res<crate::ecs::drag::WindowDrag>,
+    config: Res<Config>,
     mut commands: Commands,
 ) {
     let mut seen: Vec<WinID> = Vec::new();
@@ -1304,10 +1307,10 @@ pub(crate) fn window_resized_update_frame(
         }
         let active_strip = workspaces
             .iter_mut()
-            .find(|(strip, _)| strip.contains(entity));
+            .find(|(strip, ..)| strip.contains(entity));
         if active_strip
             .as_ref()
-            .is_some_and(|(strip, _)| strip.is_parked_tab(entity))
+            .is_some_and(|(strip, ..)| strip.is_parked_tab(entity))
         {
             continue;
         }
@@ -1331,10 +1334,23 @@ pub(crate) fn window_resized_update_frame(
             } else {
                 bounds.0 = new_frame.size();
             }
+            // Dragging an edge is a deliberate width change. Other resizes of
+            // the window, an app's own among them, don't replace the share.
+            if old_frame.width() != new_frame.width()
+                && drag.resizing_by_hand(entity)
+                && let Some((strip, _, Some(parent))) = active_strip.as_ref()
+                && let Ok((display, dock)) = displays.get(parent.parent())
+            {
+                let viewport = display.actual_display_bounds(dock, &config).width();
+                let share = f64::from(new_frame.width()) / f64::from(viewport);
+                for member in strip.column_members(entity) {
+                    commands.set_width_share(member, share);
+                }
+            }
         }
 
         // If the window was resized, shift LayoutStrip slightly to avoid moving right corner.
-        let Some((strip, mut strip_position)) = active_strip else {
+        let Some((strip, mut strip_position, _)) = active_strip else {
             // Floating window, don't nudge the strip.
             continue;
         };
@@ -2247,7 +2263,6 @@ type ResizedBounds<'w, 's> = Populated<
         Entity,
         &'static mut Window,
         &'static Bounds,
-        &'static mut WidthRatio,
         Has<PendingPositionWrite>,
         Has<CommitAfterWrite>,
     ),
@@ -2257,52 +2272,20 @@ type ResizedBounds<'w, 's> = Populated<
     )>,
 >;
 
-/// Resizes windows whose `Bounds` changed, keeping each one's width as a
-/// share of the display its strip is on: a strip on the display without
-/// focus is sized for its own, and a share of the other would grow or shrink
-/// the window wherever it went next. A window in no strip falls back to the
-/// active display (or any remaining display if `ActiveDisplayMarker` is
-/// momentarily absent during a focused-display removal).
+/// Resizes windows whose `Bounds` changed, except one dragged by its title bar,
+/// which keeps its size until it's let go.
 ///
 /// A resize also writes the window's position, so a window whose move is still
 /// pending is resized once that has landed.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_size(
     drag: Res<crate::ecs::drag::WindowDrag>,
-    strips: Query<(&LayoutStrip, &ChildOf)>,
-    displays: Query<(&Display, Has<ActiveDisplayMarker>)>,
     mut resized_windows: ResizedBounds,
     mut commands: Commands,
 ) {
-    let fallback = displays
-        .iter()
-        .find_map(|(display, active)| active.then(|| display.bounds().width()))
-        .or_else(|| {
-            displays
-                .iter()
-                .next()
-                .map(|(display, _)| display.bounds().width())
-        });
     let mut to_resize = EntityHashSet::default();
-    for (entity, window, bounds, mut width_ratio, writing, deferred) in &mut resized_windows {
-        if drag.holds(entity) {
-            continue;
-        }
-        let width = strips
-            .iter()
-            .find(|(strip, _)| strip.contains(entity))
-            .and_then(|(_, parent)| displays.get(parent.parent()).ok())
-            .map(|(display, _)| display.bounds().width())
-            .or(fallback);
-        if let Some(width) = width
-            && width > 0
-        {
-            let next_ratio = f64::from(bounds.0.x) / f64::from(width);
-            if (next_ratio - width_ratio.0).abs() > f64::EPSILON {
-                width_ratio.0 = next_ratio;
-            }
-        }
-        if window.frame().size() == bounds.0 {
+    for (entity, window, bounds, writing, deferred) in &mut resized_windows {
+        if drag.holds(entity) || window.frame().size() == bounds.0 {
             continue;
         }
         if writing {

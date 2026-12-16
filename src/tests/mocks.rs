@@ -402,6 +402,17 @@ impl MockState {
         );
     }
 
+    /// The bounds of the display that has `workspace_id`, if one does: where a
+    /// window of that workspace is.
+    pub fn display_bounds_of(&self, workspace_id: WorkspaceId) -> Option<IRect> {
+        let inner = self.inner.force_read();
+        inner
+            .displays
+            .values()
+            .find(|display| display.workspaces.contains(&workspace_id))
+            .map(|display| display.bounds)
+    }
+
     pub fn set_display_bounds(&self, id: u32, bounds: IRect) {
         let mut inner = self.inner.force_write();
         inner.displays.get_mut(&id).expect("finding display").bounds = bounds;

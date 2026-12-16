@@ -6,7 +6,7 @@ use bevy::app::{App, Plugin, Update};
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{Changed, Has, With};
+use bevy::ecs::query::{Changed, Has};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{not, resource_exists};
@@ -28,7 +28,7 @@ use crate::ecs::state::{
     PaneruState, SavedColumn, SavedDisplay, SavedStackItem, SavedWindow, SavedWorkspace,
 };
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, Initializing, RestoreWindowState,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, Initializing, RestoreWindowState,
     SendMessageTrigger,
 };
 use crate::events::Event;
@@ -150,11 +150,9 @@ fn note_layout_change(
 fn capture_setup(
     workspaces: Query<(Option<&ChildOf>, &LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
-    docks: Query<Option<&DockPosition>, With<Display>>,
     windows: Windows,
     apps: Query<&Application>,
     window_manager: Res<WindowManager>,
-    config: Res<Config>,
     time: Res<Time>,
     mut setups: ResMut<DisplaySetups>,
 ) {
@@ -173,7 +171,7 @@ fn capture_setup(
         return;
     }
 
-    let ratios = width_ratios(&workspaces, &displays, &docks, &windows, &config);
+    let ratios = width_ratios(&workspaces, &windows);
     let present = window_manager.present_displays();
     let state = PaneruState::extract(&workspaces, &displays, &windows, &apps);
     let snapshot = PaneruState {
@@ -197,27 +195,12 @@ fn capture_setup(
 
 fn width_ratios(
     workspaces: &Query<(Option<&ChildOf>, &LayoutStrip, Has<ActiveWorkspaceMarker>)>,
-    displays: &Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
-    docks: &Query<Option<&DockPosition>, With<Display>>,
     windows: &Windows,
-    config: &Config,
 ) -> HashMap<WinID, f64> {
     workspaces
         .iter()
-        .filter_map(|(parent, strip, _)| {
-            let parent = parent?.parent();
-            let (display, _, _) = displays.get(parent).ok()?;
-            let dock = docks.get(parent).ok().flatten();
-            let viewport = display.actual_display_bounds(dock, config).width();
-            (viewport > 0).then_some((strip, f64::from(viewport)))
-        })
-        .flat_map(|(strip, viewport)| {
-            strip.all_windows().into_iter().filter_map(move |entity| {
-                let window = windows.get(entity)?;
-                let size = windows.size(entity)?;
-                Some((window.id(), f64::from(size.x) / viewport))
-            })
-        })
+        .flat_map(|(_, strip, _)| strip.all_windows())
+        .filter_map(|entity| Some((windows.get(entity)?.id(), windows.width_ratio(entity)?)))
         .collect()
 }
 

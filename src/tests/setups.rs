@@ -132,6 +132,9 @@ fn test_each_display_setup_gets_its_own_layout_back() {
     // Save a deliberate laptop width that differs from the migration result.
     for id in [100, 101] {
         let entity = find_window_entity(id, world);
+        world.entity_mut(entity).insert(crate::ecs::WidthRatio(
+            333.0 / f64::from(TEST_DISPLAY_WIDTH),
+        ));
         world
             .get_mut::<crate::ecs::Bounds>(entity)
             .expect("bounds")

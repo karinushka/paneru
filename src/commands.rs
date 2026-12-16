@@ -30,7 +30,7 @@ use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, FocusedMarker,
     FullWidthMarker, ManualStripOffset, NativeFullscreenMarker, Position, RaiseWindow,
     RepositionMarker, ResizeAnchor, ResizeMarker, Scrolling, SelectedVirtualMarker,
-    SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged,
+    SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged, WidthRatio,
 };
 use crate::events::{Event, InputEvent};
 use crate::manager::{Application, Display, Origin, Size, Window, WindowManager, origin_from};
@@ -1215,11 +1215,13 @@ fn resize_window(
                 && let Some(size) = windows.size(sibling)
             {
                 commands.resize_entity(sibling, size.with_x(new_width));
+                commands.set_width_share(sibling, next_ratio);
             }
         }
     }
 
     commands.resize_entity(entity, size);
+    commands.set_width_share(entity, next_ratio);
     commands.reshuffle_around(entity);
     if matches!(operation, Operation::SetWidth(_)) {
         layout_ops_processed.write(crate::ecs::layout_ops::LayoutOpsProcessed);
@@ -1363,20 +1365,28 @@ fn full_width_window(
         let w = round_px(marker.width_ratio * f64::from(viewport.width()));
         let bounds = active_display.actual_bounds(&config).size().with_x(w);
         commands.resize_entity(entity, bounds);
+        commands.set_width_share(entity, marker.width_ratio);
         commands.reshuffle_around(entity);
     } else {
         if active_display.strip().can_unstack(entity) {
             _ = active_display.active_strip().unstack(entity);
         }
-        // FullWidthMarker restores against the usable viewport, whereas
-        // WidthRatio is maintained against the display's raw bounds.
-        let width_ratio = windows.moving_frame(entity).map_or(0.5, |frame| {
-            f64::from(frame.width()) / f64::from(viewport.width())
-        });
+        // A tiled window comes back to its share, not to the width an app that
+        // wouldn't go narrower shows. A floating one's share isn't kept.
+        let tiled = active_display.strip().contains(entity);
+        let width_ratio = windows
+            .width_ratio(entity)
+            .filter(|_| tiled)
+            .or_else(|| {
+                let width = windows.moving_frame(entity)?.width();
+                Some(f64::from(width) / f64::from(viewport.width()))
+            })
+            .unwrap_or(0.5);
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_insert(FullWidthMarker { width_ratio });
         }
         commands.resize_entity(entity, Size::new(viewport.width(), viewport.height()));
+        commands.set_width_share(entity, 1.0);
         commands.reshuffle_around(entity);
     }
 }
@@ -1500,7 +1510,7 @@ pub(crate) fn schedule_cross_display_resize(
     reshuffle: bool,
     commands: &mut Commands,
 ) {
-    let refresh_size = move |windows: Query<&Bounds, With<Window>>,
+    let refresh_size = move |windows: Query<(&Bounds, &WidthRatio), With<Window>>,
                              strips: Query<(&LayoutStrip, &ChildOf)>,
                              displays: Query<(&Display, Option<&DockPosition>)>,
                              mut commands: Commands,
@@ -1517,19 +1527,18 @@ pub(crate) fn schedule_cross_display_resize(
         if viewport_bounds.width() <= 0 || viewport_bounds.height() <= 0 {
             return;
         }
-        if let Ok(Bounds(bounds)) = windows.get(moved_window) {
+        if let Ok((_, share)) = windows.get(moved_window) {
             debug!("Refreshing size of window {moved_window}");
-            let width = width_ratio
-                .map_or(bounds.x, |ratio| {
-                    round_px(ratio * f64::from(viewport_bounds.width()))
-                })
+            let ratio = width_ratio.unwrap_or(share.0);
+            let width = round_px(ratio * f64::from(viewport_bounds.width()))
                 .clamp(1, viewport_bounds.width());
             let size = Size::new(width, viewport_bounds.height());
             for &member in &moving_entities {
+                commands.set_width_share(member, ratio);
                 if reshuffle {
                     commands.resize_entity(member, size);
                 } else if strip.index_of(member).ok() == strip.index_of(moved_window).ok()
-                    && let Ok(Bounds(current)) = windows.get(member)
+                    && let Ok((Bounds(current), _)) = windows.get(member)
                     && current.x != width
                 {
                     commands.resize_entity(member, Size::new(width, current.y));
@@ -1586,13 +1595,6 @@ fn to_next_display(
         return;
     }
 
-    // Width relative to the source display's usable viewport (dock- and
-    // padding-adjusted). Captured before `other()` mutably borrows
-    // `active_display`. This matches how `resize_window` computes the ratio
-    // against `actual_bounds`, so a fixed (non-auto-hiding) dock is accounted
-    // for on both the source and target displays.
-    let source_viewport_width = active_display.actual_bounds(&config).width();
-
     let other = match target {
         Some(id) => active_display.other().find(|display| display.id() == id),
         None => active_display.other().next(),
@@ -1633,8 +1635,10 @@ fn to_next_display(
         other.width() / 2,
     );
     let center = other_bounds.center().x;
-    let width_ratio =
-        (source_viewport_width > 0).then(|| f64::from(size.x) / f64::from(source_viewport_width));
+    // A window macOS filled covers its display, but its share is still the one
+    // it had before.
+    let filled = size.x >= active_display.bounds().width();
+    let width_ratio = filled.then_some(1.0);
     let dest = other_bounds.min.with_x(center - size.x / 2);
 
     if matches!(move_focus, MoveFocus::Follow) && config.mouse_follows_focus() {
@@ -1819,6 +1823,7 @@ fn balance_strip(
     mut messages: WindowCommands,
     windows: Windows,
     active_display: ActiveDisplay,
+    config: Res<Config>,
     mut commands: Commands,
 ) {
     if filter_window_operations(&mut messages, |op| matches!(op, Operation::Balance))
@@ -1831,9 +1836,14 @@ fn balance_strip(
     let Some((_, focused_entity)) = windows.focused() else {
         return;
     };
-    let Some(focused_width) = windows.size(focused_entity).map(|s| s.x) else {
+    // The width it is heading for, when a resize is still animating.
+    let Some(width) = windows
+        .moving_frame(focused_entity)
+        .map(|frame| frame.width())
+    else {
         return;
     };
+    let share = f64::from(width) / f64::from(active_display.actual_bounds(&config).width());
 
     let strip = active_display.active_strip();
 
@@ -1850,8 +1860,9 @@ fn balance_strip(
             }
 
             if let Some(size) = windows.size(entity) {
-                commands.resize_entity(entity, size.with_x(focused_width));
+                commands.resize_entity(entity, size.with_x(width));
             }
+            commands.set_width_share(entity, share);
         }
     }
 
@@ -2034,6 +2045,16 @@ pub fn stack_windows_handler(
         if changed.is_err() {
             return;
         }
+        if *stack
+            && let Ok(index) = strip.index_of(entity)
+            && let Ok(column) = strip.get(index)
+            && let Some(master) = column.top()
+            && let Some(share) = windows.width_ratio(master)
+        {
+            for member in column.window_iter() {
+                commands.set_width_share(member, share);
+            }
+        }
 
         // A layout command replaces the touchpad's placement target.
         if let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
@@ -2086,9 +2107,10 @@ pub fn consume_windows_handler(
         if matches!(own_col, Column::Fullscren(_)) || matches!(neighbor_col, Column::Fullscren(_)) {
             return;
         }
+        let master_share = own_col.top().and_then(|master| windows.width_ratio(master));
         let consumed_entities: Vec<Entity> = neighbor_col.window_iter().collect();
 
-        for target in std::iter::once(entity).chain(consumed_entities) {
+        for target in std::iter::once(entity).chain(consumed_entities.iter().copied()) {
             if windows.full_width(target).is_some()
                 && let Ok(mut entity_commands) = commands.get_entity(target)
             {
@@ -2098,6 +2120,11 @@ pub fn consume_windows_handler(
         let strip_entity = active_display.active_strip_entity();
         if active_display.active_strip().consume(entity).is_err() {
             return;
+        }
+        if let Some(share) = master_share {
+            for member in consumed_entities {
+                commands.set_width_share(member, share);
+            }
         }
         if let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
             entity_commands.try_remove::<Scrolling>();

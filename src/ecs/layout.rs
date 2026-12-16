@@ -930,6 +930,15 @@ impl LayoutStrip {
             )))
     }
 
+    /// Every window in `entity`'s column, itself included, or none if it isn't
+    /// in the strip.
+    pub fn column_members(&self, entity: Entity) -> Vec<Entity> {
+        self.index_of(entity)
+            .and_then(|index| self.get(index))
+            .map(|column| column.window_iter().collect())
+            .unwrap_or_default()
+    }
+
     /// Swaps the positions of two panels within the pane.
     ///
     /// # Arguments

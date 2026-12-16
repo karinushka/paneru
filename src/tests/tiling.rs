@@ -258,10 +258,7 @@ fn configured_width_is_a_share_of_the_padded_viewport() {
             let ratio = query
                 .iter(world)
                 .find_map(|(window, ratio)| (window.id() == 1).then_some(ratio.0));
-            assert_eq!(
-                ratio,
-                Some(f64::from((TEST_DISPLAY_WIDTH - 20 - 30) / 2) / f64::from(TEST_DISPLAY_WIDTH))
-            );
+            assert_eq!(ratio, Some(0.5));
         })
         .run(vec![
             Event::MenuOpened { window_id: 0 },

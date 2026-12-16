@@ -1020,6 +1020,7 @@ fn apply_retile_defaults(
     entity: Entity,
     display_bounds: IRect,
     properties: &WindowProperties,
+    keep_width_share: bool,
     ctx: &mut WindowCtx,
 ) {
     // A window that opened floating never got the padding that
@@ -1036,11 +1037,16 @@ fn apply_retile_defaults(
 
     // Re-managing an existing window (e.g. after un-floating it) retains
     // its width under the dynamic rule. Fixed rules keep their old behavior.
+    // `display_bounds` is the display's viewport, padding already out.
+    let viewport_width = f64::from(display_bounds.width());
     if let Some(width_ratio) = properties.fixed_width_ratio() {
-        // `display_bounds` is the display's viewport, padding already out.
-        let width = round_px(f64::from(display_bounds.width()) * width_ratio);
+        let width = round_px(viewport_width * width_ratio);
         let height = display_bounds.height();
         ctx.commands.resize_entity(entity, Size::new(width, height));
+        ctx.commands.set_width_share(entity, width_ratio);
+    } else if !keep_width_share && let Some(frame) = ctx.windows.moving_frame(entity) {
+        ctx.commands
+            .set_width_share(entity, f64::from(frame.width()) / viewport_width);
     }
 }
 
@@ -1103,7 +1109,8 @@ pub(super) fn window_managed_trigger(
     {
         let properties = WindowProperties::new(app, window, &ctx.config);
 
-        apply_retile_defaults(entity, display_bounds, &properties, &mut ctx);
+        let keep_share = previous.is_some_and(|p| p.rejoin == Rejoin::AnyRow);
+        apply_retile_defaults(entity, display_bounds, &properties, keep_share, &mut ctx);
 
         // A visible slot from a manual float takes precedence over the rule.
         if previous.is_none_or(|previous| previous.rejoin == Rejoin::AnyRow) {
@@ -1487,23 +1494,40 @@ pub(super) fn spawn_window_trigger(
     }
 }
 
+/// The padded viewport width of the display showing most of `frame`.
+fn viewport_width_under(
+    frame: IRect,
+    displays: &Query<(&Display, Option<&DockPosition>)>,
+    config: &Config,
+) -> Option<i32> {
+    displays
+        .iter()
+        .map(|(display, dock)| {
+            let shown = frame.intersect(display.bounds()).size();
+            (i64::from(shown.x) * i64::from(shown.y), display, dock)
+        })
+        .filter(|(area, ..)| *area > 0)
+        .max_by_key(|(area, ..)| *area)
+        .map(|(_, display, dock)| display.actual_display_bounds(dock, config).width())
+}
+
 pub(super) fn apply_window_defaults(
     mut windows: WindowDefaultsQueries,
     apps: Query<(Entity, &Application)>,
     active_display: ActiveDisplay,
+    displays: Query<(&Display, Option<&DockPosition>)>,
     config: Res<Config>,
     initializing: Option<Res<Initializing>>,
 ) {
     // A rule's width, and what the focused window leaves of it, is a share of
     // the padded viewport. Prefer any in-flight `ResizeMarker` so a spawn
     // mid-animation complements the target width rather than an intermediate frame.
-    let display_width = f64::from(active_display.bounds().width());
-    let viewport_width = f64::from(active_display.actual_bounds(&config).width());
-    let focused_ratio = (viewport_width > 0.0)
+    let active_width = f64::from(active_display.actual_bounds(&config).width());
+    let focused_ratio = (active_width > 0.0)
         .then(|| {
             windows.p1().single().ok().map(|(bounds, resize)| {
                 let width = resize.map_or(bounds.0.x, |resize| resize.0.x);
-                f64::from(width) / viewport_width
+                f64::from(width) / active_width
             })
         })
         .flatten();
@@ -1537,7 +1561,12 @@ pub(super) fn apply_window_defaults(
         let frame = window.frame();
         position.0 = frame.min;
         bounds.bypass_change_detection().0 = frame.size();
-        width_ratio.0 = f64::from(frame.width()) / display_width;
+        // During init the window's display needn't be the active one.
+        let viewport_width =
+            viewport_width_under(frame, &displays, &config).map_or(active_width, f64::from);
+        if viewport_width > 0.0 {
+            width_ratio.0 = f64::from(frame.width()) / viewport_width;
+        }
 
         // Apply configured width AFTER update_frame so it isn't overwritten.
         // A rule's width is of the padded viewport, as a preset's is.
@@ -1554,7 +1583,7 @@ pub(super) fn apply_window_defaults(
                 let frame = window.frame();
                 position.0 = frame.min;
                 bounds.bypass_change_detection().0 = frame.size();
-                width_ratio.0 = f64::from(frame.width()) / display_width;
+                width_ratio.0 = width;
             }
         }
     }

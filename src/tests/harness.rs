@@ -136,7 +136,14 @@ impl TestHarness {
         F: FnOnce(&mut MockWindowData),
     {
         let pid = TEST_PROCESS_ID;
-        let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+        // On the display its workspace is on, as a window of it would be.
+        let size = IVec2::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+        let frame = self
+            .mock_state
+            .display_bounds_of(workspace_id)
+            .map_or(IRect::from_corners(IVec2::ZERO, size), |display| {
+                IRect::from_corners(display.min, display.min + size.min(display.size()))
+            });
         let window = self.mock_state.spawn_window(pid, workspace_id, id, frame);
         self.mock_state.update_window(id, f);
         self.app
@@ -302,6 +309,15 @@ pub(crate) fn find_window_entity(window_id: WinID, world: &mut World) -> Entity 
         .iter(world)
         .find(|(w, _)| w.id() == window_id)
         .map_or_else(|| panic!("window {window_id} not found"), |(_, e)| e)
+}
+
+/// The share of its display that `window_id` was given.
+pub(crate) fn width_share(window_id: WinID, world: &mut World) -> f64 {
+    let entity = find_window_entity(window_id, world);
+    world
+        .get::<crate::ecs::WidthRatio>(entity)
+        .expect("a share")
+        .0
 }
 
 #[macro_export]

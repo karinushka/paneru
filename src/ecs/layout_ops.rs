@@ -460,9 +460,7 @@ fn apply(
                 return Ok(());
             }
             // Any other window is resized here, against the usable width of
-            // the display its strip is on. Storing a `WidthRatio` would not
-            // do: nothing reacts to it, and the next bounds sync recomputes it
-            // from the live frame.
+            // the display its strip is on, and given that share.
             let Some(viewport) = item
                 .child_of
                 .and_then(|parent| displays.viewports.get(parent.parent()).ok())
@@ -482,6 +480,7 @@ fn apply(
                 if let Some(size) = windows.size(member) {
                     commands.resize_entity(member, size.with_x(width));
                 }
+                commands.set_width_share(member, ratio);
             }
             if windows.full_width(entity).is_some()
                 && let Ok(mut entity_commands) = commands.get_entity(entity)
@@ -586,6 +585,12 @@ fn apply(
             strip.insert_at(index + 1, entity);
             if strip.stack(entity).is_err() {
                 return Err("the layout refused the stack".into());
+            }
+            if let Ok(column) = strip.get(index)
+                && let Some(master) = column.top()
+                && let Some(share) = windows.width_ratio(master)
+            {
+                commands.set_width_share(entity, share);
             }
             if tabs != strip.is_tabbed_display(entity) {
                 let active = windows
@@ -778,9 +783,6 @@ fn place_column(
         batch.set_focus(neighbour, false);
     }
     if cross_display {
-        let ratio = column_width
-            .filter(|_| source_bounds.width() > 0)
-            .map(|width| f64::from(width) / f64::from(source_bounds.width()));
         // A later move in this dispatch still sees the original window
         // geometry, so keep the ratio from before the first crossing.
         for window in column.window_iter() {
@@ -789,7 +791,7 @@ fn place_column(
                 .entry(window)
                 .or_insert(InitialColumnWidth {
                     display: source_display,
-                    ratio,
+                    ratio: windows.width_ratio(window),
                 });
         }
     }

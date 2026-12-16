@@ -14,7 +14,7 @@ use super::{ClickFocusMarker, MouseHeldMarker, Timeout, Unmanaged};
 use crate::config::Config;
 use crate::ecs::focus::{PendingFocusLayout, PromoteFloatingLayer};
 use crate::ecs::layout::LayoutStrip;
-use crate::ecs::params::{GlobalState, WindowCtx, Windows};
+use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, MissionControlActive, Position, RepositionMarker,
     Scrolling, SelectedVirtualMarker, SpawnCommandsExt, UpdateSet,
@@ -425,10 +425,12 @@ pub(super) struct MouseResizeState {
     window_id: Option<WinID>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mouse_resize_trigger(
     mut messages: MessageReader<InputEvent>,
     windows: Windows,
     active_workspace: Single<(Entity, &LayoutStrip, &Position), With<ActiveWorkspaceMarker>>,
+    active_display: ActiveDisplay,
     window_manager: Res<WindowManager>,
     config: Res<Config>,
     mut state: Local<MouseResizeState>,
@@ -497,6 +499,11 @@ fn mouse_resize_trigger(
             frame.max.x += dx;
         }
         commands.resize_entity(entity, frame.size());
+        let viewport = active_display.actual_bounds(&config).width();
+        let share = f64::from(frame.width()) / f64::from(viewport);
+        for member in strip.column_members(entity) {
+            commands.set_width_share(member, share);
+        }
     }
 }
 

@@ -2487,8 +2487,8 @@ fn test_horizontal_mouse_warp_also_warps_a_drag() {
 }
 
 /// A window's width is kept as a share of its own display, not of the one
-/// with focus: 960 wide on the 1920 monitor is half, though the laptop has
-/// focus.
+/// with focus: 400 wide on the 1920 monitor is 400/1920 of it, though the
+/// laptop has focus.
 #[test]
 fn test_a_window_keeps_its_share_of_its_own_display() {
     let mut harness = TestHarness::new();
@@ -2518,20 +2518,12 @@ fn test_a_window_keeps_its_share_of_its_own_display() {
         Event::MenuOpened { window_id: 200 },
     ];
     harness
-        .on_iteration(1, |world, _state| {
-            let entity = crate::tests::harness::find_window_entity(100, world);
-            let mut bounds = world.get_mut::<crate::ecs::Bounds>(entity).expect("bounds");
-            bounds.0.x = EXT_DISPLAY_WIDTH / 2;
-        })
         .on_iteration(2, |world, _state| {
-            let entity = crate::tests::harness::find_window_entity(100, world);
-            let ratio = world
-                .get::<crate::ecs::WidthRatio>(entity)
-                .expect("ratio")
-                .0;
+            let ratio = crate::tests::harness::width_share(100, world);
+            let expected = f64::from(TEST_WINDOW_WIDTH) / f64::from(EXT_DISPLAY_WIDTH);
             assert!(
-                (ratio - 0.5).abs() < 0.01,
-                "half the monitor's width is a share of 0.5, not {ratio}"
+                (ratio - expected).abs() < 0.001,
+                "400 of the monitor's 1920 is a share of {expected}, not {ratio}"
             );
         })
         .run(commands);
@@ -2934,6 +2926,25 @@ fn hotplug_config(remember_setups: bool) -> Config {
         .into()
 }
 
+/// The share an unplugged display's windows keep is the one they were given,
+/// not that of the width an app with a larger least width shows.
+#[test]
+fn test_hotplug_keeps_the_share_not_the_width_an_app_shows() {
+    let mut harness = hotplug_harness(hotplug_config(false));
+    set_hotplug_widths(&mut harness, 0.6);
+    for id in [100, 101] {
+        let world = harness.world();
+        let entity = find_window_entity(id, world);
+        world.entity_mut(entity).insert(crate::ecs::WidthRatio(0.3));
+    }
+    unplug_hotplug_windows(&mut harness, &[100, 101], true);
+    let viewport = hotplug_viewport_width(harness.world(), TEST_DISPLAY_ID);
+    for id in [100, 101] {
+        let width = harness.mock_state.create_window(id).frame().width();
+        assert_eq!(width, crate::util::round_px(0.3 * f64::from(viewport)));
+    }
+}
+
 fn hotplug_harness(config: Config) -> TestHarness {
     let mut harness = TestHarness::new()
         .with_config(config)
@@ -2959,6 +2970,9 @@ fn set_hotplug_widths(harness: &mut TestHarness, ratio: f64) -> i32 {
     for id in [100, 101] {
         let world = harness.world();
         let entity = find_window_entity(id, world);
+        world
+            .entity_mut(entity)
+            .insert(crate::ecs::WidthRatio(ratio));
         world
             .get_mut::<crate::ecs::Bounds>(entity)
             .expect("bounds")
@@ -3148,6 +3162,9 @@ fn test_hotplug_preserves_stack_and_tabs() {
         strip.convert_to_tabs(windows[1], windows[2]).expect("tabs");
         // Give every member the same half-viewport column width.
         for entity in &windows {
+            world
+                .entity_mut(*entity)
+                .insert(crate::ecs::WidthRatio(0.5));
             world
                 .get_mut::<crate::ecs::Bounds>(*entity)
                 .expect("bounds")
@@ -5249,6 +5266,37 @@ fn left_dock_toggle_shifts_strip_and_resizes_full_width_window() {
     let restored = harness.mock_state.create_window(0).frame();
     assert_eq!(restored.min.x, LEFT_DOCK);
     assert_eq!(restored.width(), TEST_DISPLAY_WIDTH - LEFT_DOCK);
+}
+
+/// Toggling a left Dock keeps every tiled window's share of the viewport, not
+/// only a full-width one's.
+#[test]
+fn left_dock_toggle_keeps_a_half_width_windows_share() {
+    const LEFT_DOCK: i32 = 80;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    let left = DockPosition::Left(LEFT_DOCK);
+    let props = attach_dynamic_display_properties(&mut harness, [(TEST_DISPLAY_ID, left)]);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::SetWidth(0.5)),
+        },
+    ]);
+    harness.advance(Duration::from_millis(500));
+
+    for (dock, viewport) in [
+        (DockPosition::Hidden, TEST_DISPLAY_WIDTH),
+        (left, TEST_DISPLAY_WIDTH - LEFT_DOCK),
+    ] {
+        props.lock().unwrap().insert(TEST_DISPLAY_ID, (dock, None));
+        harness
+            .world()
+            .write_message(Event::ScreenParametersChanged);
+        harness.advance(Duration::from_millis(200));
+        let width = harness.mock_state.create_window(0).frame().width();
+        assert_eq!(width, viewport / 2, "half of a {viewport} px viewport");
+    }
 }
 
 /// A Dock preference change that does not alter display bounds must expire its

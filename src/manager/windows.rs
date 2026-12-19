@@ -11,8 +11,8 @@ use core::ptr::NonNull;
 use derive_more::{DerefMut, with_trait::Deref};
 use mockall::automock;
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
-    kCFBooleanFalse, kCFBooleanTrue,
+    CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGRect, CGSize, kCFBooleanFalse,
+    kCFBooleanTrue,
 };
 use std::collections::{HashMap, VecDeque};
 use std::ptr::null_mut;
@@ -31,7 +31,7 @@ use super::skylight::{
 };
 use crate::config::Config;
 use crate::errors::{Error, Result};
-use crate::manager::{Origin, Size, irect_from};
+use crate::manager::{Origin, Size, irect_from, origin_to};
 use crate::platform::{OSStatus, Pid, ProcessSerialNumber, WinID, macos_major_version};
 use crate::util::{AXUIAttributes, AXUIWrapper, MacResult};
 
@@ -715,6 +715,136 @@ pub fn try_ax_window_id(element_ref: AXUIElementRef) -> Option<WinID> {
 const CPS_USER_GENERATED: u32 = 0x200;
 // const CPS_NO_WINDOWS: u32 = 0x400;
 
+/// What it takes to move one window over accessibility. Holds no frame, so it
+/// can be shared with another thread while the [`WindowOS`] stays in the world.
+#[derive(Debug)]
+struct WindowMover {
+    window_id: WinID,
+    element: CFRetained<AXUIWrapper>,
+    pid: OnceLock<Result<Pid>>,
+    app_reference: OnceLock<Option<CFRetained<AXUIWrapper>>>,
+    enhanced_ui_state: OnceLock<Arc<Mutex<EnhancedUiState>>>,
+    /// Set once this window's app is known not to implement
+    /// `AXEnhancedUserInterface`, so the steady-state check
+    /// in [`Self::disable_enhanced_ui`] is a relaxed atomic load instead of
+    /// acquiring the PID lock from every worker.
+    enhanced_ui_absent: AtomicBool,
+}
+
+impl WindowMover {
+    fn new(window_id: WinID, element: CFRetained<AXUIWrapper>) -> Self {
+        Self {
+            window_id,
+            element,
+            pid: OnceLock::new(),
+            app_reference: OnceLock::new(),
+            enhanced_ui_state: OnceLock::new(),
+            enhanced_ui_absent: AtomicBool::new(false),
+        }
+    }
+
+    fn pid(&self) -> Result<Pid> {
+        self.pid
+            .get_or_init(|| {
+                let pid: Pid = unsafe {
+                    NonNull::new_unchecked(self.element.as_ptr::<Pid>())
+                        .byte_add(0x10)
+                        .read()
+                };
+                (pid != 0).then_some(pid).ok_or(Error::InvalidInput(format!(
+                    "can not get pid from {:?}.",
+                    self.element
+                )))
+            })
+            .clone()
+    }
+
+    fn app_reference(&self) -> Option<CFRetained<AXUIWrapper>> {
+        self.app_reference
+            .get_or_init(|| {
+                self.pid()
+                    .map(|pid| unsafe { AXUIElementCreateApplication(pid) })
+                    .and_then(AXUIWrapper::from_retained)
+                    .inspect_err(|err| warn!("error getting app reference: {err}"))
+                    .ok()
+            })
+            .clone()
+    }
+
+    /// Suppresses app-driven move/resize animations. The flag is restored
+    /// [`ENHANCED_UI_RESTORE_DELAY`] after the app's last guard drops, by
+    /// [`restore_deferred_enhanced_ui`], so an animation toggles it only once.
+    /// The PID lock covers flag/counter transitions, not the window operations.
+    fn disable_enhanced_ui(&self) -> Option<EnhancedUiGuard> {
+        if self.enhanced_ui_absent.load(Ordering::Relaxed) {
+            return None;
+        }
+        let pid = self.pid().ok()?;
+        let state = self
+            .enhanced_ui_state
+            .get_or_init(|| enhanced_ui_state(pid))
+            .clone();
+        let app_element = self.app_reference()?;
+        let window_id = self.window_id;
+        match acquire_enhanced_ui(
+            state,
+            pid,
+            || {
+                read_enhanced_ui(&app_element).inspect(|flag| {
+                    debug!(
+                        target: "paneru::ax_diagnostics",
+                        pid,
+                        window_id,
+                        ?flag,
+                        "read AXEnhancedUserInterface"
+                    );
+                })
+            },
+            || set_enhanced_ui(&app_element, false, pid, window_id),
+            || {
+                let restore_element = app_element.clone();
+                Box::new(move || set_enhanced_ui(&restore_element, true, pid, window_id))
+            },
+        ) {
+            Ok((acquired, guard)) => {
+                if acquired == EnhancedUiAcquired::Unsupported {
+                    debug!(
+                        target: "paneru::ax_diagnostics",
+                        pid,
+                        window_id,
+                        "attribute unsupported; skipping enhanced UI workaround"
+                    );
+                    self.enhanced_ui_absent.store(true, Ordering::Relaxed);
+                }
+                guard
+            }
+            Err(err) => {
+                warn!(pid, window_id, "error reading enhanced UI: {err}");
+                None
+            }
+        }
+    }
+
+    fn set_position(&self, origin: Origin) {
+        let mut point = origin_to(origin);
+        let position_ref = unsafe {
+            AXValueCreate(
+                kAXValueTypeCGPoint,
+                NonNull::from(&mut point).as_ptr().cast(),
+            )
+        };
+        if let Ok(position) = AXUIWrapper::from_retained(position_ref) {
+            unsafe {
+                AXUIElementSetAttributeValue(
+                    self.element.as_ptr(),
+                    CFString::from_static_str(kAXPositionAttribute).as_ref(),
+                    position.as_ref(),
+                )
+            };
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct WindowOS {
     id: WinID,
@@ -723,14 +853,7 @@ pub struct WindowOS {
     vertical_padding: i32,
     horizontal_padding: i32,
     border_radius: OnceLock<Option<f64>>,
-    pid: OnceLock<Result<Pid>>,
-    app_reference: OnceLock<Option<CFRetained<AXUIWrapper>>>,
-    enhanced_ui_state: OnceLock<Arc<Mutex<EnhancedUiState>>>,
-    /// Set once this window's app is known not to implement
-    /// `AXEnhancedUserInterface`, so the steady-state check
-    /// in [`Self::disable_enhanced_ui`] is a relaxed atomic load instead of
-    /// acquiring the PID lock from every `par_iter_mut` worker.
-    enhanced_ui_absent: AtomicBool,
+    mover: Arc<WindowMover>,
 
     /// The last title read off the element, cached because reading one is a
     /// synchronous cross-process call and many callers want it for every
@@ -796,10 +919,7 @@ impl WindowOS {
             vertical_padding: 0,
             horizontal_padding: 0,
             border_radius: OnceLock::new(),
-            pid: OnceLock::new(),
-            app_reference: OnceLock::new(),
-            enhanced_ui_state: OnceLock::new(),
-            enhanced_ui_absent: AtomicBool::new(false),
+            mover: Arc::new(WindowMover::new(id, element.clone())),
             title: RwLock::new(None),
             role: OnceLock::new(),
             subrole: OnceLock::new(),
@@ -881,95 +1001,14 @@ impl WindowOS {
                 && subrole.as_deref() == Some(kAXFloatingWindowSubrole))
     }
 
-    fn app_reference(&self) -> Option<CFRetained<AXUIWrapper>> {
-        self.app_reference
-            .get_or_init(|| {
-                self.pid()
-                    .map(|pid| unsafe { AXUIElementCreateApplication(pid) })
-                    .and_then(AXUIWrapper::from_retained)
-                    .inspect_err(|err| warn!("error getting app reference: {err}"))
-                    .ok()
-            })
-            .clone()
-    }
-
-    /// Suppresses app-driven move/resize animations. The flag is restored
-    /// [`ENHANCED_UI_RESTORE_DELAY`] after the app's last guard drops, by
-    /// [`restore_deferred_enhanced_ui`], so an animation toggles it only once.
-    /// The PID lock covers flag/counter transitions, not the window operations.
-    fn disable_enhanced_ui(&self) -> Option<EnhancedUiGuard> {
-        if self.enhanced_ui_absent.load(Ordering::Relaxed) {
-            return None;
-        }
-        let pid = self.pid().ok()?;
-        let state = self
-            .enhanced_ui_state
-            .get_or_init(|| enhanced_ui_state(pid))
-            .clone();
-        let app_element = self.app_reference()?;
-        let window_id = self.id;
-        match acquire_enhanced_ui(
-            state,
-            pid,
-            || {
-                read_enhanced_ui(&app_element).inspect(|flag| {
-                    debug!(
-                        target: "paneru::ax_diagnostics",
-                        pid,
-                        window_id,
-                        ?flag,
-                        "read AXEnhancedUserInterface"
-                    );
-                })
-            },
-            || set_enhanced_ui(&app_element, false, pid, window_id),
-            || {
-                let restore_element = app_element.clone();
-                Box::new(move || set_enhanced_ui(&restore_element, true, pid, window_id))
-            },
-        ) {
-            Ok((acquired, guard)) => {
-                if acquired == EnhancedUiAcquired::Unsupported {
-                    debug!(
-                        target: "paneru::ax_diagnostics",
-                        pid,
-                        window_id,
-                        "attribute unsupported; skipping enhanced UI workaround"
-                    );
-                    self.enhanced_ui_absent.store(true, Ordering::Relaxed);
-                }
-                guard
-            }
-            Err(err) => {
-                warn!(pid, window_id, "error reading enhanced UI: {err}");
-                None
-            }
-        }
-    }
-
     fn set_ax_position(&mut self, origin: Origin) {
-        let mut point = CGPoint::new(
-            f64::from(origin.x + self.horizontal_padding),
-            f64::from(origin.y + self.vertical_padding),
-        );
-        let position_ref = unsafe {
-            AXValueCreate(
-                kAXValueTypeCGPoint,
-                NonNull::from(&mut point).as_ptr().cast(),
-            )
-        };
-        if let Ok(position) = AXUIWrapper::from_retained(position_ref) {
-            unsafe {
-                AXUIElementSetAttributeValue(
-                    self.ax_element.as_ptr(),
-                    CFString::from_static_str(kAXPositionAttribute).as_ref(),
-                    position.as_ref(),
-                )
-            };
-            let size = self.frame.size();
-            self.frame.min = origin;
-            self.frame.max = origin + size;
-        }
+        self.mover.set_position(self.padded(origin));
+        self.frame = IRect::from_corners(origin, origin + self.frame.size());
+    }
+
+    /// Where the OS window goes for a padded frame at `origin`.
+    fn padded(&self, origin: Origin) -> Origin {
+        origin + Origin::new(self.horizontal_padding, self.vertical_padding)
     }
 
     fn set_ax_size(&mut self, size: Size) {
@@ -1167,7 +1206,7 @@ impl WindowApi for WindowOS {
             trace!("already in position.");
             return;
         }
-        let _enhanced_ui = self.disable_enhanced_ui();
+        let _enhanced_ui = self.mover.disable_enhanced_ui();
         self.set_ax_position(origin);
     }
 
@@ -1179,7 +1218,7 @@ impl WindowApi for WindowOS {
         }
         let previous_frame = self.frame;
         let target_origin = previous_frame.min;
-        let _enhanced_ui = self.disable_enhanced_ui();
+        let _enhanced_ui = self.mover.disable_enhanced_ui();
         self.set_ax_size(size);
 
         let mut previous_observed_frame = previous_frame;
@@ -1353,19 +1392,7 @@ impl WindowApi for WindowOS {
     }
 
     fn pid(&self) -> Result<Pid> {
-        self.pid
-            .get_or_init(|| {
-                let pid: Pid = unsafe {
-                    NonNull::new_unchecked(self.ax_element.as_ptr::<Pid>())
-                        .byte_add(0x10)
-                        .read()
-                };
-                (pid != 0).then_some(pid).ok_or(Error::InvalidInput(format!(
-                    "can not get pid from {:?}.",
-                    self.ax_element
-                )))
-            })
-            .clone()
+        self.mover.pid()
     }
 
     fn set_padding(&mut self, padding: WindowPadding) {

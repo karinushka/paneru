@@ -471,6 +471,7 @@ fn swipe_gesture(
             0.0
         };
 
+        let rubber_band = has_gesture_event && config.swipe_gesture_rubber_band();
         if let Some(scrolling) = scrolling.as_mut() {
             // Native modifier-scroll events already include macOS momentum.
             // Add synthetic inertia only for raw multi-finger gestures.
@@ -484,7 +485,7 @@ fn swipe_gesture(
             };
             scrolling.is_user_swiping = true;
             scrolling.last_event = time.elapsed();
-            scrolling.rubber_band = has_gesture_event;
+            scrolling.rubber_band = rubber_band;
             scrolling.position +=
                 total_delta * viewport_width * direction_modifier * swipe_sensitivity;
         } else if let Ok(mut entity_commands) = commands.get_entity(*entity) {
@@ -494,7 +495,7 @@ fn swipe_gesture(
                     + total_delta * viewport_width * direction_modifier * swipe_sensitivity,
                 is_user_swiping: !touchpad_up,
                 last_event: time.elapsed(),
-                rubber_band: has_gesture_event,
+                rubber_band,
                 ends: None,
             });
         }
@@ -702,6 +703,9 @@ fn apply_scrolling_constraints(
         });
         position.x = round_px(shown);
     } else {
+        if !scroll.is_user_swiping && end_past(scroll.position, ends).is_some() {
+            scroll.velocity = 0.0;
+        }
         scroll.position = scroll.position.clamp(ends.0, ends.1);
         position.x = round_px(scroll.position);
     }

@@ -6865,6 +6865,76 @@ fn duplicate_touchpad_up_after_release_does_not_zero_spring_velocity() {
 }
 
 #[test]
+fn gesture_rubber_band_false_clamps_hard_at_strip_edges_and_stops_inertia() {
+    let config = Config::try_from(
+        "[options]\nauto_center = false\n[swipe]\ncontinuous = false\n[swipe.gesture]\nfingers_count = 3\nrubber_band = false\n",
+    )
+    .expect("valid rubber_band=false config");
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+    let x = |harness: &mut TestHarness| harness.world().get::<Position>(strip).expect("strip").x;
+    let right_edge = TEST_DISPLAY_WIDTH - 3 * TEST_WINDOW_WIDTH;
+    assert_eq!(x(&mut harness), 0);
+
+    // Dragging past the left edge (x > 0) stays clamped at 0.
+    harness.world().write_message(Event::TouchpadDown);
+    for _ in 0..5 {
+        harness.world().write_message(Event::Swipe {
+            delta: -0.05,
+            fingers: 3,
+            distance_cm: 0.0,
+            elapsed_secs: Some(0.02),
+        });
+        harness.advance(Duration::from_millis(20));
+        assert_eq!(
+            x(&mut harness),
+            0,
+            "rubber_band = false must never stretch past the left edge"
+        );
+    }
+    harness.world().write_message(Event::TouchpadUp);
+
+    // Hitting the hard edge on release clears velocity and finishes Scrolling promptly.
+    harness.advance(Duration::from_millis(160));
+    assert_eq!(x(&mut harness), 0);
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none(),
+        "inertia hitting a clamped edge with rubber_band = false must settle immediately"
+    );
+
+    // Flicking fast toward the right edge stops hard at right_edge without overshooting.
+    harness.world().write_message(Event::TouchpadDown);
+    for _ in 0..8 {
+        harness.world().write_message(Event::Swipe {
+            delta: 0.08,
+            fingers: 3,
+            distance_cm: 0.0,
+            elapsed_secs: Some(0.01),
+        });
+        harness.advance(Duration::from_millis(20));
+        assert!(
+            x(&mut harness) >= right_edge,
+            "rubber_band = false must never stretch past right_edge ({right_edge}), got {}",
+            x(&mut harness)
+        );
+    }
+    harness.world().write_message(Event::TouchpadUp);
+    harness.advance(Duration::from_millis(160));
+    assert_eq!(x(&mut harness), right_edge);
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none(),
+        "Scrolling must clear once clamped at the right edge"
+    );
+}
+
+#[test]
 fn stretched_swipe_interrupted_by_workspace_switch_restores_bound_on_return() {
     let config = Config::try_from(
         "default_workspaces = 2\n[options]\nswipe_gesture_fingers = 3\ncontinuous_swipe = false\nauto_center = false\n",

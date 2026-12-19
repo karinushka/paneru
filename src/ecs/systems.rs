@@ -2270,6 +2270,17 @@ pub(super) fn restore_enhanced_ui() {
     crate::manager::restore_deferred_enhanced_ui(false);
 }
 
+/// How long exit waits for moves already being written. One write makes up to
+/// three accessibility calls, and each gives up after 250 ms. Apps are waited
+/// for at the same time, so this is the most they can add together.
+const EXIT_WRITE_WAIT: Duration = Duration::from_secs(1);
+
+/// Stops the position writer ahead of [`cleanup_on_exit`], so no earlier move
+/// lands on top of the frames that restores.
+pub(super) fn stop_position_writes(writer: Res<PositionWriter>) {
+    writer.close(EXIT_WRITE_WAIT);
+}
+
 /// Restores user-visible window state before Paneru shuts down: clears any
 /// brightness dim, removes the dim/border overlay window, and centers every
 /// tiled window on its own display: the one whose strip holds it, else the

@@ -73,6 +73,10 @@ impl PositionWriterApi for HeldWriter {
         let held = self.0.lock().unwrap();
         held.writes.iter().any(|(id, _)| *id == window_id)
     }
+
+    fn close(&self, _: Duration) {
+        self.0.lock().unwrap().writes.clear();
+    }
 }
 
 const FRAME: Duration = Duration::from_millis(20);
@@ -364,4 +368,26 @@ fn layout_waiters_wait_for_pending_moves() {
     writer.release();
     harness.advance(FRAME * 2);
     assert_eq!(settled.try_recv().ok(), Some(Response::LayoutWaitComplete));
+}
+
+/// A move that lands after exit has centered the windows would leave one
+/// where the layout parked it, out of reach once Paneru is gone.
+#[test]
+fn exit_drops_pending_moves_before_it_centers_windows() {
+    use bevy::app::{AppExit, Last};
+
+    let mut harness = tiled();
+    let writer = HeldWriter::install(&mut harness);
+    writer.hold(1);
+    harness.world().write_message(center());
+    harness.advance(Duration::from_secs(2));
+    assert!(is_pending(&mut harness, 1));
+
+    let world = harness.world();
+    world.write_message(AppExit::Success);
+    world.run_schedule(Last);
+    let centered = real_frame(&harness, 0).min;
+    writer.release();
+
+    assert_eq!(real_frame(&harness, 1).min, centered);
 }

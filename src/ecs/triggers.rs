@@ -471,6 +471,10 @@ pub(super) fn window_focused_trigger(
             focus_state
                 .focus_history
                 .record(workspace_id, entity, unmanaged);
+            if !already_focused && matches!(unmanaged, Some(Unmanaged::Floating)) {
+                ctx.commands
+                    .trigger(crate::ecs::focus::PromoteFloatingLayer(Some(workspace_id)));
+            }
         }
 
         // The restore guard absorbs the OS focus acknowledgment from a restore;

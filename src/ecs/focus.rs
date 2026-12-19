@@ -190,6 +190,7 @@ impl Plugin for FocusEventsPlugin {
             .add_observer(update_tabbed_active_on_focus)
             .add_observer(stray_focus_observer)
             .add_observer(focus_window_trigger)
+            .add_observer(promote_floating_layer)
             .add_observer(raise_window_trigger);
     }
 }
@@ -322,6 +323,11 @@ pub(super) struct FocusWindow {
     pub entity: Entity,
     pub raise: bool,
 }
+
+/// Marks a workspace's [`FloatingLayer`] as in front after a floating window is
+/// deliberately raised (click, Cmd-Tab, `focus unmanaged`, `raise floating`).
+#[derive(BevyEvent)]
+pub(crate) struct PromoteFloatingLayer(pub(crate) Option<WorkspaceId>);
 
 /// Protects command focus until its pending layout has queued movement targets.
 #[derive(Component)]
@@ -821,6 +827,38 @@ fn focus_window_trigger(
         window.focus_without_raise(psn, focused_window, focused_psn);
     } else {
         window.focus_with_raise(psn);
+        if matches!(
+            windows.get_managed(entity),
+            Some((_, _, Some(Unmanaged::Floating)))
+        ) {
+            commands.trigger(PromoteFloatingLayer(None));
+        }
+    }
+}
+
+fn promote_floating_layer(
+    trigger: On<PromoteFloatingLayer>,
+    mut floating_layers: Query<&mut FloatingLayer>,
+    active_strip: Query<(&LayoutStrip, &ChildOf), With<ActiveWorkspaceMarker>>,
+    mut commands: Commands,
+) {
+    let active = active_strip.single().ok();
+    let Some(workspace_id) = trigger
+        .event()
+        .0
+        .or_else(|| active.map(|(strip, _)| strip.id()))
+    else {
+        return;
+    };
+    if let Some(mut layer) = floating_layers
+        .iter_mut()
+        .find(|layer| layer.workspace_id == workspace_id)
+    {
+        if !layer.front {
+            layer.front = true;
+        }
+    } else if let Some((_, child)) = active {
+        commands.spawn((FloatingLayer::new(workspace_id), ChildOf(child.parent())));
     }
 }
 

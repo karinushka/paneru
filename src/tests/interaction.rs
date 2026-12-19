@@ -2380,6 +2380,16 @@ fn toggle_floating_layer_flips_state() {
 
 #[test]
 fn toggle_floating_layer_focuses_and_raises_target_tier() {
+    fn layer_front(world: &mut World) -> bool {
+        let mut query = world.query::<&FloatingLayer>();
+        query
+            .query(world)
+            .iter()
+            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
+            .expect("active workspace has FloatingLayer")
+            .front
+    }
+
     let config = Config::try_from(
         r#"
 [options]
@@ -2402,15 +2412,18 @@ floating = true
         Event::Command {
             command: Command::Window(Operation::FocusManaged),
         },
-        // First toggle flips front: true -> false (managed tier stays in front).
+        // First toggle from tile 0 switches straight to the floating tier in one press.
         Event::Command {
             command: Command::Window(Operation::ToggleFloatingLayer),
         },
-        // Second toggle flips front: false -> true (raises and focuses floating tier).
+        // Second toggle from float 10 buries floats and returns to tile 0 in one press.
         Event::Command {
             command: Command::Window(Operation::ToggleFloatingLayer),
         },
-        // Third toggle flips front: true -> false (raises and focuses managed tier).
+        // Manual OS focus (e.g. Cmd-Tab / click) onto float 9 while layer is behind
+        // promotes FloatingLayer.front back to true.
+        Event::WindowFocused { window_id: 9 },
+        // One press of togglefloatlayer from the manually focused float returns to tiles.
         Event::Command {
             command: Command::Window(Operation::ToggleFloatingLayer),
         },
@@ -2421,17 +2434,17 @@ floating = true
         .with_windows(3)
         .with_window(9, |window| window.subrole = "AXDialog".to_string())
         .with_window(10, |window| window.subrole = "AXDialog".to_string())
-        .on_iteration(3, |world, state| {
-            assert_focused!(world, 0);
-            let raised = state.take_raised();
-            assert_eq!(raised.last(), Some(&0), "focused managed tile raised last");
-            assert!(
-                !raised.contains(&9) && !raised.contains(&10),
-                "floats must stay behind when toggling to tiled tier: {raised:?}"
-            );
+        .on_iteration(0, |_world, state| {
+            // Prepare OS focus state for the manual WindowFocused(10) on step 1.
+            state.set_focused_window(10);
         })
-        .on_iteration(4, |world, state| {
+        .on_iteration(2, |world, state| {
+            assert_focused!(world, 0);
+            let _ = state.take_raised();
+        })
+        .on_iteration(3, |world, state| {
             assert_focused!(world, 10);
+            assert!(layer_front(world));
             let raised = state.take_raised();
             assert_eq!(
                 raised,
@@ -2439,8 +2452,9 @@ floating = true
                 "sibling float raised before target float, target raised last: {raised:?}"
             );
         })
-        .on_iteration(5, |world, state| {
+        .on_iteration(4, |world, state| {
             assert_focused!(world, 0);
+            assert!(!layer_front(world));
             let raised = state.take_raised();
             assert_eq!(raised.last(), Some(&0), "focused managed tile raised last");
             assert!(
@@ -2450,6 +2464,205 @@ floating = true
             assert!(
                 !raised.contains(&9) && !raised.contains(&10),
                 "floats must stay behind when toggling back to tiled tier: {raised:?}"
+            );
+            // Prepare OS focus state for the manual WindowFocused(9) on step 5.
+            state.set_focused_window(9);
+        })
+        .on_iteration(5, |world, state| {
+            assert_focused!(world, 9);
+            assert!(
+                layer_front(world),
+                "manual OS focus onto a float must promote FloatingLayer.front"
+            );
+            let _ = state.take_raised();
+        })
+        .on_iteration(6, |world, state| {
+            assert_focused!(world, 0);
+            assert!(!layer_front(world));
+            let raised = state.take_raised();
+            assert_eq!(raised.last(), Some(&0), "focused managed tile raised last");
+            assert!(
+                !raised.contains(&9) && !raised.contains(&10),
+                "single toggle after manual float focus must bury floats: {raised:?}"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn ffm_hover_vs_click_on_buried_float_layer_state() {
+    use crate::events::MouseButton;
+    use crate::platform::Modifiers;
+    use objc2_core_foundation::CGPoint;
+
+    fn layer_front(world: &mut World) -> bool {
+        let mut query = world.query::<&FloatingLayer>();
+        query
+            .query(world)
+            .iter()
+            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
+            .expect("active workspace has FloatingLayer")
+            .front
+    }
+
+    let config = Config::try_from(
+        r#"
+[options]
+focus_follows_mouse = true
+
+[bindings]
+
+[windows.dialogs]
+title = ".*"
+subrole = "AXDialog"
+floating = true
+"#,
+    )
+    .expect("config should parse");
+
+    let float_frame = IRect::from_corners(
+        IVec2::new(TEST_WINDOW_WIDTH + 100, 100),
+        IVec2::new(TEST_DISPLAY_WIDTH - 50, 500),
+    );
+    let float_center = float_frame.center();
+    let float_point = CGPoint {
+        x: f64::from(float_center.x),
+        y: f64::from(float_center.y),
+    };
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        // Put the floating layer behind: tile 0 -> float 9 -> tile 0 (front = false).
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        // Non-raising FFM hover onto float 9 focuses it without promoting FloatingLayer.
+        Event::MouseMoved {
+            point: float_point,
+            modifiers: Modifiers::empty(),
+        },
+        // One press of togglefloatlayer from the FFM-focused float still returns to tile 0.
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        // Hover again (front stays false), then click float 9 -> promotes FloatingLayer.
+        Event::MouseMoved {
+            point: float_point,
+            modifiers: Modifiers::empty(),
+        },
+        Event::MouseDown {
+            point: float_point,
+            button: MouseButton::Left,
+            modifiers: Modifiers::empty(),
+        },
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_window(9, move |window| {
+            window.subrole = "AXDialog".to_string();
+            window.frame = float_frame;
+        })
+        .on_iteration(2, |world, _state| {
+            assert_focused!(world, 0);
+            assert!(!layer_front(world));
+        })
+        .on_iteration(3, |world, _state| {
+            assert_focused!(world, 9);
+            assert!(
+                !layer_front(world),
+                "non-raising FFM hover must not promote FloatingLayer.front"
+            );
+        })
+        .on_iteration(4, |world, _state| {
+            assert_focused!(world, 0);
+            assert!(!layer_front(world));
+        })
+        .on_iteration(5, |world, _state| {
+            assert_focused!(world, 9);
+            assert!(!layer_front(world));
+        })
+        .on_iteration(6, |world, _state| {
+            assert!(
+                layer_front(world),
+                "clicking a floating window must promote FloatingLayer.front"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn raise_floating_and_focus_unmanaged_promote_buried_floating_layer() {
+    fn layer_front(world: &mut World) -> bool {
+        let mut query = world.query::<&FloatingLayer>();
+        query
+            .query(world)
+            .iter()
+            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
+            .expect("active workspace has FloatingLayer")
+            .front
+    }
+
+    let config = Config::try_from(
+        r#"
+[options]
+
+[bindings]
+
+[windows.dialogs]
+title = ".*"
+subrole = "AXDialog"
+floating = true
+"#,
+    )
+    .expect("config should parse");
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        Event::Command {
+            command: Command::Window(Operation::RaiseFloating),
+        },
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        Event::Command {
+            command: Command::Window(Operation::FocusUnmanaged),
+        },
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(2)
+        .with_window(9, |window| window.subrole = "AXDialog".to_string())
+        .on_iteration(2, |world, _state| {
+            assert_focused!(world, 0);
+            assert!(!layer_front(world));
+        })
+        .on_iteration(3, |world, _state| {
+            assert_focused!(world, 9);
+            assert!(
+                layer_front(world),
+                "raise floating must promote FloatingLayer.front"
+            );
+        })
+        .on_iteration(4, |world, _state| {
+            assert_focused!(world, 0);
+            assert!(!layer_front(world));
+        })
+        .on_iteration(5, |world, _state| {
+            assert_focused!(world, 9);
+            assert!(
+                layer_front(world),
+                "focus unmanaged must promote FloatingLayer.front"
             );
         })
         .run(commands);
@@ -2487,6 +2700,9 @@ floating = true
         .with_windows(3)
         .with_window(9, |window| window.subrole = "AXDialog".to_string())
         .with_window(10, |window| window.subrole = "AXDialog".to_string())
+        .on_iteration(0, |_world, state| {
+            state.set_focused_window(10);
+        })
         .on_iteration(2, |world, state| {
             assert_focused!(world, 0);
             let _ = state.take_raised();
@@ -2532,6 +2748,11 @@ floating = true
         },
     ];
     if layer_behind {
+        // From a tiled window, the first toggle switches to the floating tier
+        // and the second sends floats behind and returns to the tiled tier.
+        commands.push(Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        });
         commands.push(Event::Command {
             command: Command::Window(Operation::ToggleFloatingLayer),
         });

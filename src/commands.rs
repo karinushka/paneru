@@ -20,7 +20,7 @@ use crate::config::Config;
 use crate::config::snippet::{RuleSubject, SnippetDialect, window_rule_snippet};
 use crate::ecs::display::FloatingLayer;
 use crate::ecs::drag::ColumnInTransit;
-use crate::ecs::focus::{FocusHistory, PageHapticRequest};
+use crate::ecs::focus::{FocusHistory, PageHapticRequest, PromoteFloatingLayer};
 use crate::ecs::layout::{
     Column, LayoutStrip, MIN_WINDOW_HEIGHT, StackItem, clamp_origin_to_viewport, strip_signature,
 };
@@ -813,6 +813,9 @@ fn command_raise_floating(
         .filter(|entity| visible_floats.contains(entity))
         .or_else(|| visible_floats.first().copied());
 
+    if target.is_some() {
+        commands.trigger(PromoteFloatingLayer(Some(workspace_id)));
+    }
     raise_floating_tier(target, visible_floats, &mut commands);
 }
 
@@ -842,41 +845,57 @@ fn command_toggle_floating_layer(
     let active_strip = active_display.active_strip();
     let workspace_id = active_strip.id();
 
+    let visible_floats: Vec<Entity> =
+        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
+            .into_iter()
+            .filter(|&entity| !active_strip.contains(entity))
+            .collect();
+    let floating_target = focus_history
+        .last_floating(workspace_id)
+        .filter(|entity| visible_floats.contains(entity))
+        .or_else(|| visible_floats.first().copied());
+    let managed_target = focus_history
+        .last_managed(workspace_id)
+        .filter(|entity| active_strip.contains(*entity))
+        .or_else(|| active_strip.all_columns().into_iter().next());
+
+    // When both tiers exist on this workspace, switch directly to the opposite
+    // tier of the currently focused window (one press in either direction, even
+    // after manual focus via click, Cmd-Tab, or FFM). Fall back to flipping
+    // `FloatingLayer` when one tier is empty or focus lives elsewhere.
+    let desired_front = match windows.focused().map(|(_, entity)| entity) {
+        Some(entity) if visible_floats.contains(&entity) && managed_target.is_some() => Some(false),
+        Some(entity) if active_strip.contains(entity) && floating_target.is_some() => Some(true),
+        _ => None,
+    };
+
     let floating_front = floating_layers
         .iter_mut()
         .find_map(|mut layer| {
             if layer.workspace_id == workspace_id {
-                layer.flip();
+                match desired_front {
+                    Some(front) => layer.front = front,
+                    None => layer.flip(),
+                }
                 Some(layer.front)
             } else {
                 None
             }
         })
         .unwrap_or_else(|| {
-            // Started in front, so this first toggle puts it behind.
+            // Started in front, so flipping puts it behind unless overridden.
             let mut layer = FloatingLayer::new(workspace_id);
-            layer.flip();
+            match desired_front {
+                Some(front) => layer.front = front,
+                None => layer.flip(),
+            }
             commands.spawn((layer, ChildOf(active_display.entity())));
             layer.front
         });
 
-    let visible_floats: Vec<Entity> =
-        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
-            .into_iter()
-            .filter(|&entity| !active_strip.contains(entity))
-            .collect();
-
     if floating_front {
-        let target = focus_history
-            .last_floating(workspace_id)
-            .filter(|entity| visible_floats.contains(entity))
-            .or_else(|| visible_floats.first().copied());
-        raise_floating_tier(target, visible_floats, &mut commands);
-    } else if let Some(entity) = focus_history
-        .last_managed(workspace_id)
-        .filter(|entity| active_strip.contains(*entity))
-        .or_else(|| active_strip.all_columns().into_iter().next())
-    {
+        raise_floating_tier(floating_target, visible_floats, &mut commands);
+    } else if let Some(entity) = managed_target {
         commands.focus_entity(entity, false);
         commands.trigger(RaiseWindow {
             entity,

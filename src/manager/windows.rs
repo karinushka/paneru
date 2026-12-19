@@ -17,7 +17,7 @@ use objc2_core_foundation::{
 use std::collections::{HashMap, VecDeque};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 use stdext::function_name;
@@ -393,6 +393,10 @@ pub(crate) fn next_enhanced_ui_restore_timeout_ms() -> Option<u32> {
 /// Restores `AXEnhancedUserInterface` on every app whose last window operation
 /// finished more than [`ENHANCED_UI_RESTORE_DELAY`] ago, or on all of them when
 /// `force` (on exit, so no app is left with the flag disabled).
+///
+/// Unless forced, skips an app whose state another thread holds: it can hold
+/// it across accessibility calls the app is slow to answer, and is about to
+/// use the flag, so nothing is due yet.
 pub(crate) fn restore_deferred_enhanced_ui(force: bool) {
     let now = Instant::now();
     let states = ENHANCED_UI_STATES
@@ -401,7 +405,7 @@ pub(crate) fn restore_deferred_enhanced_ui(force: bool) {
         .iter()
         .filter(|(_, state)| {
             force
-                || state.try_lock().map_or(true, |s| {
+                || state.try_lock().is_ok_and(|s| {
                     s.deferred_restore
                         .as_ref()
                         .is_some_and(|(due, _)| now >= *due)
@@ -410,9 +414,17 @@ pub(crate) fn restore_deferred_enhanced_ui(force: bool) {
         .map(|(pid, state)| (*pid, state.clone()))
         .collect::<Vec<_>>();
     for (pid, state) in states {
-        let mut state = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = if force {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        } else {
+            match state.try_lock() {
+                Ok(state) => state,
+                Err(TryLockError::Poisoned(err)) => err.into_inner(),
+                Err(TryLockError::WouldBlock) => continue,
+            }
+        };
         let had_restore = state.deferred_restore.is_some();
         let (_, result) = state.flush(now, force);
         if had_restore && state.deferred_restore.is_none() {
@@ -1780,6 +1792,23 @@ mod tests {
         drop(guard);
         flush(&state).unwrap();
         assert!(enabled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn enhanced_ui_periodic_restore_does_not_wait_for_a_busy_app() {
+        let state = enhanced_ui_state(175_011);
+        let busy = state.lock().unwrap();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let restore = std::thread::spawn(move || {
+            restore_deferred_enhanced_ui(false);
+            done.send(()).unwrap();
+        });
+        let returned = finished.recv_timeout(Duration::from_secs(5));
+        drop(busy);
+        restore.join().unwrap();
+
+        assert!(returned.is_ok(), "waited for the app's lock");
     }
 
     #[test]

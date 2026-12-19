@@ -880,10 +880,16 @@ pub(crate) fn workspace_destroyed_handler(
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn workspace_created_handler(
     mut messages: MessageReader<Event>,
-    displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
+    displays: Query<(
+        &Display,
+        Entity,
+        Option<&DockPosition>,
+        Has<ActiveDisplayMarker>,
+    )>,
     census: Option<Res<crate::ecs::desktop::DesktopCensus>>,
     window_manager: Res<WindowManager>,
     workspaces: Query<&LayoutStrip>,
+    config: Res<Config>,
     mut commands: Commands,
 ) {
     let mut spawned = HashSet::new();
@@ -909,15 +915,15 @@ fn workspace_created_handler(
                     .map(|(d, _)| d.id())
             });
         let owner = target_display_id
-            .and_then(|id| displays.iter().find(|(d, _, _)| d.id() == id))
-            .or_else(|| displays.iter().find(|(_, _, active)| *active));
-        let Some((target_disp, display_entity, _)) = owner else {
+            .and_then(|id| displays.iter().find(|(d, _, _, _)| d.id() == id))
+            .or_else(|| displays.iter().find(|(_, _, _, active)| *active));
+        let Some((target_disp, display_entity, dock, _)) = owner else {
             continue;
         };
         let disp_id = target_disp.id();
         debug!("Workspace create {space_id} on display {disp_id}");
         let strip = LayoutStrip::new(*space_id, 0);
-        let origin = target_disp.bounds().min;
+        let origin = target_disp.actual_display_bounds(dock, &config).min;
         commands.spawn_layout_strip(strip, origin, display_entity, false);
     }
 }
@@ -1648,6 +1654,7 @@ fn switch_virtual_workspace_bind(
     rows.sort_by_key(|(_, strip, _)| strip.virtual_index);
 
     let current_index = rows.iter().position(|(_, _, active)| *active).unwrap_or(0);
+    let visible_origin = active_display.actual_bounds(&config).min;
     let next_index = match operation {
         Operation::Virtual(Direction::South | Direction::East) => {
             if current_index + 1 < rows.len() {
@@ -1658,7 +1665,7 @@ fn switch_virtual_workspace_bind(
                 let target_index = rows[current_index].1.virtual_index + 1;
                 commands.spawn_layout_strip(
                     LayoutStrip::new(workspace_id, target_index),
-                    active_display.bounds().min,
+                    visible_origin,
                     active_display.entity(),
                     true,
                 );
@@ -1677,7 +1684,7 @@ fn switch_virtual_workspace_bind(
             else {
                 commands.spawn_layout_strip(
                     LayoutStrip::new(workspace_id, *target_virtual_index),
-                    active_display.bounds().min,
+                    visible_origin,
                     active_display.entity(),
                     true,
                 );
@@ -1696,7 +1703,7 @@ fn switch_virtual_workspace_bind(
 
             commands.spawn_layout_strip(
                 LayoutStrip::new(workspace_id, next_virtual_index),
-                active_display.bounds().min,
+                visible_origin,
                 active_display.entity(),
                 true,
             );

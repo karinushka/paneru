@@ -325,26 +325,30 @@ pub fn gather_displays(window_manager: Res<WindowManager>, mut commands: Command
     }
 }
 
-/// Pre-creates additional (empty) virtual workspaces on every physical space,
-/// so that `config.default_workspaces()` virtual workspaces exist right after
-/// startup instead of only being created on first use.
+/// Syncs the initial `virtual_index: 0` strip origins onto each display's
+/// padded, dock-inset viewport (once `ReadDisplayProperties` and
+/// `gather_initial_processes` have populated `DockPosition`, notch/menubar
+/// overrides, and `Config`) and pre-creates additional empty virtual
+/// workspaces when `config.default_workspaces() > 1`.
 ///
-/// Must run after [`gather_displays`], which spawns the `virtual_index: 0`
-/// strip for every physical space.
+/// Must run after [`gather_displays`] and [`gather_initial_processes`].
 pub fn initialise_workspaces(
-    strips: Query<(&LayoutStrip, &ChildOf, &Position)>,
+    mut strips: Query<(&LayoutStrip, &ChildOf, &mut Position)>,
+    displays: DisplayViewports,
     config: Res<Config>,
     mut commands: Commands,
 ) {
     let wanted = config.default_workspaces();
-    if wanted <= 1 {
-        return;
-    }
-
     let mut seen = HashSet::new();
-    for (strip, child_of, origin) in &strips {
+    for (strip, child_of, mut origin) in &mut strips {
         if strip.virtual_index != 0 || !seen.insert((strip.id(), child_of.parent())) {
             continue;
+        }
+        if let Ok((display, dock)) = displays.get(child_of.parent()) {
+            let viewport_min = display.actual_display_bounds(dock, &config).min;
+            if origin.0 != viewport_min {
+                origin.0 = viewport_min;
+            }
         }
         for virtual_index in 1..wanted {
             commands.spawn_layout_strip(

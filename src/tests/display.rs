@@ -4633,3 +4633,301 @@ fn test_parked_window_rightward_and_downward_escapes_are_reparked() {
         "unlock verification must re-park a window pushed right onto an adjacent display"
     );
 }
+
+fn attach_left_dock_on_display_properties(harness: &mut TestHarness, display_id: u32, width: i32) {
+    use crate::ecs::ReadDisplayProperties;
+
+    harness.world().add_observer(
+        move |trigger: On<ReadDisplayProperties>,
+              displays: Query<&Display>,
+              mut commands: Commands| {
+            let entity = trigger.event().0;
+            if displays.get(entity).is_ok_and(|d| d.id() == display_id) {
+                commands.entity(entity).insert(DockPosition::Left(width));
+            }
+        },
+    );
+}
+
+fn asymmetric_padded_config() -> Config {
+    (
+        MainOptions {
+            padding_top: Some(6),
+            padding_right: Some(8),
+            padding_bottom: Some(10),
+            padding_left: Some(14),
+            ..MainOptions::default()
+        },
+        vec![],
+    )
+        .into()
+}
+
+/// Without session restore, startup must still place an unfocused display's
+/// initial row inside its edge padding and left Dock once `ReadDisplayProperties`
+/// has run.
+#[test]
+fn test_startup_without_restore_places_unfocused_display_inside_padded_viewport() {
+    const LEFT_DOCK: i32 = 72;
+
+    let mut harness = TestHarness::new()
+        .with_config(asymmetric_padded_config())
+        .with_windows(1)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        );
+    attach_left_dock_on_display_properties(&mut harness, EXT_DISPLAY_ID, LEFT_DOCK);
+
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let origin = Origin::new(0, -TEST_WINDOW_HEIGHT);
+    harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        EXT_WORKSPACE_ID,
+        300,
+        IRect::from_corners(origin, origin + size),
+    );
+
+    harness
+        .on_iteration(0, |world, state| {
+            let ext_bounds = world
+                .query::<&Display>()
+                .iter(world)
+                .find(|display| display.id() == EXT_DISPLAY_ID)
+                .expect("external display exists")
+                .bounds();
+            let frame = state.create_window(300).frame();
+            assert_eq!(
+                frame.min,
+                ext_bounds.min + Origin::new(14 + LEFT_DOCK, 6),
+                "unfocused startup window {frame:?} must start inside padding + left Dock"
+            );
+        })
+        .run(vec![Event::MenuOpened { window_id: 0 }]);
+}
+
+/// Unplugging an external display migrates its windows into a parked virtual
+/// row on the remaining display; switching to that row must place it inside
+/// the remaining display's padding and left Dock.
+#[test]
+fn test_unplug_migrated_parked_row_lands_inside_padded_viewport() {
+    const LEFT_DOCK: i32 = 64;
+
+    let mut harness = TestHarness::new()
+        .with_config(asymmetric_padded_config())
+        .with_windows(1)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        );
+    attach_left_dock_on_display_properties(&mut harness, TEST_DISPLAY_ID, LEFT_DOCK);
+
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let origin = Origin::new(0, -TEST_WINDOW_HEIGHT);
+    harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        EXT_WORKSPACE_ID,
+        100,
+        IRect::from_corners(origin, origin + size),
+    );
+
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+
+    // Unplug external display and move its window onto the primary display's space.
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    harness
+        .mock_state
+        .update_window(100, |window| window.workspace_id = TEST_WORKSPACE_ID);
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(3));
+
+    // Switch South to the newly migrated parked virtual row.
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::Virtual(Direction::South)),
+    }]);
+
+    let frame = harness.mock_state.create_window(100).frame();
+    assert_eq!(
+        frame.min,
+        Origin::new(14 + LEFT_DOCK, TEST_MENUBAR_HEIGHT + 6),
+        "migrated parked row {frame:?} must land inside padding + left Dock"
+    );
+}
+
+/// When an external display is unplugged (orphaning its strip) and plugged
+/// back in, rescuing the orphan must place the strip inside the reattached
+/// display's padded, dock-inset viewport.
+#[test]
+fn test_rescued_orphan_strip_lands_inside_padded_viewport() {
+    const LEFT_DOCK: i32 = 58;
+    let ext_rect = IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0);
+
+    let mut harness = TestHarness::new()
+        .with_config(asymmetric_padded_config())
+        .with_windows(1)
+        .with_display(EXT_DISPLAY_ID, ext_rect, vec![EXT_WORKSPACE_ID]);
+    attach_left_dock_on_display_properties(&mut harness, EXT_DISPLAY_ID, LEFT_DOCK);
+
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let origin = Origin::new(0, -TEST_WINDOW_HEIGHT);
+    harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        EXT_WORKSPACE_ID,
+        100,
+        IRect::from_corners(origin, origin + size),
+    );
+
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+
+    // Unplug external display without moving its window off EXT_WORKSPACE_ID -> orphan strip.
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(3));
+
+    // Reattach external display at a shifted origin; the observer re-attaches its left Dock.
+    let shifted_rect = IRect::new(200, -EXT_DISPLAY_HEIGHT, 200 + EXT_DISPLAY_WIDTH, 0);
+    harness
+        .mock_state
+        .add_display(EXT_DISPLAY_ID, shifted_rect, vec![EXT_WORKSPACE_ID]);
+    harness.world().write_message(Event::DisplayAdded {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(3));
+
+    let ext_bounds = harness
+        .world()
+        .query::<&Display>()
+        .iter(harness.world())
+        .find(|display| display.id() == EXT_DISPLAY_ID)
+        .expect("reattached external display exists")
+        .bounds();
+    let frame = harness.mock_state.create_window(100).frame();
+    assert_eq!(
+        frame.min,
+        ext_bounds.min + Origin::new(14 + LEFT_DOCK, 6),
+        "rescued orphan window {frame:?} must land inside padding + left Dock of {ext_bounds:?}"
+    );
+}
+
+/// If a display shifts position and receives migrated windows into an empty
+/// unselected row 0 during the same reconciliation pass, `refresh_display_layout`
+/// must not apply the display shift a second time.
+#[test]
+fn test_display_move_and_empty_row_migration_do_not_double_shift() {
+    const LEFT_DOCK: i32 = 50;
+    const SHIFT_X: i32 = 120;
+
+    let mut harness = TestHarness::new()
+        .with_config(asymmetric_padded_config())
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        );
+    attach_left_dock_on_display_properties(&mut harness, TEST_DISPLAY_ID, LEFT_DOCK);
+
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let origin = Origin::new(0, -TEST_WINDOW_HEIGHT);
+    harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        EXT_WORKSPACE_ID,
+        100,
+        IRect::from_corners(origin, origin + size),
+    );
+    harness.mock_state.activate_display(EXT_DISPLAY_ID);
+    harness.mock_state.focus_window(100);
+
+    harness.run(vec![Event::MenuOpened { window_id: 100 }]);
+
+    // Strip row 0 on TEST_DISPLAY_ID is empty; clear SelectedVirtualMarker so
+    // `place_extracted_strip` hits the `!any_selected` reset branch.
+    let empty_row_0 = harness
+        .world()
+        .query::<(Entity, &LayoutStrip)>()
+        .iter(harness.world())
+        .find_map(|(entity, strip)| (strip.id() == TEST_WORKSPACE_ID).then_some(entity))
+        .expect("primary display empty row 0 exists");
+    harness
+        .world()
+        .entity_mut(empty_row_0)
+        .remove::<crate::ecs::SelectedVirtualMarker>();
+
+    // Simultaneously unplug EXT_DISPLAY_ID (moving window 100 to TEST_WORKSPACE_ID)
+    // and shift TEST_DISPLAY_ID's bounds horizontally.
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    harness.mock_state.add_display(
+        TEST_DISPLAY_ID,
+        IRect::new(
+            SHIFT_X,
+            0,
+            SHIFT_X + TEST_DISPLAY_WIDTH,
+            TEST_DISPLAY_HEIGHT,
+        ),
+        vec![TEST_WORKSPACE_ID],
+    );
+    harness
+        .mock_state
+        .update_window(100, |window| window.workspace_id = TEST_WORKSPACE_ID);
+    harness.world().write_message(Event::DisplayConfigured {
+        display_id: TEST_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(3));
+
+    let frame = harness.mock_state.create_window(100).frame();
+    assert_eq!(
+        frame.min,
+        Origin::new(SHIFT_X + 14 + LEFT_DOCK, TEST_MENUBAR_HEIGHT + 6),
+        "migrated empty row 0 {frame:?} must land at new viewport origin without double-shifting"
+    );
+}
+
+/// Newly created virtual rows (`VirtualAdd`) and native spaces (`SpaceCreated`)
+/// must spawn at the display's padded, dock-inset viewport origin.
+#[test]
+fn test_virtual_add_and_space_created_spawn_inside_padded_viewport() {
+    const LEFT_DOCK: i32 = 48;
+    const NEW_SPACE_ID: u64 = 999;
+
+    let mut harness = TestHarness::new()
+        .with_config(asymmetric_padded_config())
+        .with_windows(1);
+    attach_left_dock_on_display_properties(&mut harness, TEST_DISPLAY_ID, LEFT_DOCK);
+
+    let expected = Origin::new(14 + LEFT_DOCK, TEST_MENUBAR_HEIGHT + 6);
+    harness
+        .on_iteration(2, move |world, _state| {
+            let mut query = world.query::<(&LayoutStrip, &crate::ecs::Position)>();
+            let virtual_row = query
+                .iter(world)
+                .find(|(strip, _)| strip.id() == TEST_WORKSPACE_ID && strip.virtual_index == 1)
+                .expect("VirtualAdd created row 1");
+            assert_eq!(
+                virtual_row.1.0, expected,
+                "VirtualAdd strip must start at padded, dock-inset viewport origin"
+            );
+
+            let new_space_row = query
+                .iter(world)
+                .find(|(strip, _)| strip.id() == NEW_SPACE_ID)
+                .expect("SpaceCreated spawned strip");
+            assert_eq!(
+                new_space_row.1.0, expected,
+                "SpaceCreated strip must start at padded, dock-inset viewport origin"
+            );
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::Window(Operation::VirtualAdd),
+            },
+            Event::SpaceCreated {
+                space_id: NEW_SPACE_ID,
+            },
+        ]);
+}

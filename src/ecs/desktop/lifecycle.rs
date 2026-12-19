@@ -160,6 +160,7 @@ fn migrate_strips_to_survivor(
             combined,
             display_id,
             &world.displays,
+            &world.config,
             false,
             &mut world.commands,
         );

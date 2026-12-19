@@ -13,15 +13,15 @@ use tracing::debug;
 use super::ops::active_display_id;
 use super::pin::PinnedDesktopWindow;
 use super::{
-    ConfirmCondition, DesktopBridgeState, DesktopCensus, PendingDesktopOp, PendingDesktopOps,
-    StickyWindowMarker, exec_bridge_op, join_window_to_desktops, probe_bridge_if_needed,
-    refresh_census_from_bridge, select_desktop_strip, spawn_desktop_strip,
+    ConfirmCondition, DesktopBridgeState, DesktopCensus, DesktopDisplays, PendingDesktopOp,
+    PendingDesktopOps, StickyWindowMarker, exec_bridge_op, join_window_to_desktops,
+    probe_bridge_if_needed, refresh_census_from_bridge, select_desktop_strip, spawn_desktop_strip,
 };
 use crate::config::{Config, DesktopRuleTarget};
 use crate::ecs::layout::LayoutStrip;
-use crate::ecs::{ActiveDisplayMarker, SelectedVirtualMarker, Unmanaged, WindowProperties};
+use crate::ecs::{SelectedVirtualMarker, Unmanaged, WindowProperties};
 use crate::manager::spaces::{DesktopBridge, DisplaySpaces, SpaceCensus, SpaceId};
-use crate::manager::{Application, Display, Window};
+use crate::manager::{Application, Window};
 use crate::platform::WinID;
 
 /// One-frame spawn marker suppressing automatic `WindowFocused` synthesis when
@@ -41,7 +41,7 @@ type RuleStrips<'w, 's> =
 #[derive(SystemParam)]
 pub(super) struct SpawnRuleWorld<'w, 's> {
     apps: Query<'w, 's, &'static Application>,
-    displays: Query<'w, 's, (Entity, &'static Display, Has<ActiveDisplayMarker>)>,
+    displays: DesktopDisplays<'w, 's>,
     strips: RuleStrips<'w, 's>,
     config: Res<'w, Config>,
     census: ResMut<'w, DesktopCensus>,
@@ -292,6 +292,7 @@ fn place_spawned_window_on_strip(
             new_strip,
             display_id,
             &world.displays,
+            &world.config,
             false,
             &mut world.commands,
         );

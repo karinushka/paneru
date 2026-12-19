@@ -8,7 +8,7 @@ use bevy::ecs::message::MessageReader;
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With};
 use bevy::ecs::schedule::IntoScheduleConfigs;
-use bevy::ecs::system::{Commands, NonSend, Query, Res};
+use bevy::ecs::system::{Commands, NonSend, Query, Res, ResMut, SystemParam};
 use bevy::ecs::world::World;
 use bevy::math::IRect;
 use bevy::platform::collections::HashSet;
@@ -36,7 +36,6 @@ use crate::platform::{PlatformCallbacks, WinID, WorkspaceId};
 use crate::util::{read_screen_property, round_px};
 use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::ecs::resource::Resource;
-use bevy::ecs::system::ResMut;
 
 const ORPHANED_SPACES_TIMEOUT_SEC: u64 = 30;
 const DISPLAY_SETTLE_DELAY: Duration = Duration::from_millis(350);
@@ -279,6 +278,47 @@ fn display_change_handler(
     commands.trigger(SendMessageTrigger(Event::SpaceChanged));
 }
 
+/// Raw display bounds (for off-screen parking) paired with the padded,
+/// dock-inset viewport (for visible and restorable strip origins).
+fn display_bounds_and_viewport(world: &World, display_entity: Entity) -> Option<(IRect, IRect)> {
+    let display = world.get::<Display>(display_entity)?;
+    let raw = display.bounds();
+    let viewport = world.get_resource::<Config>().map_or(raw, |config| {
+        display.actual_display_bounds(world.get::<DockPosition>(display_entity), config)
+    });
+    Some((raw, viewport))
+}
+
+#[derive(SystemParam)]
+pub(crate) struct ReconcileContext<'w, 's> {
+    window_manager: Res<'w, WindowManager>,
+    config: Res<'w, Config>,
+    time: Res<'w, Time>,
+    state: ResMut<'w, DisplayReconcileState>,
+    commands: Commands<'w, 's>,
+}
+
+type ReconcileDisplays<'w, 's> =
+    Query<'w, 's, (&'static mut Display, Entity, Option<&'static DockPosition>)>;
+
+fn snapshot_strip_viewports(
+    workspaces: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    displays: &ReconcileDisplays,
+    config: &Config,
+) -> HashMap<Entity, IRect> {
+    let display_viewports: HashMap<Entity, IRect> = displays
+        .iter()
+        .map(|(display, entity, dock)| (entity, display.actual_display_bounds(dock, config)))
+        .collect();
+    workspaces
+        .iter()
+        .filter_map(|(_, entity, child)| {
+            let viewport = display_viewports.get(&child?.parent())?;
+            Some((entity, *viewport))
+        })
+        .collect()
+}
+
 /// Full reconciliation of the ECS display set against the OS truth.
 ///
 /// Runs after a brief quiet period following wake or a display notification.
@@ -288,11 +328,8 @@ fn display_change_handler(
 pub(crate) fn reconcile_displays(
     mut messages: MessageReader<Event>,
     workspaces: Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
-    mut displays: Query<(&mut Display, Entity)>,
-    window_manager: Res<WindowManager>,
-    time: Res<Time>,
-    mut state: ResMut<DisplayReconcileState>,
-    mut commands: Commands,
+    mut displays: ReconcileDisplays,
+    mut ctx: ReconcileContext,
 ) {
     let needs_reconcile = messages.read().fold(false, |changed, event| {
         changed
@@ -308,24 +345,25 @@ pub(crate) fn reconcile_displays(
             )
     });
     if needs_reconcile {
-        state.pending = Some(Timer::new(DISPLAY_SETTLE_DELAY, TimerMode::Once));
-        state.retry_index = 0;
-        state.verify_again = true;
+        ctx.state.pending = Some(Timer::new(DISPLAY_SETTLE_DELAY, TimerMode::Once));
+        ctx.state.retry_index = 0;
+        ctx.state.verify_again = true;
         return;
     }
 
-    let Some(timer) = state.pending.as_mut() else {
+    let Some(timer) = ctx.state.pending.as_mut() else {
         return;
     };
-    timer.tick(time.delta());
+    timer.tick(ctx.time.delta());
     if !timer.is_finished() {
         return;
     }
-    state.pending = None;
+    ctx.state.pending = None;
 
     debug!("Reconciling displays against OS after wake / resize / configure");
 
-    let mut present_displays: HashMap<CGDirectDisplayID, _> = window_manager
+    let mut present_displays: HashMap<CGDirectDisplayID, _> = ctx
+        .window_manager
         .0
         .present_displays()
         .into_iter()
@@ -335,25 +373,15 @@ pub(crate) fn reconcile_displays(
         || present_displays
             .values()
             .any(|(_, spaces)| spaces.is_empty());
-    if incomplete && state.defer_incomplete_scan(present_displays.is_empty()) {
+    if incomplete && ctx.state.defer_incomplete_scan(present_displays.is_empty()) {
         return;
     }
 
-    let previous_bounds: HashMap<Entity, IRect> = displays
-        .iter()
-        .map(|(display, entity)| (entity, display.bounds()))
-        .collect();
-    let previous_parents: HashMap<Entity, IRect> = workspaces
-        .iter()
-        .filter_map(|(_, entity, child)| {
-            let bounds = previous_bounds.get(&child?.parent())?;
-            Some((entity, *bounds))
-        })
-        .collect();
+    let mut previous_parents = snapshot_strip_viewports(&workspaces, &displays, &ctx.config);
 
     let existing_displays: HashMap<CGDirectDisplayID, _> = displays
         .iter()
-        .map(|(display, workspaces)| (display.id(), (display, workspaces)))
+        .map(|(display, entity, _)| (display.id(), (display, entity)))
         .collect();
 
     let present_ids = present_displays.keys().copied().collect::<HashSet<_>>();
@@ -365,7 +393,7 @@ pub(crate) fn reconcile_displays(
             error!("Unable to find removed display: {display_id}");
             continue;
         };
-        remove_display(display, &workspaces, &displays, &mut commands);
+        remove_display(display, &workspaces, &displays, &mut ctx.commands);
     }
 
     // Displays that appeared while we were away.
@@ -374,7 +402,13 @@ pub(crate) fn reconcile_displays(
             error!("Unable to find added display: {display_id}");
             continue;
         };
-        add_display(display, &workspace_ids, &workspaces, &mut commands);
+        add_display(
+            display,
+            &workspace_ids,
+            &workspaces,
+            &ctx.config,
+            &mut ctx.commands,
+        );
     }
 
     // Displays that are still present: refresh their bounds (resolution or
@@ -388,24 +422,30 @@ pub(crate) fn reconcile_displays(
             &workspace_ids,
             &mut displays,
             &workspaces,
-            &mut commands,
+            &ctx.config,
+            &mut ctx.commands,
         );
     }
 
-    commands.queue(move |world: &mut World| {
-        migrate_moved_windows_across_displays(world);
+    ctx.commands.queue(move |world: &mut World| {
+        let mut reset_origins = EntityHashSet::default();
+        migrate_moved_windows_across_displays_inner(world, &mut reset_origins);
+        for entity in reset_origins {
+            previous_parents.remove(&entity);
+        }
         refresh_display_layout(world, &previous_parents);
     });
-    commands.trigger(SendMessageTrigger(Event::DisplayChanged));
-    if state.verify_again {
+    ctx.commands
+        .trigger(SendMessageTrigger(Event::DisplayChanged));
+    if ctx.state.verify_again {
         // A begin-configuration callback can precede the final macOS space
         // assignment even after a quiet period. Verify once more without
         // requiring a second notification from Core Graphics.
-        state.verify_again = false;
-        state.retry_index = 0;
-        state.pending = Some(Timer::new(DISPLAY_VERIFY_DELAY, TimerMode::Once));
+        ctx.state.verify_again = false;
+        ctx.state.retry_index = 0;
+        ctx.state.pending = Some(Timer::new(DISPLAY_VERIFY_DELAY, TimerMode::Once));
     } else {
-        commands.trigger(crate::ecs::setups::DisplaysSettled);
+        ctx.commands.trigger(crate::ecs::setups::DisplaysSettled);
     }
 }
 
@@ -415,7 +455,16 @@ pub(crate) fn reconcile_displays(
 /// that display (populating its empty first workspace, or appending new
 /// virtual workspaces if multiple source workspaces moved or the target
 /// display already has windows).
+#[cfg(test)]
 pub(crate) fn migrate_moved_windows_across_displays(world: &mut World) {
+    let mut reset_origins = EntityHashSet::default();
+    migrate_moved_windows_across_displays_inner(world, &mut reset_origins);
+}
+
+fn migrate_moved_windows_across_displays_inner(
+    world: &mut World,
+    reset_origins: &mut EntityHashSet,
+) {
     let mut seen = HashSet::new();
     let targets: Vec<(Entity, WorkspaceId)> = world
         .query::<(&LayoutStrip, &ChildOf, Has<NativeFullscreenMarker>)>()
@@ -433,11 +482,12 @@ pub(crate) fn migrate_moved_windows_across_displays(world: &mut World) {
             display_entity,
             target_space_id,
             &mut affected_source_spaces,
+            reset_origins,
         );
     }
 
     for source_space_id in affected_source_spaces {
-        compact_workspace_strips(world, source_space_id);
+        compact_workspace_strips_inner(world, source_space_id, Some(reset_origins));
     }
 }
 
@@ -447,11 +497,13 @@ pub(crate) fn migrate_moved_windows_for_space(
     target_space_id: WorkspaceId,
 ) {
     let mut affected_source_spaces = HashSet::new();
+    let mut reset_origins = EntityHashSet::default();
     migrate_moved_windows_to_space(
         world,
         display_entity,
         target_space_id,
         &mut affected_source_spaces,
+        &mut reset_origins,
     );
     for source_space_id in affected_source_spaces {
         compact_workspace_strips(world, source_space_id);
@@ -463,8 +515,10 @@ fn migrate_moved_windows_to_space(
     display_entity: Entity,
     target_space_id: WorkspaceId,
     affected_source_spaces: &mut HashSet<WorkspaceId>,
+    reset_origins: &mut EntityHashSet,
 ) {
-    let Some(display_bounds) = world.get::<Display>(display_entity).map(Display::bounds) else {
+    let Some((display_bounds, viewport)) = display_bounds_and_viewport(world, display_entity)
+    else {
         return;
     };
     let Ok(win_ids) = world
@@ -544,7 +598,7 @@ fn migrate_moved_windows_to_space(
     source_groups.sort_by_key(|(_, space_id, v_idx, _)| (*space_id, *v_idx));
 
     if !source_groups.is_empty() {
-        compact_workspace_strips(world, target_space_id);
+        compact_workspace_strips_inner(world, target_space_id, Some(reset_origins));
     }
 
     for (src_entity, src_space_id, _, moved_in_src) in source_groups {
@@ -559,8 +613,10 @@ fn migrate_moved_windows_to_space(
                 world,
                 display_entity,
                 display_bounds,
+                viewport,
                 target_space_id,
                 extracted,
+                reset_origins,
             );
             apply_width_ratios(world, display_entity, ratios);
         }
@@ -571,8 +627,10 @@ fn place_extracted_strip(
     world: &mut World,
     display_entity: Entity,
     display_bounds: IRect,
+    viewport: IRect,
     target_space_id: WorkspaceId,
     mut extracted: LayoutStrip,
+    reset_origins: &mut EntityHashSet,
 ) {
     // The strip that receives the focused window becomes the active one.
     // Otherwise the old row stays shown and the focused window is scrolled into
@@ -604,7 +662,8 @@ fn place_extracted_strip(
             world
                 .entity_mut(dst_entity)
                 .remove::<PreviousStripPosition>()
-                .insert((Position(display_bounds.min), SelectedVirtualMarker));
+                .insert((Position(viewport.min), SelectedVirtualMarker));
+            reset_origins.insert(dst_entity);
         }
         if holds_focus {
             world.entity_mut(dst_entity).insert(ActiveWorkspaceMarker);
@@ -624,7 +683,7 @@ fn place_extracted_strip(
     let focus = extracted.first();
     let strip_entity = if next_virtual_index == 0 {
         world.spawn((
-            Position(display_bounds.min),
+            Position(viewport.min),
             extracted,
             ChildOf(display_entity),
             SelectedVirtualMarker,
@@ -633,7 +692,7 @@ fn place_extracted_strip(
         world.spawn((
             Position(display_bounds.max - PARKED_STRIP_SLIVER),
             PreviousStripPosition {
-                origin: display_bounds.min,
+                origin: viewport.min,
                 focus,
             },
             extracted,
@@ -650,6 +709,14 @@ fn place_extracted_strip(
 /// remaining `virtual_index` sequence from `0` so that a workspace with
 /// remaining windows never ends up with an empty first workspace (`virtual_index = 0`).
 pub(crate) fn compact_workspace_strips(world: &mut World, workspace_id: WorkspaceId) {
+    compact_workspace_strips_inner(world, workspace_id, None);
+}
+
+fn compact_workspace_strips_inner(
+    world: &mut World,
+    workspace_id: WorkspaceId,
+    mut reset_origins: Option<&mut EntityHashSet>,
+) {
     let mut rows: Vec<(Entity, u32, usize, bool, bool, Option<Entity>)> = world
         .query::<(
             Entity,
@@ -705,7 +772,14 @@ pub(crate) fn compact_workspace_strips(world: &mut World, workspace_id: Workspac
         if (had_active || had_selected || !any_selected)
             && let Some(&(first_entity, _, _, parent)) = populated_rows.first()
         {
-            promote_strip_to_first(world, first_entity, parent, true, had_active);
+            promote_strip_to_first(
+                world,
+                first_entity,
+                parent,
+                true,
+                had_active,
+                reset_origins.as_deref_mut(),
+            );
         }
     } else if !space_has_display {
         for (entity, _, _, _, _, _) in rows {
@@ -723,7 +797,14 @@ pub(crate) fn compact_workspace_strips(world: &mut World, workspace_id: Workspac
         if let Some(mut strip) = world.get_mut::<LayoutStrip>(first_entity) {
             strip.virtual_index = 0;
         }
-        promote_strip_to_first(world, first_entity, parent, had_selected, had_active);
+        promote_strip_to_first(
+            world,
+            first_entity,
+            parent,
+            had_selected,
+            had_active,
+            reset_origins,
+        );
     }
 }
 
@@ -733,6 +814,7 @@ fn promote_strip_to_first(
     parent: Option<Entity>,
     make_selected: bool,
     make_active: bool,
+    reset_origins: Option<&mut EntityHashSet>,
 ) {
     if let Some(prev) = world
         .entity_mut(strip_entity)
@@ -742,10 +824,13 @@ fn promote_strip_to_first(
             pos.0 = prev.origin;
         }
     } else if let Some(display_entity) = parent
-        && let Some(bounds) = world.get::<Display>(display_entity).map(Display::bounds)
+        && let Some((_, viewport)) = display_bounds_and_viewport(world, display_entity)
         && let Some(mut pos) = world.get_mut::<Position>(strip_entity)
     {
-        pos.0 = bounds.min;
+        pos.0 = viewport.min;
+        if let Some(reset_origins) = reset_origins {
+            reset_origins.insert(strip_entity);
+        }
     }
     if make_selected {
         world.entity_mut(strip_entity).insert(SelectedVirtualMarker);
@@ -791,13 +876,14 @@ pub(crate) fn refresh_reparented_strip(world: &mut World, strip_entity: Entity) 
 fn refresh_strip_layout(
     world: &mut World,
     strip_entity: Entity,
-    previous_bounds: Option<IRect>,
+    previous_viewport: Option<IRect>,
     focused: Option<Entity>,
 ) {
     let Some(display_entity) = world.get::<ChildOf>(strip_entity).map(ChildOf::parent) else {
         return;
     };
-    let Some(display_bounds) = world.get::<Display>(display_entity).map(Display::bounds) else {
+    let Some((display_bounds, viewport)) = display_bounds_and_viewport(world, display_entity)
+    else {
         return;
     };
     if let Some(saved) = world
@@ -806,7 +892,7 @@ fn refresh_strip_layout(
     {
         apply_width_ratios(world, display_entity, saved.0);
     }
-    if previous_bounds.is_none() {
+    if previous_viewport.is_none() {
         // A rescued orphan has no usable display-relative scroll offset.
         world.entity_mut(strip_entity).remove::<ManualStripOffset>();
     }
@@ -822,30 +908,29 @@ fn refresh_strip_layout(
         let mut commands = world.commands();
         crate::ecs::workspace::spawn_snap_strip_guard(strip_entity, &mut commands);
     }
+    let parked = display_bounds.max - PARKED_STRIP_SLIVER;
     if let Some(mut position) = world.get_mut::<Position>(strip_entity) {
         let origin = if hidden {
-            display_bounds.max - PARKED_STRIP_SLIVER
-        } else if let Some(previous_bounds) = previous_bounds {
-            position.0 + display_bounds.min - previous_bounds.min
+            parked
+        } else if let Some(previous_viewport) = previous_viewport {
+            position.0 + viewport.min - previous_viewport.min
         } else {
-            display_bounds.min
+            viewport.min
         };
         if position.0 != origin {
             position.0 = origin;
         }
     }
     if let Some(mut previous) = world.get_mut::<PreviousStripPosition>(strip_entity) {
-        previous.origin = previous_bounds.map_or(display_bounds.min, |bounds| {
-            previous.origin + display_bounds.min - bounds.min
+        previous.origin = previous_viewport.map_or(viewport.min, |prev| {
+            previous.origin + viewport.min - prev.min
         });
     }
     if let Some(mut target) = world.get_mut::<RepositionMarker>(strip_entity) {
         target.0 = if hidden {
-            display_bounds.max - PARKED_STRIP_SLIVER
+            parked
         } else {
-            previous_bounds.map_or(display_bounds.min, |bounds| {
-                target.0 + display_bounds.min - bounds.min
-            })
+            previous_viewport.map_or(viewport.min, |prev| target.0 + viewport.min - prev.min)
         };
     }
 
@@ -883,19 +968,23 @@ fn add_display(
     display: Display,
     workspace_ids: &[WorkspaceId],
     existing_strips: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    config: &Config,
     commands: &mut Commands,
 ) {
     let display_id = display.id();
     debug!("Display Added: {display_id}");
 
-    let display_bounds = display.bounds();
+    // Dock/notch properties arrive via `ReadDisplayProperties` immediately
+    // afterwards, and `refresh_display_layout` rebases newly spawned strips
+    // onto the final viewport origin.
+    let initial_viewport = display.actual_display_bounds(None, config);
     let display_entity = commands.spawn(display).id();
     commands.trigger(ReadDisplayProperties(display_entity));
 
     reparent_existing_workspaces(
         workspace_ids,
         display_entity,
-        &display_bounds,
+        &initial_viewport,
         existing_strips,
         commands,
     );
@@ -932,14 +1021,14 @@ pub(crate) fn orphan_strip(
 fn remove_display(
     display: &Display,
     workspaces: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
-    displays: &Query<(&mut Display, Entity)>,
+    displays: &ReconcileDisplays,
     commands: &mut Commands,
 ) {
     let display_id = display.id();
     debug!("Display Removed: {display_id:?}");
-    let Some((display, display_entity)) = displays
+    let Some((display, display_entity, _)) = displays
         .into_iter()
-        .find(|(display, _)| display.id() == display_id)
+        .find(|(display, _, _)| display.id() == display_id)
     else {
         error!("Unable to find removed display!");
         return;
@@ -966,15 +1055,16 @@ fn remove_display(
 fn move_display(
     moved_display: Display,
     workspace_ids: &[WorkspaceId],
-    displays: &mut Query<(&mut Display, Entity)>,
+    displays: &mut ReconcileDisplays,
     existing_strips: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    config: &Config,
     commands: &mut Commands,
 ) {
     let display_id = moved_display.id();
     debug!("Display Moved: {display_id:?}");
-    let Some((mut display, display_entity)) = displays
+    let Some((mut display, display_entity, dock)) = displays
         .iter_mut()
-        .find(|(display, _)| display.id() == display_id)
+        .find(|(display, _, _)| display.id() == display_id)
     else {
         error!("Unable to find moved display!");
         return;
@@ -982,10 +1072,11 @@ fn move_display(
     *display = moved_display;
     commands.trigger(ReadDisplayProperties(display_entity));
 
+    let viewport = display.actual_display_bounds(dock, config);
     reparent_existing_workspaces(
         workspace_ids,
         display_entity,
-        &display.bounds(),
+        &viewport,
         existing_strips,
         commands,
     );
@@ -994,7 +1085,7 @@ fn move_display(
 fn reparent_existing_workspaces(
     workspace_ids: &[WorkspaceId],
     display_entity: Entity,
-    display_bounds: &IRect,
+    viewport: &IRect,
     existing_strips: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
     commands: &mut Commands,
 ) {
@@ -1023,7 +1114,7 @@ fn reparent_existing_workspaces(
 
         if !found {
             // New workspace.
-            let origin = display_bounds.min;
+            let origin = viewport.min;
             debug!("new workspace {id} on display {display_entity}");
             commands.spawn_layout_strip(LayoutStrip::new(id, 0), origin, display_entity, false);
         }

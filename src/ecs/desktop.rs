@@ -20,11 +20,12 @@ use bevy::time::{Time, Timer, TimerMode, Virtual};
 use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{debug, warn};
 
+use crate::config::Config;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, FocusedMarker, Initializing, PostUpdateSet,
-    PreUpdateSet, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt as _, Unmanaged,
-    UpdateSet,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, FocusedMarker, Initializing,
+    PostUpdateSet, PreUpdateSet, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt as _,
+    Unmanaged, UpdateSet,
 };
 use crate::events::Event;
 use crate::manager::spaces::{
@@ -521,16 +522,31 @@ pub(super) fn select_desktop_strip<'a>(
         .map(|(entity, _, _)| entity)
 }
 
+pub(super) type DesktopDisplays<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Display,
+        Option<&'static DockPosition>,
+        Has<ActiveDisplayMarker>,
+    ),
+>;
+
 /// Spawns `strip` onto `display_id` if that display exists in ECS.
 pub(super) fn spawn_desktop_strip(
     strip: LayoutStrip,
     display_id: CGDirectDisplayID,
-    displays: &Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
+    displays: &DesktopDisplays,
+    config: &Config,
     active: bool,
     commands: &mut Commands,
 ) {
-    if let Some((disp_entity, disp, _)) = displays.iter().find(|(_, d, _)| d.id() == display_id) {
-        commands.spawn_layout_strip(strip, disp.bounds().min, disp_entity, active);
+    if let Some((disp_entity, disp, dock, _)) =
+        displays.iter().find(|(_, d, _, _)| d.id() == display_id)
+    {
+        let origin = disp.actual_display_bounds(dock, config).min;
+        commands.spawn_layout_strip(strip, origin, disp_entity, active);
     }
 }
 
@@ -735,7 +751,7 @@ fn condition_met(bridge: &DesktopBridge, condition: &ConfirmCondition) -> Confir
 
 #[derive(SystemParam)]
 struct ConfirmFocusTargets<'w, 's> {
-    displays: Query<'w, 's, (Entity, &'static Display, Has<ActiveDisplayMarker>)>,
+    displays: DesktopDisplays<'w, 's>,
     strips: Query<
         'w,
         's,
@@ -756,6 +772,7 @@ struct ConfirmFocusTargets<'w, 's> {
             Has<StickyWindowMarker>,
         ),
     >,
+    config: Res<'w, Config>,
 }
 
 type UnmarkedAddedWindows<'w, 's> = Populated<
@@ -777,10 +794,10 @@ fn ensure_display_active(
     else {
         return;
     };
-    let Some((disp_entity, _, already_active)) = targets
+    let Some((disp_entity, _, _, already_active)) = targets
         .displays
         .iter()
-        .find(|(_, d, _)| d.id() == target_disp_id)
+        .find(|(_, d, _, _)| d.id() == target_disp_id)
     else {
         return;
     };
@@ -810,22 +827,18 @@ fn activate_space_in_ecs(
             entity_cmds.try_insert(ActiveWorkspaceMarker);
         }
         live_preferred.or(first_win)
-    } else if let Some((disp_entity, disp, _)) = confirmed_census
+    } else if let Some((disp_entity, disp, dock, _)) = confirmed_census
         .find_space(space_id)
         .filter(|rec| rec.kind.is_desktop())
         .and_then(|rec| {
             targets
                 .displays
                 .iter()
-                .find(|(_, d, _)| d.id() == rec.display_id)
+                .find(|(_, d, _, _)| d.id() == rec.display_id)
         })
     {
-        commands.spawn_layout_strip(
-            LayoutStrip::new(raw_id, 0),
-            disp.bounds().min,
-            disp_entity,
-            true,
-        );
+        let origin = disp.actual_display_bounds(dock, &targets.config).min;
+        commands.spawn_layout_strip(LayoutStrip::new(raw_id, 0), origin, disp_entity, true);
         live_preferred
     } else {
         commands.trigger(SendMessageTrigger(Event::SpaceCurrentChanged {
@@ -883,7 +896,14 @@ fn migrate_confirmed_strips_to_neighbor(
             dest_strip.append_strip(&mut combined);
         }
     } else {
-        spawn_desktop_strip(combined, display_id, &targets.displays, false, commands);
+        spawn_desktop_strip(
+            combined,
+            display_id,
+            &targets.displays,
+            &targets.config,
+            false,
+            commands,
+        );
     }
     migrated_first
 }
@@ -900,6 +920,7 @@ fn ensure_strip_exists(
             LayoutStrip::new(raw_id, 0),
             display_id,
             &targets.displays,
+            &targets.config,
             false,
             commands,
         );

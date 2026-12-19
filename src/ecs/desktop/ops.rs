@@ -11,25 +11,21 @@ use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{debug, warn};
 
 use super::{
-    ConfirmCondition, DesktopBridgeState, DesktopCensus, PendingDesktopOp, PendingDesktopOps,
-    PostConfirmAction, exec_bridge_op, flash_unavailable_once, probe_bridge_if_needed,
-    refresh_census_from_bridge, select_desktop_strip, spawn_desktop_strip,
+    ConfirmCondition, DesktopBridgeState, DesktopCensus, DesktopDisplays, PendingDesktopOp,
+    PendingDesktopOps, PostConfirmAction, exec_bridge_op, flash_unavailable_once,
+    probe_bridge_if_needed, refresh_census_from_bridge, select_desktop_strip, spawn_desktop_strip,
 };
 use crate::commands::{Command, DesktopOperation, DesktopTarget, Direction, MoveFocus};
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
-use crate::ecs::layout::{
-    DisplayViewports, LayoutStrip, compensate_left_removal, remove_left_column_width,
-};
+use crate::ecs::layout::{LayoutStrip, compensate_left_removal, remove_left_column_width};
 use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, FocusedMarker, ManualStripOffset, OpenedFrom,
-    Position, RepositionMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt as _, Unmanaged,
-    Window,
+    ActiveWorkspaceMarker, FocusedMarker, ManualStripOffset, OpenedFrom, Position,
+    RepositionMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt as _, Unmanaged, Window,
 };
 use crate::events::Event;
-use crate::manager::Display;
 use crate::manager::spaces::{
     DesktopBridge, DisplaySpaces, SpaceCensus, SpaceError, SpaceId, SpaceKind, SpaceRecord,
     WindowServerMeta,
@@ -64,8 +60,7 @@ type DesktopStripOffsets<'w, 's> = Query<
 
 #[derive(SystemParam)]
 pub(super) struct DesktopOpWorld<'w, 's> {
-    pub(super) displays: Query<'w, 's, (Entity, &'static Display, Has<ActiveDisplayMarker>)>,
-    pub(super) display_viewports: DisplayViewports<'w, 's>,
+    pub(super) displays: DesktopDisplays<'w, 's>,
     pub(super) strips: DesktopStrips<'w, 's>,
     pub(super) strip_offsets: DesktopStripOffsets<'w, 's>,
     pub(super) windows: Windows<'w, 's>,
@@ -123,8 +118,8 @@ impl DesktopOpWorld<'_, '_> {
                         has_manual_offset,
                     )) = self.strip_offsets.get_mut(strip_entity)
                     && let Some(viewport_min_x) = child_of
-                        .and_then(|parent| self.display_viewports.get(parent.parent()).ok())
-                        .map(|(display, dock)| {
+                        .and_then(|parent| self.displays.get(parent.parent()).ok())
+                        .map(|(_, display, dock, _)| {
                             display.actual_display_bounds(dock, &self.config).min.x
                         })
                 {
@@ -186,13 +181,11 @@ fn resolve_directional_space<'a>(
     }
 }
 
-pub(super) fn active_display_id(
-    displays: &Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
-) -> Option<CGDirectDisplayID> {
+pub(super) fn active_display_id(displays: &DesktopDisplays) -> Option<CGDirectDisplayID> {
     displays
         .iter()
-        .find_map(|(_, d, active)| active.then_some(d.id()))
-        .or_else(|| displays.iter().next().map(|(_, d, _)| d.id()))
+        .find_map(|(_, d, _, active)| active.then_some(d.id()))
+        .or_else(|| displays.iter().next().map(|(_, d, _, _)| d.id()))
 }
 
 pub(super) fn read_active_census(
@@ -497,6 +490,7 @@ fn apply_relocation_plan(
             new_strip,
             dest_display_id,
             &world.displays,
+            &world.config,
             false,
             &mut world.commands,
         );

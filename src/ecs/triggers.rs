@@ -1,4 +1,4 @@
-use bevy::ecs::change_detection::DetectChangesMut;
+use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut, Ref};
 use bevy::ecs::component::ComponentIdFor;
 use bevy::ecs::entity::{Entity, EntityHashMap};
 use bevy::ecs::hierarchy::{ChildOf, Children};
@@ -1877,6 +1877,7 @@ type UnanchoredWindows<'w, 's> = Query<
         &'static Position,
         Option<&'static RepositionMarker>,
         &'static Bounds,
+        Ref<'static, ResizeMarker>,
         Option<&'static AwaitResize>,
     ),
     Without<ResizeAnchor>,
@@ -1906,24 +1907,32 @@ type RefusedResizes<'w, 's> = Populated<
     ),
 >;
 
-/// Records the center a window resizes around. A resize that starts while an
-/// earlier one waits on the app, with the window still in place, keeps the
-/// earlier center.
+/// Records the center a window resizes around. That is the center of where the
+/// window is moving to, so a resize during a strip animation keeps the place
+/// the animation settles on. A resize that replaces one still running has no
+/// settled width to go with that place, so it keeps the center on screen. A
+/// resize that starts while an earlier one waits on the app, with the window
+/// still in place, keeps the earlier center.
 pub(super) fn record_resize_anchor(
     trigger: On<Insert<ResizeMarker>>,
     windows: UnanchoredWindows,
     mut commands: Commands,
 ) {
     let entity = trigger.event().entity;
-    let Ok((position, reposition, bounds, waiting)) = windows.get(entity) else {
+    let Ok((position, reposition, bounds, marker, waiting)) = windows.get(entity) else {
         return;
     };
     let x = destination_x(position, reposition);
     let center = waiting.filter(|waiting| waiting.x == x).map_or_else(
         || {
-            IRect::from_corners(position.0, position.0 + bounds.0)
-                .center()
-                .x
+            // Replacing a component keeps the tick it was added at.
+            let replaced = marker.added() != marker.last_changed();
+            let origin = if replaced {
+                position.0
+            } else {
+                position.0.with_x(x)
+            };
+            IRect::from_corners(origin, origin + bounds.0).center().x
         },
         |waiting| x + waiting.anchor_offset,
     );

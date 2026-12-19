@@ -5347,6 +5347,97 @@ fn observer_registration_recovery(all_failed: bool) {
     );
 }
 
+/// Counts the accessibility calls the main thread makes to one application.
+fn count_main_thread_calls(harness: &mut TestHarness, pid: Pid) -> impl Fn() -> usize + use<> {
+    use crate::manager::WindowManager;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let observes = Arc::new(AtomicUsize::new(0));
+    let state = harness.mock_state.clone();
+    let mut wm = state.create_window_manager();
+    let (counter, apps) = (observes.clone(), state.clone());
+    wm.expect_new_application().returning(move |process| {
+        let (counter, apps) = (counter.clone(), apps.clone());
+        Ok(apps
+            .clone()
+            .create_application_with_observer(process.pid(), move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Ok(!apps.is_unresponsive(pid))
+            }))
+    });
+    harness.world().insert_resource(WindowManager(Box::new(wm)));
+    move || observes.swap(0, Ordering::Relaxed) + state.take_app_reads(pid)
+}
+
+/// Each main-thread call to an application that does not answer holds every
+/// keystroke for the accessibility timeout. After the first one, only worker
+/// threads may ask, and the application is adopted once it answers.
+#[test]
+fn launched_app_that_stops_answering_is_probed_off_the_main_thread() {
+    use crate::ecs::{BProcess, FreshMarker};
+
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_secs(1));
+    let pid = 44;
+    let state = harness.mock_state.clone();
+    state.spawn_app(pid, "com.example.Busy", "Busy");
+    state.update_app(pid, |app| app.unresponsive = true);
+    state.spawn_window(
+        pid,
+        TEST_WORKSPACE_ID,
+        44,
+        IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT),
+    );
+    let main_thread_calls = count_main_thread_calls(&mut harness, pid);
+    let process = state.create_process(pid);
+    harness
+        .world()
+        .spawn((BProcess(Box::new(process)), FreshMarker));
+
+    harness.advance(Duration::from_secs(30));
+    assert_eq!(
+        main_thread_calls(),
+        1,
+        "only the first registration may wait on the stuck application"
+    );
+
+    state.update_app(pid, |app| app.unresponsive = false);
+    harness.advance(Duration::from_secs(2));
+    find_window_entity(44, harness.world());
+    main_thread_calls();
+    harness.advance(Duration::from_secs(5));
+    assert_eq!(main_thread_calls(), 0, "an adopted application is settled");
+}
+
+/// The same holds for an application that was already stuck when Paneru started.
+#[test]
+fn running_app_that_stops_answering_is_probed_off_the_main_thread() {
+    let pid = TEST_PROCESS_ID + 1;
+    let mut harness = TestHarness::new().with_app(pid, "com.example.Busy", "Busy", |app| {
+        app.unresponsive = true;
+    });
+    let state = harness.mock_state.clone();
+    state.spawn_window(
+        pid,
+        TEST_WORKSPACE_ID,
+        44,
+        IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT),
+    );
+    harness.advance(Duration::from_secs(1));
+    state.take_app_reads(pid);
+
+    harness.advance(Duration::from_secs(30));
+    assert_eq!(
+        state.take_app_reads(pid),
+        0,
+        "a stuck application must not be listed on the main thread"
+    );
+
+    state.update_app(pid, |app| app.unresponsive = false);
+    harness.advance(Duration::from_secs(3));
+    find_window_entity(44, harness.world());
+}
+
 /// Exit cleanup must leave a floating window exactly where the user put it,
 /// while a tiled window parked off-screen still comes back onto a display.
 ///

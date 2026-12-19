@@ -25,6 +25,8 @@ pub(crate) struct MockAppData {
     pub(crate) focused_window_id: Option<WinID>,
     pub(crate) is_frontmost: bool,
     pub(crate) connection: Option<crate::platform::ConnID>,
+    /// The app's main thread is stuck, so accessibility calls to it time out.
+    pub(crate) unresponsive: bool,
 }
 
 /// Data for a mocked window.
@@ -260,6 +262,7 @@ impl MockState {
                 focused_window_id: None,
                 is_frontmost: true,
                 connection: Some(0),
+                unresponsive: false,
             },
         );
     }
@@ -806,7 +809,13 @@ impl MockState {
     }
 
     pub fn create_application(&self, pid: Pid) -> Application {
-        self.create_application_with_observer(pid, || Ok(true))
+        let s = self.clone();
+        self.create_application_with_observer(pid, move || Ok(!s.is_unresponsive(pid)))
+    }
+
+    pub fn is_unresponsive(&self, pid: Pid) -> bool {
+        let inner = self.inner.force_read();
+        inner.apps.get(&pid).is_some_and(|app| app.unresponsive)
     }
 
     pub fn create_application_with_observer(
@@ -903,6 +912,9 @@ impl MockState {
         let (s, ids) = (self.clone(), window_ids.clone());
         ma.expect_window_list().returning(move |_| {
             *s.inner.force_write().app_reads.entry(pid).or_default() += 1;
+            if s.is_unresponsive(pid) {
+                return Vec::new();
+            }
             ids().into_iter().map(|id| s.create_window(id)).collect()
         });
 
@@ -1031,6 +1043,12 @@ impl MockState {
                 .copied()
                 .collect::<Vec<_>>();
             Some(windows)
+        });
+
+        let s = self.clone();
+        wm.expect_probe_accessibility().returning(move |pid| {
+            let s = s.clone();
+            bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { !s.is_unresponsive(pid) })
         });
 
         let s = self.clone();

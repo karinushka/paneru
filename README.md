@@ -345,7 +345,7 @@ $ paneru send-cmd <command> [args...]
 | `desktop assign <all\|this\|none\|n>` | Ephemeral Dock-equivalent app Space assignment for focused app |
 | `mouse nextdisplay`        | Warp the mouse pointer to the next display       |
 | `mouse display <id>`       | Warp the mouse pointer to display `<id>`         |
-| `overview`                 | Toggle the workspace overview                    |
+| `overview`                 | Cycle workspace overview (`Normal` → `Fit-All` → closed) |
 | `showmenu` / `hidemenu`    | Show or hide the Paneru menu bar icon            |
 | `printstate`               | Print the internal ECS state to the debug log    |
 | `quit`                     | Quit Paneru                                      |

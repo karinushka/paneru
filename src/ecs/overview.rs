@@ -206,6 +206,11 @@ enum Motion {
         spring: Spring,
         started_at: Instant,
         generation: u64,
+        /// Open progress (`0.0..=1.0`) when this zoom started: `1.0` for a
+        /// regular `Normal ↔ Fit-All` zoom, or the live open progress when a
+        /// fast double-tap retargeted an in-flight `Closed → Normal` opening
+        /// spring straight into `Fit-All`.
+        open_from: f64,
     },
     Settled,
 }
@@ -307,12 +312,15 @@ impl ActiveSession {
         }
     }
 
-    fn current_zoom_progress(&self) -> Option<f64> {
+    fn current_zoom_progress(&self) -> Option<(f64, f64)> {
         match &self.motion {
-            Motion::ZoomScrub(scrub) => Some(scrub.progress),
+            Motion::ZoomScrub(scrub) => Some((scrub.progress, 1.0)),
             Motion::ZoomSpring {
-                spring, started_at, ..
-            } => Some(spring.value(started_at.elapsed().as_secs_f64())),
+                spring,
+                started_at,
+                open_from,
+                ..
+            } => Some((spring.value(started_at.elapsed().as_secs_f64()), *open_from)),
             Motion::Scrub(_) | Motion::Spring { .. } | Motion::Settled => None,
         }
     }
@@ -577,45 +585,62 @@ fn overview_handler(
         match &event {
             Event::Command {
                 command: Command::Overview,
-            } => match *phase {
-                OverviewPhase::Closed => {
-                    if let Some(entries) = open_displays(&mut manager, &scene, &mut commands) {
-                        let active = session.activate(
-                            &mut phase,
-                            OverviewPhase::Opening,
-                            entries,
-                            Motion::Scrub(Scrub {
-                                progress: 0.0,
-                                raw: 0.0,
-                                velocity: 0.0,
-                                last_sample: None,
-                                prebuilt_down_travel: None,
-                            }),
-                        );
-                        settle(&mut phase, active, &mut manager, 1.0, 0.0);
+            } => {
+                let action = session.active.as_ref().map_or_else(
+                    || overview_command_action(*phase, false, false, false),
+                    |active| {
+                        overview_command_action(
+                            *phase,
+                            active.fit_all,
+                            active.can_zoom_out(),
+                            active.committed,
+                        )
+                    },
+                );
+                match action {
+                    OverviewCommandAction::Open => {
+                        if let Some(entries) = open_displays(&mut manager, &scene, &mut commands) {
+                            let active = session.activate(
+                                &mut phase,
+                                OverviewPhase::Opening,
+                                entries,
+                                Motion::Scrub(Scrub {
+                                    progress: 0.0,
+                                    raw: 0.0,
+                                    velocity: 0.0,
+                                    last_sample: None,
+                                    prebuilt_down_travel: None,
+                                }),
+                            );
+                            settle(&mut phase, active, &mut manager, 1.0, 0.0);
+                        }
                     }
-                }
-                OverviewPhase::Closing => {
-                    if let Some(active) = session.active.as_mut()
-                        && !active.committed
-                    {
-                        settle(&mut phase, active, &mut manager, 1.0, 0.0);
+                    OverviewCommandAction::Reopen => {
+                        if let Some(active) = session.active.as_mut() {
+                            settle(&mut phase, active, &mut manager, 1.0, 0.0);
+                        }
                     }
-                }
-                OverviewPhase::Open | OverviewPhase::Opening | OverviewPhase::Scrubbing => {
-                    if let Some(active) = session.active.as_mut() {
-                        close(
-                            &mut phase,
-                            active,
-                            &mut manager,
-                            &scene.strips,
-                            &windows,
-                            &mut commands,
-                            None,
-                        );
+                    OverviewCommandAction::ZoomFitAll => {
+                        if let Some(active) = session.active.as_mut() {
+                            zoom_to_fit_all(&mut phase, active, &mut manager);
+                        }
                     }
+                    OverviewCommandAction::Close => {
+                        if let Some(active) = session.active.as_mut() {
+                            close(
+                                &mut phase,
+                                active,
+                                &mut manager,
+                                &scene.strips,
+                                &windows,
+                                &mut commands,
+                                None,
+                            );
+                        }
+                    }
+                    OverviewCommandAction::Ignore => {}
                 }
-            },
+            }
 
             Event::OverviewSwipe {
                 delta,
@@ -869,6 +894,50 @@ fn overview_handler(
     }
     if owned_before && !accepts_keys(*phase, session.active.as_ref()) {
         session.relinquished_input = true;
+    }
+}
+
+/// What a [`Command::Overview`] press should do given the current overview
+/// phase and zoom state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverviewCommandAction {
+    /// Open from `Closed` into the `Normal` overview.
+    Open,
+    /// Reverse an uncommitted `Closing` spring back to open.
+    Reopen,
+    /// Advance from `Normal` (settled or mid-opening) into `Fit-All`.
+    ZoomFitAll,
+    /// Close straight to desktop.
+    Close,
+    /// Already committed to closing; wait for `Closed`.
+    Ignore,
+}
+
+/// Decides how [`Command::Overview`] cycles `Closed → Normal → Fit-All → Closed`
+/// (skipping `Fit-All` and closing directly when everything already fits).
+fn overview_command_action(
+    phase: OverviewPhase,
+    fit_all: bool,
+    can_zoom_out: bool,
+    committed: bool,
+) -> OverviewCommandAction {
+    match phase {
+        OverviewPhase::Closed => OverviewCommandAction::Open,
+        OverviewPhase::Closing => {
+            if committed {
+                OverviewCommandAction::Ignore
+            } else {
+                OverviewCommandAction::Reopen
+            }
+        }
+        OverviewPhase::Open | OverviewPhase::Opening => {
+            if !fit_all && can_zoom_out {
+                OverviewCommandAction::ZoomFitAll
+            } else {
+                OverviewCommandAction::Close
+            }
+        }
+        OverviewPhase::Scrubbing => OverviewCommandAction::Close,
     }
 }
 
@@ -1524,9 +1593,9 @@ fn settle(
     scrub_velocity: f64,
 ) {
     if target < 0.5 {
-        if let Some(zoom_t) = active.current_zoom_progress() {
+        if let Some((zoom_t, open_from)) = active.current_zoom_progress() {
             let (normals, fits) = active.zoom_stage_refs();
-            manager.snapshot_zoom(&normals, &fits, zoom_t);
+            manager.snapshot_zoom(&normals, &fits, zoom_t, open_from);
         }
         dismiss_search(active, manager);
         active.reveal_on_open = false;
@@ -1578,9 +1647,75 @@ fn settle_zoom(
         spring,
         started_at: Instant::now(),
         generation,
+        open_from: 1.0,
     };
     *phase = OverviewPhase::Opening;
     sync_keyboard_ownership(*phase, Some(active), manager);
+}
+
+/// Retargets an in-flight `Closed → Normal` opening spring (at progress
+/// `open_p`) straight into `Fit-All` without snapping layers or decorations.
+fn settle_open_to_fit(
+    phase: &mut OverviewPhase,
+    active: &mut ActiveSession,
+    manager: &mut OverviewManager,
+    open_p: f64,
+) {
+    if !active.fit_all {
+        for entry in &mut active.displays {
+            entry.swap_stage();
+        }
+        active.fit_all = true;
+    }
+    let spring = Spring::new(0.0, 1.0, 0.0, SPRING_RESPONSE);
+    let (_, fits) = active.zoom_stage_refs();
+    let generation = manager.animate_open_to_fit(&fits, open_p, &spring);
+    active.motion = Motion::ZoomSpring {
+        spring,
+        started_at: Instant::now(),
+        generation,
+        open_from: open_p,
+    };
+    *phase = OverviewPhase::Opening;
+    sync_keyboard_ownership(*phase, Some(active), manager);
+}
+
+/// Transitions an open or mid-opening `Normal` overview into `Fit-All`,
+/// preserving active search and re-revealing any selected card once settled.
+fn zoom_to_fit_all(
+    phase: &mut OverviewPhase,
+    active: &mut ActiveSession,
+    manager: &mut OverviewManager,
+) {
+    match active.motion {
+        Motion::Settled => {
+            settle_zoom(phase, active, manager, 0.0, true, 0.0);
+        }
+        Motion::Spring {
+            spring, started_at, ..
+        } => {
+            let open_p = spring
+                .value(started_at.elapsed().as_secs_f64())
+                .clamp(0.0, 1.0);
+            if open_p >= 1.0 - f64::EPSILON {
+                settle_zoom(phase, active, manager, 0.0, true, 0.0);
+            } else {
+                settle_open_to_fit(phase, active, manager, open_p);
+            }
+        }
+        Motion::ZoomSpring {
+            spring, started_at, ..
+        } => {
+            let elapsed = started_at.elapsed().as_secs_f64();
+            let t = spring.value(elapsed);
+            let v = spring.velocity_at(elapsed);
+            settle_zoom(phase, active, manager, t, true, v);
+        }
+        Motion::Scrub(_) | Motion::ZoomScrub(_) => return,
+    }
+    if active.selection.is_some() {
+        active.reveal_on_open = true;
+    }
 }
 
 /// Trackpad scroll inside the open overview: mostly-horizontal motion pans

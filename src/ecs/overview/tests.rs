@@ -1887,3 +1887,197 @@ fn gather_builds_fit_all_alternate_only_when_display_overflows_normal() {
     entries[0].swap_stage();
     assert!(entries[0].layout.fit_all);
 }
+
+#[test]
+fn overview_command_action_cycles_closed_normal_fit_all_closed() {
+    use OverviewCommandAction as Action;
+
+    // Closed always opens into Normal.
+    assert_eq!(
+        overview_command_action(OverviewPhase::Closed, false, false, false),
+        Action::Open
+    );
+
+    // Open in Normal advances to Fit-All when zoom-out is available, else closes.
+    assert_eq!(
+        overview_command_action(OverviewPhase::Open, false, true, false),
+        Action::ZoomFitAll
+    );
+    assert_eq!(
+        overview_command_action(OverviewPhase::Open, false, false, false),
+        Action::Close
+    );
+
+    // Open in Fit-All closes straight to desktop (3rd press).
+    assert_eq!(
+        overview_command_action(OverviewPhase::Open, true, true, false),
+        Action::Close
+    );
+
+    // Fast double-tap while Opening into Normal advances straight to Fit-All
+    // when zoom-out is available, and closes when everything already fits.
+    assert_eq!(
+        overview_command_action(OverviewPhase::Opening, false, true, false),
+        Action::ZoomFitAll
+    );
+    assert_eq!(
+        overview_command_action(OverviewPhase::Opening, false, false, false),
+        Action::Close
+    );
+    // Pressing a 3rd time mid-zoom into Fit-All closes straight to desktop.
+    assert_eq!(
+        overview_command_action(OverviewPhase::Opening, true, true, false),
+        Action::Close
+    );
+
+    // Closing reverses back to open unless already committed to a pick/pan.
+    assert_eq!(
+        overview_command_action(OverviewPhase::Closing, false, true, false),
+        Action::Reopen
+    );
+    assert_eq!(
+        overview_command_action(OverviewPhase::Closing, true, true, false),
+        Action::Reopen
+    );
+    assert_eq!(
+        overview_command_action(OverviewPhase::Closing, false, true, true),
+        Action::Ignore
+    );
+
+    // Scrubbing closes regardless of stage.
+    assert_eq!(
+        overview_command_action(OverviewPhase::Scrubbing, false, true, false),
+        Action::Close
+    );
+    assert_eq!(
+        overview_command_action(OverviewPhase::Scrubbing, true, true, false),
+        Action::Close
+    );
+}
+
+#[test]
+fn current_zoom_progress_preserves_open_from_for_mid_open_double_tap() {
+    let make_session = |motion| ActiveSession {
+        displays: Vec::new(),
+        motion,
+        fit_all: true,
+        committed: false,
+        search: None,
+        selection: None,
+        reveal_on_open: false,
+    };
+
+    // Settled and regular open springs report no zoom progress.
+    assert_eq!(make_session(Motion::Settled).current_zoom_progress(), None);
+    assert_eq!(
+        make_session(Motion::Spring {
+            spring: Spring::new(0.0, 1.0, 0.0, SPRING_RESPONSE),
+            started_at: Instant::now(),
+            generation: 1,
+        })
+        .current_zoom_progress(),
+        None
+    );
+
+    // ZoomScrub always starts from fully open (open_from == 1.0).
+    let scrub = make_session(Motion::ZoomScrub(ZoomScrub {
+        progress: 0.35,
+        raw: 0.35,
+        velocity: 0.0,
+        last_sample: None,
+    }));
+    assert_eq!(scrub.current_zoom_progress(), Some((0.35, 1.0)));
+
+    // Mid-open double-tap ZoomSpring keeps its open_from so snapshot_zoom
+    // captures the exact pixel frame if interrupted to close.
+    let double_tap = make_session(Motion::ZoomSpring {
+        spring: Spring::new(0.0, 1.0, 0.0, SPRING_RESPONSE),
+        started_at: Instant::now(),
+        generation: 2,
+        open_from: 0.4,
+    });
+    let (zoom_t, open_from) = double_tap
+        .current_zoom_progress()
+        .expect("ZoomSpring reports progress");
+    assert!((0.0..=1.05).contains(&zoom_t));
+    assert!((open_from - 0.4).abs() < 1e-9);
+}
+
+#[test]
+fn overview_command_zoom_routes_overflowing_vs_fitting_sessions_and_keeps_search() {
+    let mut big = TestHarness::new().with_windows(8);
+    big.run(vec![Event::MenuOpened { window_id: 0 }]);
+    let big_entries = big
+        .world()
+        .run_system_once(|scene: Scene| gather(&scene, None))
+        .expect("gather runs");
+    let mut big_session = ActiveSession {
+        displays: big_entries,
+        motion: Motion::Settled,
+        fit_all: false,
+        committed: false,
+        search: Some(Search {
+            query: "term".to_owned(),
+            ..Search::default()
+        }),
+        selection: None,
+        reveal_on_open: false,
+    };
+    assert!(big_session.can_zoom_out());
+    assert_eq!(
+        overview_command_action(
+            OverviewPhase::Open,
+            big_session.fit_all,
+            big_session.can_zoom_out(),
+            big_session.committed,
+        ),
+        OverviewCommandAction::ZoomFitAll
+    );
+
+    // Entering Fit-All swaps layouts while keeping the active search intact,
+    // and the next press closes straight to desktop.
+    for entry in &mut big_session.displays {
+        entry.swap_stage();
+    }
+    big_session.fit_all = true;
+    assert_eq!(
+        big_session.search.as_ref().map(|s| s.query.as_str()),
+        Some("term")
+    );
+    assert_eq!(
+        overview_command_action(
+            OverviewPhase::Open,
+            big_session.fit_all,
+            big_session.can_zoom_out(),
+            big_session.committed,
+        ),
+        OverviewCommandAction::Close
+    );
+
+    // A 1-window session already fits in Normal, so the 2nd press closes.
+    let mut small = TestHarness::new().with_windows(1);
+    small.run(vec![Event::MenuOpened { window_id: 0 }]);
+    let small_entries = small
+        .world()
+        .run_system_once(|scene: Scene| gather(&scene, None))
+        .expect("gather runs");
+    let small_session = ActiveSession {
+        displays: small_entries,
+        motion: Motion::Settled,
+        fit_all: false,
+        committed: false,
+        search: None,
+        selection: None,
+        reveal_on_open: false,
+    };
+    assert!(!small_session.can_zoom_out());
+    assert_eq!(
+        overview_command_action(
+            OverviewPhase::Open,
+            small_session.fit_all,
+            small_session.can_zoom_out(),
+            small_session.committed,
+        ),
+        OverviewCommandAction::Close
+    );
+}

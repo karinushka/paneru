@@ -818,11 +818,7 @@ impl Animated {
         }
     }
 
-    /// Springs from progress `spring.from` to `spring.to` over `duration` seconds.
-    pub(super) fn animate(&self, spring: &Spring, duration: f64) {
-        let (a, b) = (self.frame(spring.from), self.frame(spring.to));
-        let opacity = (self.opacity_at(spring.from), self.opacity_at(spring.to));
-        self.spring_between(&a, &b, opacity, spring, duration);
+    fn animate_decorations(&self, from_p: f64, to_p: f64, spring: &Spring, duration: f64) {
         if let Some(outline) = &self.outline {
             outline.removeAllAnimations();
         }
@@ -834,16 +830,41 @@ impl Animated {
                 return;
             }
             let at = |p: f64| start + full * p.clamp(0.0, 1.0);
-            set_key_path(layer, key, at(spring.to));
+            set_key_path(layer, key, at(to_p));
             let grow = spring_anim(
                 key,
-                &ns_number(at(spring.from)),
-                &ns_number(at(spring.to)),
+                &ns_number(at(from_p)),
+                &ns_number(at(to_p)),
                 spring,
                 duration,
             );
             layer.addAnimation_forKey(&grow, Some(key));
         });
+    }
+
+    /// Springs from progress `spring.from` to `spring.to` over `duration` seconds.
+    pub(super) fn animate(&self, spring: &Spring, duration: f64) {
+        let (a, b) = (self.frame(spring.from), self.frame(spring.to));
+        let opacity = (self.opacity_at(spring.from), self.opacity_at(spring.to));
+        self.spring_between(&a, &b, opacity, spring, duration);
+        self.animate_decorations(spring.from, spring.to, spring, duration);
+    }
+
+    /// Retargets a mid-open layer (currently at `open_p` along `rest -> overview`)
+    /// straight to `target_overview` along `spring`, preserving `rest` for a later
+    /// close while finishing opacity and decoration transitions to `1.0`.
+    pub(super) fn animate_from_open(
+        &mut self,
+        open_p: f64,
+        target_overview: Rect,
+        spring: &Spring,
+        duration: f64,
+    ) {
+        let from = self.frame(open_p);
+        self.overview = target_overview;
+        let opacity = (self.opacity_at(open_p), self.opacity_at(1.0));
+        self.spring_between(&from, &target_overview, opacity, spring, duration);
+        self.animate_decorations(open_p, 1.0, spring, duration);
     }
 
     /// Moves the open (and rest) frame to new targets, springing from where
@@ -1296,5 +1317,31 @@ mod tests {
         );
         assert!((fit.h - 13.0).abs() < 1e-9);
         assert!((fit.x - 28.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn animate_from_open_preserves_rest_and_retargets_mid_open_layer() {
+        with_headless_ca(|| {
+            let rest = Rect::new(0.0, 0.0, 1000.0, 800.0);
+            let normal = Rect::new(200.0, 100.0, 500.0, 400.0);
+            let fit = Rect::new(50.0, 40.0, 250.0, 200.0);
+            let mut card = Animated::new(CALayer::new(), rest, normal, (0.0, 1.0));
+            let spring = Spring::new(0.0, 1.0, 0.0, SPRING_RESPONSE);
+            let duration = spring.visible_duration();
+
+            card.animate_from_open(0.4, fit, &spring, duration);
+
+            assert_eq!(card.rest, rest, "rest frame must remain intact for close");
+            assert_eq!(card.overview, fit, "overview target must switch to fit-all");
+            assert!((f64::from(card.layer.opacity()) - 1.0).abs() < 1e-6);
+            assert!(
+                unsafe { card.layer.animationForKey(ns_string!("position")) }.is_some(),
+                "position spring must animate from the mid-open frame to fit-all"
+            );
+            assert!(
+                unsafe { card.layer.animationForKey(ns_string!("opacity")) }.is_some(),
+                "opacity spring must finish from mid-open opacity to 1.0"
+            );
+        });
     }
 }

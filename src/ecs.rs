@@ -1067,6 +1067,29 @@ fn autorelease_runner(mut app: BevyApp) -> bevy::app::AppExit {
     }
 }
 
+/// Runs every schedule inline rather than fanning systems out across the task
+/// pool: the task-pool handoff measured ~45% of main-thread time against
+/// ~16% actually spent on accessibility calls, dropping to ~10% once
+/// inlined. The expensive systems here all take `&mut Window` or `NonSend`
+/// `AppKit` state and are already mutually exclusive, so the fan-out bought
+/// little; genuine parallelism (`par_iter_mut`) still goes through
+/// `ComputeTaskPool` directly.
+///
+/// The test harness calls this too, so tests run systems as the daemon does.
+pub(crate) fn run_schedules_inline(app: &mut BevyApp) {
+    for label in [
+        First.intern(),
+        PreUpdate.intern(),
+        Update.intern(),
+        PostUpdate.intern(),
+        Last.intern(),
+    ] {
+        app.edit_schedule(label, |schedule| {
+            schedule.set_executor(SingleThreadedExecutor::new());
+        });
+    }
+}
+
 /// Strips unused Bevy schedules (`RunFixedMainLoop`, `SpawnScene`) from
 /// `MainScheduleOrder` and restores per-frame `MessageRegistry` flushing.
 ///
@@ -1162,24 +1185,7 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
 
     strip_unused_schedules(&mut app);
 
-    // Run every schedule inline rather than fanning systems out across the task
-    // pool: the task-pool handoff measured ~45% of main-thread time against
-    // ~16% actually spent on accessibility calls, dropping to ~10% once
-    // inlined. The expensive systems here all take `&mut Window` or `NonSend`
-    // AppKit state and are already mutually exclusive, so the fan-out bought
-    // little; genuine parallelism (`par_iter_mut`) still goes through
-    // `ComputeTaskPool` directly.
-    for label in [
-        First.intern(),
-        PreUpdate.intern(),
-        Update.intern(),
-        PostUpdate.intern(),
-        Last.intern(),
-    ] {
-        app.edit_schedule(label, |schedule| {
-            schedule.set_executor(SingleThreadedExecutor::new());
-        });
-    }
+    run_schedules_inline(&mut app);
 
     app.set_runner(autorelease_runner);
 

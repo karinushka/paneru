@@ -19,7 +19,7 @@ use crate::ecs::state::{
 };
 use crate::ecs::workspace::{PreviousStripPosition, RestoredActivation};
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, Position, RestoreWindowState,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, Position, RestoreWindowState,
     SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
 };
 use crate::manager::{Application, Display, Window};
@@ -707,7 +707,7 @@ pub(crate) fn matches_startup_restore_state(
     })
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn restore_window_state(
     _: On<RestoreWindowState>,
@@ -718,6 +718,7 @@ pub(super) fn restore_window_state(
         Has<ActiveWorkspaceMarker>,
     )>,
     displays: Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
+    docks: Query<&DockPosition>,
     apps: Query<&Application>,
     mut session: Option<ResMut<SessionRestore>>,
     restoration: Option<Res<PaneruState>>,
@@ -846,6 +847,7 @@ pub(super) fn restore_window_state(
             );
             continue;
         };
+        let viewport = display.actual_display_bounds(docks.get(display_entity).ok(), &ctx.config);
 
         let mut strip = layout_strip_from_plan(planned);
         if strip.len() == 0 {
@@ -872,7 +874,7 @@ pub(super) fn restore_window_state(
             } else {
                 let parked = display.bounds().max - PARKED_STRIP_SLIVER;
                 let previous = PreviousStripPosition {
-                    origin: display.bounds().min,
+                    origin: viewport.min,
                     focus: strip.first(),
                 };
                 ctx.commands
@@ -908,7 +910,7 @@ pub(super) fn restore_window_state(
         let is_shown =
             is_global_active || (is_active && !active_display_entities.contains(&display_entity));
         let origin = if is_shown {
-            display.bounds().min
+            viewport.min
         } else {
             display.bounds().max - PARKED_STRIP_SLIVER
         };
@@ -920,7 +922,7 @@ pub(super) fn restore_window_state(
                     && let Ok(mut entity_commands) = ctx.commands.get_entity(entity)
                 {
                     let existing_previous = PreviousStripPosition {
-                        origin: display.bounds().min,
+                        origin: viewport.min,
                         focus: strip.first(),
                     };
                     entity_commands
@@ -932,7 +934,7 @@ pub(super) fn restore_window_state(
         }
 
         let previous = PreviousStripPosition {
-            origin: display.bounds().min,
+            origin: viewport.min,
             focus: strip.first(),
         };
 

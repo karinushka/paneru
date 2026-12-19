@@ -8,8 +8,8 @@ use bevy::ecs::system::{
     Commands, Local, NonSend, NonSendMut, Populated, Query, Res, ResMut, Single,
 };
 use bevy::math::{IRect, IVec2, Vec2};
-use bevy::tasks::AsyncComputeTaskPool;
 use bevy::tasks::futures_lite::future;
+use bevy::tasks::{AsyncComputeTaskPool, Task};
 use bevy::time::Time;
 use objc2_foundation::NSPoint;
 use std::collections::HashSet;
@@ -49,6 +49,27 @@ use crate::tab_indicator::TabIndicatorLayout;
 #[derive(bevy::ecs::component::Component)]
 pub(super) struct PendingApplicationObservation;
 
+/// An application that left an observer registration unanswered until the
+/// accessibility timeout. Every further call could hold the main thread, and
+/// the input tap with it, for that long, so the launch and recovery systems
+/// leave the application alone until it answers a probe on a worker thread.
+#[derive(bevy::ecs::component::Component)]
+pub(super) enum AwaitingAccessibility {
+    /// Probe again once this much time has elapsed since startup.
+    Resting(Duration),
+    Probing(Task<bool>),
+}
+
+impl AwaitingAccessibility {
+    /// Rest for an application that answers probes but still leaves
+    /// registrations unanswered.
+    const REST: Duration = Duration::from_secs(1);
+
+    fn probe_now() -> Self {
+        Self::Resting(Duration::ZERO)
+    }
+}
+
 // Bounded post-launch recovery budget (in 1s ticks) for newly launched
 // processes and applications whose initial `FreshMarker` grace period expired
 // before readiness, observer registration, or their first window settled.
@@ -63,6 +84,26 @@ impl Default for PendingWindowRecovery {
     }
 }
 
+/// Launched applications whose windows have yet to be found.
+type LaunchedApplications<'w, 's> = Populated<
+    'w,
+    's,
+    (&'static mut Application, Entity, Has<Children>),
+    (With<FreshMarker>, Without<AwaitingAccessibility>),
+>;
+
+/// Applications that refused an observer registration, rather than leaving it
+/// unanswered.
+type RetryableObservations<'w, 's> = Populated<
+    'w,
+    's,
+    (Entity, &'static mut Application),
+    (
+        With<PendingApplicationObservation>,
+        Without<AwaitingAccessibility>,
+    ),
+>;
+
 type RecoverableApplications<'w, 's> = Populated<
     'w,
     's,
@@ -72,6 +113,7 @@ type RecoverableApplications<'w, 's> = Populated<
         Option<&'static ChildOf>,
         Option<&'static mut PendingWindowRecovery>,
         Has<PendingApplicationObservation>,
+        Has<AwaitingAccessibility>,
     ),
     (
         Without<Children>,
@@ -291,9 +333,13 @@ pub(crate) fn add_existing_application(
     for (mut app, entity) in fresh_apps {
         let mut offscreen_windows = vec![];
 
-        let observed = app.observe().is_ok_and(|result| result);
+        let observation = app.observe();
+        let observed = matches!(observation, Ok(true));
         if !observed && let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_insert(PendingApplicationObservation);
+            if observation.is_ok() {
+                entity_commands.try_insert(AwaitingAccessibility::probe_now());
+            }
         }
         if observed
             && let Ok((found_windows, offscreen)) = window_manager
@@ -503,7 +549,7 @@ pub(super) fn add_launched_process(
 
         // Process readiness precedes usable AX during Emacs startup.
         // Keep this Application even when subscriptions fail; poll windows separately.
-        let observed = app.observe().is_ok_and(|good| good);
+        let observation = app.observe();
         let timeout = Timeout::new(
             APP_OBSERVABLE_TIMEOUT,
             Some(format!(
@@ -527,8 +573,11 @@ pub(super) fn add_launched_process(
             timeout,
             ChildOf(entity),
         ));
-        if !observed {
+        if !matches!(observation, Ok(true)) {
             entity_commands.insert(PendingApplicationObservation);
+            if observation.is_ok() {
+                entity_commands.insert(AwaitingAccessibility::probe_now());
+            }
             debug!(
                 "retaining application with pending observers {}",
                 process.name()
@@ -548,7 +597,7 @@ pub(super) fn add_launched_process(
 /// * `windows` - A query for all `Window` components, used to check for existing windows.
 /// * `commands` - Bevy commands to spawn entities and manage components.
 pub(super) fn add_launched_application(
-    app_query: Populated<(&mut Application, Entity, Has<Children>), With<FreshMarker>>,
+    app_query: LaunchedApplications,
     windows: Windows,
     config: Res<Config>,
     mut commands: Commands,
@@ -582,16 +631,73 @@ pub(super) fn add_launched_application(
 }
 
 /// Retry on the retained Application, preserving already registered callbacks.
-pub(super) fn retry_application_observers(
-    mut apps: Populated<(Entity, &mut Application), With<PendingApplicationObservation>>,
+pub(super) fn retry_application_observers(mut apps: RetryableObservations, mut commands: Commands) {
+    for (entity, mut app) in &mut apps {
+        let Ok(ready) = app.observe() else {
+            continue;
+        };
+        let Ok(mut entity_commands) = commands.get_entity(entity) else {
+            continue;
+        };
+        if ready {
+            entity_commands.try_remove::<PendingApplicationObservation>();
+            debug!("application observers ready for pid {}", app.pid());
+        } else {
+            entity_commands.try_insert(AwaitingAccessibility::probe_now());
+        }
+    }
+}
+
+/// Probes unresponsive applications on a worker thread, and retries their
+/// observers on the main thread only after one answers.
+pub(super) fn await_accessibility(
+    mut waiting: Populated<(
+        Entity,
+        &mut Application,
+        &mut AwaitingAccessibility,
+        Has<Children>,
+    )>,
+    window_manager: Res<WindowManager>,
+    config: Res<Config>,
+    time: Res<Time>,
     mut commands: Commands,
 ) {
-    for (entity, mut app) in &mut apps {
-        if app.observe().is_ok_and(|ready| ready) {
-            if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                entity_commands.try_remove::<PendingApplicationObservation>();
+    let now = time.elapsed();
+    for (entity, mut app, mut state, has_windows) in &mut waiting {
+        let answered = match &mut *state {
+            AwaitingAccessibility::Resting(until) if now < *until => continue,
+            AwaitingAccessibility::Resting(_) => false,
+            AwaitingAccessibility::Probing(task) => {
+                match future::block_on(future::poll_once(task)) {
+                    Some(answered) => answered,
+                    None => continue,
+                }
             }
-            debug!("application observers ready for pid {}", app.pid());
+        };
+        if !answered {
+            *state = AwaitingAccessibility::Probing(window_manager.probe_accessibility(app.pid()));
+            continue;
+        }
+
+        let observation = app.observe();
+        // Nothing replays a creation missed while the application was stuck,
+        // and a missing observer must not gate discovery of usable windows.
+        if !has_windows {
+            let windows = app.window_list(&config);
+            if !windows.is_empty() {
+                commands.trigger(SpawnWindowTrigger(windows));
+            }
+        }
+        if matches!(observation, Ok(false)) {
+            *state = AwaitingAccessibility::Resting(now + AwaitingAccessibility::REST);
+            continue;
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<AwaitingAccessibility>();
+            if observation.is_ok() {
+                entity_commands.try_remove::<PendingApplicationObservation>();
+                debug!("application observers ready for pid {}", app.pid());
+            }
         }
     }
 }
@@ -606,8 +712,10 @@ pub(super) fn recover_windowless_applications(
     config: Res<Config>,
     mut commands: Commands,
 ) {
-    for (entity, app, child_of, recovery, pending_observation) in &mut apps {
-        if let Some(app) = app {
+    for (entity, app, child_of, recovery, pending_observation, unresponsive) in &mut apps {
+        if let Some(app) = app
+            && !unresponsive
+        {
             let windows = app.window_list(&config);
             if !windows.is_empty() {
                 commands.trigger(SpawnWindowTrigger(windows));

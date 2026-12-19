@@ -612,7 +612,7 @@ impl InputHandler {
         };
 
         let flags = CGEvent::flags(Some(event));
-        let modifiers = get_modifiers(flags);
+        let modifiers = modifiers_for_event(event_type, flags);
 
         let keycode = if event_type == CGEventType::KeyDown {
             CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode)
@@ -1242,6 +1242,25 @@ fn get_scroll_modifiers(eventflags: CGEventFlags) -> Modifiers {
                 modifiers
             }
         })
+}
+
+// Mouse events carry non-modifier flags (such as MaskNonCoalesced) and never
+// suffer from the KeyDown arrow-key MaskSecondaryFn quirk, so check
+// MaskSecondaryFn as a bitmask on top of the group-aware scroll modifiers.
+fn get_mouse_modifiers(eventflags: CGEventFlags) -> Modifiers {
+    let mut modifiers = get_scroll_modifiers(eventflags);
+    if eventflags.0 & CGEventFlags::MaskSecondaryFn.0 != 0 {
+        modifiers |= Modifiers::FN;
+    }
+    modifiers
+}
+
+fn modifiers_for_event(event_type: CGEventType, flags: CGEventFlags) -> Modifiers {
+    if event_type == CGEventType::KeyDown {
+        get_modifiers(flags)
+    } else {
+        get_mouse_modifiers(flags)
+    }
 }
 
 fn get_modifiers(eventflags: CGEventFlags) -> Modifiers {
@@ -1960,6 +1979,28 @@ mod tests {
         assert_eq!(
             get_modifiers(CGEventFlags(NX_DEVICEFNKEYMASK)),
             Modifiers::FN
+        );
+    }
+
+    #[test]
+    fn mouse_modifiers_detect_fn_with_non_coalesced_and_other_modifiers() {
+        let non_coalesced = CGEventFlags::MaskNonCoalesced.0;
+        let fn_flag = CGEventFlags::MaskSecondaryFn.0;
+
+        assert_eq!(
+            get_mouse_modifiers(CGEventFlags(fn_flag | non_coalesced)),
+            Modifiers::FN
+        );
+        assert_eq!(
+            get_mouse_modifiers(CGEventFlags(fn_flag | NX_DEVICELALTKEYMASK | non_coalesced)),
+            Modifiers::FN | Modifiers::LALT
+        );
+        // Remote mouse tools may send group flags alongside fn without left/right bits.
+        assert_eq!(
+            get_mouse_modifiers(CGEventFlags(
+                fn_flag | CGEventFlags::MaskAlternate.0 | non_coalesced
+            )),
+            Modifiers::FN | Modifiers::ALT
         );
     }
 

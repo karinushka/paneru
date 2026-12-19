@@ -519,6 +519,34 @@ impl Modifiers {
         }
         true
     }
+
+    /// Returns true if every modifier required by `self` is held in `event`,
+    /// allowing extra modifiers to be held at the same time.
+    ///
+    /// Side-specific bits (`lalt`, `rcmd`, ...) require that exact side; group
+    /// masks (`alt`, `cmd`, ...) accept either side. An empty `self` never matches.
+    #[must_use]
+    pub fn is_held_in(self, event: Modifiers) -> bool {
+        const GROUPS: [Modifiers; 5] = [
+            Modifiers::ALT,
+            Modifiers::SHIFT,
+            Modifiers::CMD,
+            Modifiers::CTRL,
+            Modifiers::FN,
+        ];
+
+        if self.is_empty() {
+            return false;
+        }
+
+        for group in GROUPS {
+            let required = self & group;
+            if !required.is_empty() && (required & event).is_empty() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Cached macOS major version (e.g. 14 for Sonoma, 15 for Sequoia).
@@ -690,5 +718,24 @@ mod tests {
         assert!(!fn_alt.matches(Modifiers::FN));
         assert!(!fn_alt.matches(Modifiers::LALT));
         assert!(!fn_alt.matches(Modifiers::FN | Modifiers::LALT | Modifiers::LSHIFT));
+    }
+
+    #[test]
+    fn is_held_in_allows_extra_modifiers_and_respects_sides() {
+        assert!(!Modifiers::empty().is_held_in(Modifiers::empty()));
+        assert!(!Modifiers::empty().is_held_in(Modifiers::FN));
+
+        assert!(Modifiers::FN.is_held_in(Modifiers::FN));
+        assert!(Modifiers::FN.is_held_in(Modifiers::FN | Modifiers::LALT));
+        assert!(!Modifiers::FN.is_held_in(Modifiers::LALT));
+
+        assert!(Modifiers::ALT.is_held_in(Modifiers::LALT | Modifiers::LCMD));
+        assert!(Modifiers::ALT.is_held_in(Modifiers::RALT | Modifiers::FN));
+        assert!(Modifiers::LCTRL.is_held_in(Modifiers::LCTRL | Modifiers::LSHIFT));
+        assert!(!Modifiers::LCTRL.is_held_in(Modifiers::RCTRL));
+
+        let combo = Modifiers::CTRL | Modifiers::ALT;
+        assert!(combo.is_held_in(Modifiers::LCTRL | Modifiers::RALT | Modifiers::FN));
+        assert!(!combo.is_held_in(Modifiers::LCTRL | Modifiers::FN));
     }
 }

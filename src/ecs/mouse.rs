@@ -162,6 +162,14 @@ fn mouse_moved_trigger(
             continue;
         }
 
+        if config
+            .ffm_disable_modifier()
+            .is_some_and(|modifier| modifier.is_held_in(*modifiers))
+        {
+            trace!("mouse moved suppressed by ffm_disable_modifier");
+            continue;
+        }
+
         // Corner dead zone: suppress focus events when the cursor sits in
         // the bottom-right of any display (where hidden virtual workspace
         // slivers park). See is_in_corner_dead_zone for details.

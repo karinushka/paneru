@@ -911,6 +911,10 @@ impl Config {
         self.options().mouse_resize_modifier
     }
 
+    pub fn ffm_disable_modifier(&self) -> Option<Modifiers> {
+        self.options().ffm_disable_modifier
+    }
+
     pub fn restore_enabled(&self) -> bool {
         self.inner()
             .restore
@@ -1527,6 +1531,10 @@ pub struct MainOptions {
     #[serde(default, deserialize_with = "deserialize_modifier")]
     #[cfg_attr(test, serde(serialize_with = "serialize_modifier"))]
     pub mouse_resize_modifier: Option<Modifiers>,
+    /// Modifier key(s) that temporarily suppress focus-follows-mouse while held.
+    #[serde(default, deserialize_with = "deserialize_modifier")]
+    #[cfg_attr(test, serde(serialize_with = "serialize_modifier"))]
+    pub ffm_disable_modifier: Option<Modifiers>,
     /// Override the system menubar height (in pixels).
     /// When set, this value is used instead of the height reported by macOS.
     pub menubar_height: Option<u16>,
@@ -3611,6 +3619,20 @@ fn gesture_paging_defaults_and_overrides_are_resolved() {
     assert!(!disabled.swipe_gesture_paging());
     assert!(disabled.swipe_gesture_haptics());
     assert!(disabled.swipe_gesture_rubber_band());
+}
+
+#[test]
+fn ffm_disable_modifier_defaults_to_none_and_parses_modifiers() {
+    assert_eq!(Config::default().ffm_disable_modifier(), None);
+
+    let fn_only = Config::try_from("[options]\nffm_disable_modifier = \"fn\"\n").unwrap();
+    assert_eq!(fn_only.ffm_disable_modifier(), Some(Modifiers::FN));
+
+    let combo = Config::try_from("[options]\nffm_disable_modifier = \"lctrl + alt\"\n").unwrap();
+    assert_eq!(
+        combo.ffm_disable_modifier(),
+        Some(Modifiers::LCTRL | Modifiers::ALT)
+    );
 }
 
 #[test]

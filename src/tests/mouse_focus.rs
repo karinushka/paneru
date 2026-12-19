@@ -785,3 +785,129 @@ fn mouse_focus_ignores_outgoing_workspace_on_the_switch_frame() {
         );
     }
 }
+
+#[test]
+fn ffm_disable_modifier_suppresses_focus_while_held_and_resumes_on_release() {
+    let config: Config = (
+        MainOptions {
+            focus_follows_mouse: Some(true),
+            mouse_follows_focus: Some(false),
+            ffm_disable_modifier: Some(Modifiers::FN),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    assert_focused!(harness.world(), 0);
+
+    let win1 = find_window_entity(1, harness.world());
+    let center = harness
+        .world()
+        .get::<Window>(win1)
+        .unwrap()
+        .frame()
+        .center();
+    let point = CGPoint {
+        x: f64::from(center.x),
+        y: f64::from(center.y),
+    };
+
+    // Holding fn (alone or together with another modifier) keeps focus on window 0.
+    for modifiers in [Modifiers::FN, Modifiers::FN | Modifiers::LALT] {
+        harness
+            .world()
+            .write_message(Event::MouseMoved { point, modifiers });
+        harness.advance(Duration::from_millis(120));
+        assert_focused!(harness.world(), 0);
+    }
+
+    // Releasing fn resumes focus-follows-mouse on the next pointer movement.
+    harness.world().write_message(Event::MouseMoved {
+        point,
+        modifiers: Modifiers::empty(),
+    });
+    harness.advance(Duration::from_millis(120));
+    assert_focused!(harness.world(), 1);
+}
+
+#[test]
+fn ffm_disable_modifier_respects_left_right_specificity_and_none_default() {
+    // Side-specific lctrl suppresses only on LCTRL, not RCTRL.
+    let side_config: Config = (
+        MainOptions {
+            focus_follows_mouse: Some(true),
+            mouse_follows_focus: Some(false),
+            ffm_disable_modifier: Some(Modifiers::LCTRL),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut harness = TestHarness::new().with_config(side_config).with_windows(2);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    assert_focused!(harness.world(), 0);
+
+    let win1 = find_window_entity(1, harness.world());
+    let center = harness
+        .world()
+        .get::<Window>(win1)
+        .unwrap()
+        .frame()
+        .center();
+    let point = CGPoint {
+        x: f64::from(center.x),
+        y: f64::from(center.y),
+    };
+
+    harness.world().write_message(Event::MouseMoved {
+        point,
+        modifiers: Modifiers::LCTRL,
+    });
+    harness.advance(Duration::from_millis(120));
+    assert_focused!(harness.world(), 0);
+
+    harness.world().write_message(Event::MouseMoved {
+        point,
+        modifiers: Modifiers::RCTRL,
+    });
+    harness.advance(Duration::from_millis(120));
+    assert_focused!(harness.world(), 1);
+
+    // Default (ffm_disable_modifier = None) does not suppress FFM when fn is held.
+    let default_config: Config = (
+        MainOptions {
+            focus_follows_mouse: Some(true),
+            mouse_follows_focus: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut harness = TestHarness::new()
+        .with_config(default_config)
+        .with_windows(2);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    assert_focused!(harness.world(), 0);
+
+    let win1 = find_window_entity(1, harness.world());
+    let center = harness
+        .world()
+        .get::<Window>(win1)
+        .unwrap()
+        .frame()
+        .center();
+    harness.world().write_message(Event::MouseMoved {
+        point: CGPoint {
+            x: f64::from(center.x),
+            y: f64::from(center.y),
+        },
+        modifiers: Modifiers::FN,
+    });
+    harness.advance(Duration::from_millis(120));
+    assert_focused!(harness.world(), 1);
+}

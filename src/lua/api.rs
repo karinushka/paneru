@@ -669,6 +669,7 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
         swipe_sensitivity: _,
         swipe_deceleration: _,
         mouse_resize_modifier: _,
+        ffm_disable_modifier: _,
         menubar_height: _,
         window_hidden_ratio: _,
         window_resize_cycle: _,
@@ -701,6 +702,10 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
     options.set(
         "mouse_resize_modifier",
         config.mouse_resize_modifier().map(format_modifiers),
+    )?;
+    options.set(
+        "ffm_disable_modifier",
+        config.ffm_disable_modifier().map(format_modifiers),
     )?;
     options.set("menubar_height", config.menubar_height())?;
     options.set("window_hidden_ratio", config.window_hidden_ratio())?;
@@ -965,6 +970,7 @@ mod tests {
             horizontal_mouse_warp = 10
             animation_speed = 12.0
             mouse_resize_modifier = "alt"
+            ffm_disable_modifier = "fn"
             menubar_height = 24
 
             [swipe.gesture]

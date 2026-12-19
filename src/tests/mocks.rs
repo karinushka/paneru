@@ -10,6 +10,7 @@ use stdext::prelude::RwLockExt;
 use crate::errors::Error;
 use crate::events::{DestroySource, Event};
 use crate::manager::app::MockApplicationApi;
+use crate::manager::position_writer::{PositionWrite, WriteOutcome};
 use crate::manager::{
     Application, Display, MockProcessApi, MockWindowApi, MockWindowManagerApi, Origin, Size,
     Window, WindowPadding, origin_from, origin_to,
@@ -602,6 +603,29 @@ impl MockState {
         self.inner.force_read().cursor_position
     }
 
+    /// The app applies a position write.
+    fn move_window(&self, id: WinID, origin: Origin) {
+        let mut inner = self.inner.force_write();
+        if let Some(w) = inner.windows.get_mut(&id) {
+            if w.cached_origin == Some(origin) {
+                return;
+            }
+            w.reposition_calls += 1;
+            if w.drops_moves > 0 {
+                w.drops_moves -= 1;
+                return;
+            }
+            let size = w.frame.size();
+            w.frame.min = origin;
+            w.frame.max = origin + size;
+            if w.cached_origin.is_some() {
+                w.cached_origin = Some(origin);
+            }
+            let frame = w.frame;
+            inner.geometry_ops.push((id, "reposition", frame));
+        }
+    }
+
     // --- Mock Factory Methods ---
 
     #[allow(clippy::too_many_lines)]
@@ -673,27 +697,17 @@ impl MockState {
             }
         });
 
-        let s_move = self.clone();
-        mw.expect_reposition().returning(move |origin| {
-            let mut inner = s_move.inner.force_write();
-            if let Some(w) = inner.windows.get_mut(&id) {
-                if w.cached_origin == Some(origin) {
-                    return;
-                }
-                w.reposition_calls += 1;
-                if w.drops_moves > 0 {
-                    w.drops_moves -= 1;
-                    return;
-                }
-                let size = w.frame.size();
-                w.frame.min = origin;
-                w.frame.max = origin + size;
-                if w.cached_origin.is_some() {
-                    w.cached_origin = Some(origin);
-                }
-                let frame = w.frame;
-                inner.geometry_ops.push((id, "reposition", frame));
-            }
+        let s = self.clone();
+        mw.expect_reposition()
+            .returning(move |origin| s.move_window(id, origin));
+
+        let s = self.clone();
+        mw.expect_queue_position().returning(move |origin| {
+            let s = s.clone();
+            Some(PositionWrite::new(move || {
+                s.move_window(id, origin);
+                WriteOutcome::Answered
+            }))
         });
 
         let s = self.clone();

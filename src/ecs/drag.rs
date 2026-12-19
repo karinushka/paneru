@@ -23,9 +23,9 @@ use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, FocusedMarker,
-    LayoutPosition, ManualStripOffset, MissionControlActive, MouseHeldMarker, Position,
-    RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt as _,
-    Timeout, UpdateSet, VerifyWindowPosition,
+    LayoutPosition, ManualStripOffset, MissionControlActive, MouseHeldMarker, PendingPositionWrite,
+    Position, RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker,
+    SpawnCommandsExt as _, Timeout, UpdateSet, VerifyWindowPosition,
 };
 use crate::events::{Event, MouseButton};
 use crate::manager::{Display, Origin, Window, WindowManager, origin_from};
@@ -463,6 +463,7 @@ type DragWindows<'w, 's> = Query<
         &'static Window,
         Has<RepositionMarker>,
         Has<ResizeMarker>,
+        Has<PendingPositionWrite>,
         Has<FocusedMarker>,
     ),
     Without<LayoutStrip>,
@@ -616,14 +617,14 @@ fn read_drag_snapshot(
 ) -> Option<DragSnapshot> {
     let (strip, parent, _, moving, scrolling, parked, _, _) = strips.get(press.strip).ok()?;
     let index = strip.index_of(press.window).ok()?;
-    let (window, repositioning, resizing, focused) = windows.get(press.window).ok()?;
+    let (window, repositioning, resizing, writing, focused) = windows.get(press.window).ok()?;
     Some(DragSnapshot {
         index,
         window_id: window.id(),
         frame: window.frame(),
         parent_display: parent.parent(),
         parked,
-        layout_moving: moving || scrolling || repositioning || resizing,
+        layout_moving: moving || scrolling || repositioning || resizing || writing,
         focused,
     })
 }

@@ -35,8 +35,10 @@ use crate::errors::Result;
 use crate::events::{Event, EventSender, InputEvent, OverviewEvent};
 #[cfg(feature = "lua")]
 use crate::lua;
+use crate::manager::position_writer::InlineWriter;
 use crate::manager::{
-    Application, Origin, ProcessApi, Size, Window, WindowManager, WindowManagerApi, WindowManagerOS,
+    Application, Origin, PositionWriter, ProcessApi, Size, Window, WindowManager, WindowManagerApi,
+    WindowManagerOS,
 };
 use crate::overlay::{FlashMessageManager, OverlayManager, TabIndicatorManager};
 use crate::platform::{Modifiers, PlatformCallbacks, WinID, WorkspaceId};
@@ -295,6 +297,12 @@ pub fn register_systems(app: &mut bevy::app::App) {
         PreUpdate,
         (
             systems::demux_input_events.in_set(PreUpdateSet::Demux),
+            (
+                systems::settle_position_writes::<Without<CommitAfterWrite>>,
+                systems::recheck_settled_frames,
+            )
+                .chain()
+                .in_set(PreUpdateSet::Demux),
             // Read creation notifications in the same frame that pumps them.
             // Otherwise an idle pump can wait up to its next timeout before
             // the first resize of a newly visible window.
@@ -386,10 +394,12 @@ pub fn register_systems(app: &mut bevy::app::App) {
         (
             systems::animate_entities,
             systems::animate_resize_entities,
+            systems::settle_position_writes::<With<CommitAfterWrite>>,
             systems::commit_window_shrink.run_if(not(resource_exists::<Initializing>)),
             systems::commit_window_position.run_if(not(resource_exists::<Initializing>)),
             systems::verify_window_position.run_if(not(resource_exists::<Initializing>)),
             systems::commit_window_size.run_if(not(resource_exists::<Initializing>)),
+            systems::finish_deferred_commits,
             systems::restore_enhanced_ui.run_if(crate::manager::enhanced_ui_restore_pending),
         )
             .chain()
@@ -518,6 +528,28 @@ pub struct AwaitResize {
 /// puts the window back where it was.
 #[derive(Component, Debug)]
 pub struct ResizeAnchor(pub i32);
+
+/// A window whose last move is still with the [`PositionWriter`]. Its real
+/// frame trails [`Position`], so systems neither read that frame nor resize
+/// the window until the move has landed.
+///
+/// [`PositionWriter`]: crate::manager::PositionWriter
+#[derive(Component)]
+pub struct PendingPositionWrite;
+
+/// A window that also needs a resize, found while a move was still pending.
+/// Position and size are committed together once the move has landed.
+#[derive(Component)]
+pub struct CommitAfterWrite;
+
+/// The app reported a move that was not read, because the window or its strip
+/// was still moving. The frame is read once everything has settled.
+#[derive(Component)]
+pub struct RecheckPosition;
+
+/// Like [`RecheckPosition`], for a reported or suspected resize.
+#[derive(Component)]
+pub struct RecheckSize;
 
 /// Marker component indicating that windows around the marked entity need to be reshuffled.
 #[derive(Component)]
@@ -1169,6 +1201,7 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
         .add_message::<Event>()
         .insert_resource(Time::<Virtual>::from_max_delta(Duration::from_secs(10)))
         .insert_resource(WindowManager(window_manager))
+        .insert_resource(PositionWriter(Box::new(InlineWriter)))
         .insert_resource(SkipReshuffle(false))
         .insert_resource(SystemTheme {
             is_dark: crate::util::is_dark_mode(),

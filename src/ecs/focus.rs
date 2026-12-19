@@ -33,9 +33,9 @@ use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::scroll::{PageGestureState, PageInFlight};
 use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, LayoutPosition, Position, RaiseWindow, RepositionMarker,
-    ReshuffleAroundMarker, ResizeMarker, Scrolling, SendMessageTrigger, SpawnCommandsExt,
-    StrayFocusEvent, VerifyWindowSize,
+    ActiveWorkspaceMarker, Bounds, LayoutPosition, PendingPositionWrite, Position, RaiseWindow,
+    RecheckSize, RepositionMarker, ReshuffleAroundMarker, ResizeMarker, Scrolling,
+    SendMessageTrigger, SpawnCommandsExt, StrayFocusEvent, VerifyWindowSize,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, Window, WindowManager};
@@ -441,7 +441,12 @@ fn shares_a_tab_group(
 #[instrument(level = Level::DEBUG, skip_all, fields(focused))]
 pub(super) fn fix_window_size_on_focus(
     focused: Single<(Entity, Has<VerifyWindowSize>), Added<FocusedMarker>>,
-    mut windows: Query<(&mut Window, &mut Bounds, Has<ResizeMarker>)>,
+    mut windows: Query<(
+        &mut Window,
+        &mut Bounds,
+        Has<ResizeMarker>,
+        Has<PendingPositionWrite>,
+    )>,
     mut commands: Commands,
 ) {
     let (entity, verify_size) = *focused;
@@ -451,9 +456,19 @@ pub(super) fn fix_window_size_on_focus(
     if let Ok(mut entity_commands) = commands.get_entity(entity) {
         entity_commands.try_remove::<VerifyWindowSize>();
     }
-    if let Ok((mut window, mut bounds, resizing)) = windows.get_mut(entity)
-        && !resizing
-        && let Ok(frame) = window.update_frame()
+    let Ok((mut window, mut bounds, resizing, writing)) = windows.get_mut(entity) else {
+        return;
+    };
+    if resizing {
+        return;
+    }
+    if writing {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_insert(RecheckSize);
+        }
+        return;
+    }
+    if let Ok(frame) = window.update_frame()
         && frame.size() != bounds.0
     {
         debug!("fixing window {} size!", window.id());

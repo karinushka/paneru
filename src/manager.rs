@@ -33,6 +33,7 @@ use crate::util::{AXUIWrapper, MacResult, create_array, round_px, symlink_target
 use app::ApplicationOS;
 pub use app::{Application, ApplicationApi};
 pub use display::Display;
+pub use position_writer::PositionWriter;
 pub use process::{Process, ProcessApi};
 pub use skylight::AXUIElementCopyAttributeValue;
 use skylight::{
@@ -58,6 +59,7 @@ pub use windows::MockWindowApi;
 
 pub(crate) mod app;
 mod display;
+pub mod position_writer;
 mod process;
 mod skylight;
 pub mod spaces;

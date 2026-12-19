@@ -552,6 +552,101 @@ fn test_startup_restore_preserves_saved_display_when_present() {
         .run(commands);
 }
 
+/// After a restart with focus on another display, the restored selected row on
+/// the external display is shown inside the display's padding, where the
+/// layout puts every other row.
+#[test]
+fn test_startup_restore_shows_an_unfocused_display_row_inside_the_padding() {
+    let mut harness = TestHarness::new().with_config(padded_config());
+    harness.mock_state.add_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![EXT_WORKSPACE_ID],
+    );
+
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let origin = Origin::new(0, -TEST_WINDOW_HEIGHT);
+    harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        EXT_WORKSPACE_ID,
+        300,
+        IRect::from_corners(origin, origin + size),
+    );
+
+    harness.world().insert_resource(PaneruState {
+        version: 2,
+        timestamp: 123_456_789,
+        active_display_id: Some(EXT_DISPLAY_ID),
+        displays: vec![
+            saved_display(EXT_DISPLAY_ID, true),
+            saved_display(TEST_DISPLAY_ID, false),
+        ],
+        workspaces: vec![SavedWorkspace {
+            workspace_id: EXT_WORKSPACE_ID,
+            display_id: Some(EXT_DISPLAY_ID),
+            active_virtual_index: Some(0),
+            strips: vec![SavedStrip {
+                virtual_index: 0,
+                columns: vec![SavedColumn::Single(saved_window(300))],
+            }],
+        }],
+    });
+
+    harness
+        .on_iteration(0, |world, state| {
+            let ext_bounds = world
+                .query::<&Display>()
+                .iter(world)
+                .find(|display| display.id() == EXT_DISPLAY_ID)
+                .expect("external display exists")
+                .bounds();
+            let frame = state.create_window(300).frame();
+            assert_eq!(
+                frame.min,
+                ext_bounds.min + PAD,
+                "window frame {frame:?} must start at the padded origin of {ext_bounds:?}"
+            );
+        })
+        .run(vec![Event::MenuOpened { window_id: 100 }]);
+}
+
+/// A restored row that starts out parked takes its place inside the display's
+/// padding when the user switches to it.
+#[test]
+fn test_startup_restore_shows_a_parked_row_inside_the_padding() {
+    let row = |virtual_index, window_id| SavedStrip {
+        virtual_index,
+        columns: vec![SavedColumn::Single(saved_window(window_id))],
+    };
+    TestHarness::new()
+        .with_config(padded_config())
+        .with_windows(2)
+        .with_state(PaneruState {
+            version: 2,
+            timestamp: 123_456_789,
+            active_display_id: Some(TEST_DISPLAY_ID),
+            displays: vec![saved_display(TEST_DISPLAY_ID, true)],
+            workspaces: vec![SavedWorkspace {
+                workspace_id: TEST_WORKSPACE_ID,
+                display_id: Some(TEST_DISPLAY_ID),
+                active_virtual_index: Some(0),
+                strips: vec![row(0, 0), row(1, 1)],
+            }],
+        })
+        .on_iteration(1, |_world, state| {
+            assert_eq!(
+                state.create_window(1).frame().min,
+                Origin::new(PAD, TEST_MENUBAR_HEIGHT + PAD)
+            );
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::Window(Operation::Virtual(Direction::South)),
+            },
+        ]);
+}
+
 #[test]
 fn test_startup_restore_keeps_current_native_workspace_active_across_multiple_workspaces() {
     let mut harness = TestHarness::new();
@@ -1389,6 +1484,20 @@ fn workspace_rows_state(
         .collect::<Vec<_>>();
     rows.sort_by_key(|(idx, ..)| *idx);
     rows
+}
+
+const PADDING: u16 = 4;
+const PAD: i32 = PADDING as i32;
+
+fn padded_config() -> Config {
+    let options = MainOptions {
+        padding_top: Some(PADDING),
+        padding_right: Some(PADDING),
+        padding_bottom: Some(PADDING),
+        padding_left: Some(PADDING),
+        ..MainOptions::default()
+    };
+    (options, vec![]).into()
 }
 
 fn saved_display(display_id: u32, active: bool) -> SavedDisplay {

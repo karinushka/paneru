@@ -323,6 +323,7 @@ fn reload(
     world: &Rc<DispatchWorld>,
     to_main: &Sender<FromLua>,
     built_config: &Mutex<Option<Config>>,
+    subscribed_events: &AtomicU64,
 ) -> Option<LuaRuntime> {
     match LuaRuntime::from_file(path, world) {
         Ok(runtime) => {
@@ -334,6 +335,8 @@ fn reload(
                 publish_config(built_config, config);
                 let _ = to_main.try_send(FromLua::ConfigChanged);
             }
+            // Before the notice: whoever sees it may ask for the new handlers.
+            subscribed_events.store(runtime.subscribed_event_mask(), Ordering::Relaxed);
             info!("Reloaded Lua script {}", path.display());
             flash(to_main, "Lua reloaded".to_string(), 1.5);
             Some(runtime)
@@ -453,11 +456,11 @@ fn run(
                     }
                 }
                 ToLua::Reload(path) => {
-                    if let Some(rebuilt) = reload(&path, &world, to_main, built_config) {
+                    if let Some(rebuilt) =
+                        reload(&path, &world, to_main, built_config, subscribed_events)
+                    {
                         *current.borrow_mut() = Rc::new(rebuilt);
                     }
-                    let current_ref = current.borrow();
-                    subscribed_events.store(current_ref.subscribed_event_mask(), Ordering::Relaxed);
                 }
                 ToLua::Shutdown => break,
             }

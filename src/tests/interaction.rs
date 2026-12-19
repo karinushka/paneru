@@ -2378,6 +2378,131 @@ fn toggle_floating_layer_flips_state() {
         .run(commands);
 }
 
+#[test]
+fn toggle_floating_layer_focuses_and_raises_target_tier() {
+    let config = Config::try_from(
+        r#"
+[options]
+
+[bindings]
+
+[windows.dialogs]
+title = ".*"
+subrole = "AXDialog"
+floating = true
+"#,
+    )
+    .expect("config should parse");
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        // Focus float 10 so FocusHistory remembers it as last_floating.
+        Event::WindowFocused { window_id: 10 },
+        // Move focus back to managed window 0 before toggling.
+        Event::Command {
+            command: Command::Window(Operation::FocusManaged),
+        },
+        // First toggle flips front: true -> false (managed tier stays in front).
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        // Second toggle flips front: false -> true (raises and focuses floating tier).
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        // Third toggle flips front: true -> false (raises and focuses managed tier).
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(3)
+        .with_window(9, |window| window.subrole = "AXDialog".to_string())
+        .with_window(10, |window| window.subrole = "AXDialog".to_string())
+        .on_iteration(3, |world, state| {
+            assert_focused!(world, 0);
+            let raised = state.take_raised();
+            assert_eq!(raised.last(), Some(&0), "focused managed tile raised last");
+            assert!(
+                !raised.contains(&9) && !raised.contains(&10),
+                "floats must stay behind when toggling to tiled tier: {raised:?}"
+            );
+        })
+        .on_iteration(4, |world, state| {
+            assert_focused!(world, 10);
+            let raised = state.take_raised();
+            assert_eq!(
+                raised,
+                vec![9, 10],
+                "sibling float raised before target float, target raised last: {raised:?}"
+            );
+        })
+        .on_iteration(5, |world, state| {
+            assert_focused!(world, 0);
+            let raised = state.take_raised();
+            assert_eq!(raised.last(), Some(&0), "focused managed tile raised last");
+            assert!(
+                raised.iter().any(|&id| id != 0 && id != 9 && id != 10),
+                "visible sibling managed tile must be raised: {raised:?}"
+            );
+            assert!(
+                !raised.contains(&9) && !raised.contains(&10),
+                "floats must stay behind when toggling back to tiled tier: {raised:?}"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn raise_floating_focuses_target_and_raises_it_last() {
+    let config = Config::try_from(
+        r#"
+[options]
+
+[bindings]
+
+[windows.dialogs]
+title = ".*"
+subrole = "AXDialog"
+floating = true
+"#,
+    )
+    .expect("config should parse");
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::WindowFocused { window_id: 10 },
+        Event::Command {
+            command: Command::Window(Operation::FocusManaged),
+        },
+        Event::Command {
+            command: Command::Window(Operation::RaiseFloating),
+        },
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(3)
+        .with_window(9, |window| window.subrole = "AXDialog".to_string())
+        .with_window(10, |window| window.subrole = "AXDialog".to_string())
+        .on_iteration(2, |world, state| {
+            assert_focused!(world, 0);
+            let _ = state.take_raised();
+        })
+        .on_iteration(3, |world, state| {
+            assert_focused!(world, 10);
+            let raised = state.take_raised();
+            assert_eq!(
+                raised,
+                vec![9, 10],
+                "raise floating must raise sibling floats first and target last: {raised:?}"
+            );
+        })
+        .run(commands);
+}
+
 /// Raising the strip on coming back to a virtual workspace buries every float
 /// behind the tiles: it raises each visible tile, so a float that sat over
 /// them ends up under all of them. Floats go back over the other tiles

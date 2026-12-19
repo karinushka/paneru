@@ -756,6 +756,34 @@ fn command_focus_managed(
     }
 }
 
+/// Focuses `target` synchronously on the main thread before enqueueing ordered
+/// `RaiseWindow` calls for the floating tier. Making `target`'s app frontmost
+/// first demotes the previously focused app so `kAXRaiseAction` on sibling
+/// floats can lift them above it, and raising `target` last keeps it on top.
+fn raise_floating_tier(
+    target: Option<Entity>,
+    visible_floats: impl IntoIterator<Item = Entity>,
+    commands: &mut Commands,
+) {
+    let Some(target) = target else {
+        return;
+    };
+    commands.focus_entity(target, false);
+    for entity in visible_floats
+        .into_iter()
+        .filter(|&entity| entity != target)
+    {
+        commands.trigger(RaiseWindow {
+            entity,
+            with_strip: false,
+        });
+    }
+    commands.trigger(RaiseWindow {
+        entity: target,
+        with_strip: false,
+    });
+}
+
 fn command_raise_floating(
     mut messages: WindowCommands,
     windows: Windows,
@@ -772,28 +800,20 @@ fn command_raise_floating(
     }
 
     let display_bounds = active_display.bounds();
-    let workspace_id = active_display.active_strip().id();
-    let visible_floats =
-        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds);
-    let is_visible_float = |entity: Entity| -> bool { visible_floats.contains(&entity) };
+    let active_strip = active_display.active_strip();
+    let workspace_id = active_strip.id();
+    let visible_floats: Vec<Entity> =
+        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
+            .into_iter()
+            .filter(|&entity| !active_strip.contains(entity))
+            .collect();
 
     let target = focus_history
         .last_floating(workspace_id)
-        .filter(|entity| is_visible_float(*entity))
+        .filter(|entity| visible_floats.contains(entity))
         .or_else(|| visible_floats.first().copied());
 
-    for (_, entity) in windows.iter() {
-        if is_visible_float(entity) && Some(entity) != target {
-            commands.trigger(RaiseWindow {
-                entity,
-                with_strip: false,
-            });
-        }
-    }
-
-    if let Some(entity) = target {
-        commands.focus_entity(entity, true);
-    }
+    raise_floating_tier(target, visible_floats, &mut commands);
 }
 
 /// Focus-and-raise are deliberately coupled here: macOS AX raise can't lift a
@@ -840,35 +860,24 @@ fn command_toggle_floating_layer(
             layer.front
         });
 
-    let visible_floats =
-        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds);
-    let visible_float = |entity: Entity| -> bool {
-        visible_floats.contains(&entity) && !active_strip.contains(entity)
-    };
-
-    let target = if floating_front {
-        focus_history
-            .last_floating(workspace_id)
-            .filter(|entity| visible_float(*entity))
-            .or_else(|| visible_floats.iter().copied().find(|e| visible_float(*e)))
-    } else {
-        focus_history
-            .last_managed(workspace_id)
-            .filter(|entity| active_strip.contains(*entity))
-            .or_else(|| active_strip.all_columns().into_iter().next())
-    };
+    let visible_floats: Vec<Entity> =
+        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
+            .into_iter()
+            .filter(|&entity| !active_strip.contains(entity))
+            .collect();
 
     if floating_front {
-        windows
-            .iter()
-            .filter_map(|(_, e)| visible_float(e).then_some(e))
-            .for_each(|entity| {
-                commands.trigger(RaiseWindow {
-                    entity,
-                    with_strip: false,
-                });
-            });
-    } else if let Some(entity) = target {
+        let target = focus_history
+            .last_floating(workspace_id)
+            .filter(|entity| visible_floats.contains(entity))
+            .or_else(|| visible_floats.first().copied());
+        raise_floating_tier(target, visible_floats, &mut commands);
+    } else if let Some(entity) = focus_history
+        .last_managed(workspace_id)
+        .filter(|entity| active_strip.contains(*entity))
+        .or_else(|| active_strip.all_columns().into_iter().next())
+    {
+        commands.focus_entity(entity, false);
         commands.trigger(RaiseWindow {
             entity,
             with_strip: true,

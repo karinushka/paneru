@@ -11,7 +11,7 @@ use crate::ecs::state::{
     SavedWorkspace,
 };
 use crate::ecs::workspace::PreviousStripPosition;
-use crate::ecs::{SpawnWindowTrigger, Unmanaged};
+use crate::ecs::{DockPosition, ReadDisplayProperties, SpawnWindowTrigger, Unmanaged};
 use crate::events::Event;
 use crate::manager::{Display, Origin, Size};
 use crate::platform::{ProcessSerialNumber, WorkspaceId};
@@ -553,11 +553,12 @@ fn test_startup_restore_preserves_saved_display_when_present() {
 }
 
 /// After a restart with focus on another display, the restored selected row on
-/// the external display is shown inside the display's padding, where the
-/// layout puts every other row.
+/// the external display is shown inside the display's padding and left Dock,
+/// where the layout puts every other row.
 #[test]
 fn test_startup_restore_shows_an_unfocused_display_row_inside_the_padding() {
     let mut harness = TestHarness::new().with_config(padded_config());
+    attach_left_dock(&mut harness, EXT_DISPLAY_ID, LEFT_DOCK_WIDTH);
     harness.mock_state.add_display(
         EXT_DISPLAY_ID,
         IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
@@ -603,22 +604,22 @@ fn test_startup_restore_shows_an_unfocused_display_row_inside_the_padding() {
             let frame = state.create_window(300).frame();
             assert_eq!(
                 frame.min,
-                ext_bounds.min + PAD,
-                "window frame {frame:?} must start at the padded origin of {ext_bounds:?}"
+                ext_bounds.min + Origin::new(PAD_LEFT + LEFT_DOCK_WIDTH, PAD_TOP),
+                "window frame {frame:?} must start at the padded, dock-inset origin of {ext_bounds:?}"
             );
         })
-        .run(vec![Event::MenuOpened { window_id: 100 }]);
+        .run(vec![Event::MenuOpened { window_id: 300 }]);
 }
 
 /// A restored row that starts out parked takes its place inside the display's
-/// padding when the user switches to it.
+/// padding and left Dock when the user switches to it.
 #[test]
 fn test_startup_restore_shows_a_parked_row_inside_the_padding() {
     let row = |virtual_index, window_id| SavedStrip {
         virtual_index,
         columns: vec![SavedColumn::Single(saved_window(window_id))],
     };
-    TestHarness::new()
+    let mut harness = TestHarness::new()
         .with_config(padded_config())
         .with_windows(2)
         .with_state(PaneruState {
@@ -632,11 +633,13 @@ fn test_startup_restore_shows_a_parked_row_inside_the_padding() {
                 active_virtual_index: Some(0),
                 strips: vec![row(0, 0), row(1, 1)],
             }],
-        })
+        });
+    attach_left_dock(&mut harness, TEST_DISPLAY_ID, LEFT_DOCK_WIDTH);
+    harness
         .on_iteration(1, |_world, state| {
             assert_eq!(
                 state.create_window(1).frame().min,
-                Origin::new(PAD, TEST_MENUBAR_HEIGHT + PAD)
+                Origin::new(PAD_LEFT + LEFT_DOCK_WIDTH, TEST_MENUBAR_HEIGHT + PAD_TOP)
             );
         })
         .run(vec![
@@ -1486,18 +1489,36 @@ fn workspace_rows_state(
     rows
 }
 
-const PADDING: u16 = 4;
-const PAD: i32 = PADDING as i32;
+const PAD_TOP_U16: u16 = 6;
+const PAD_RIGHT_U16: u16 = 8;
+const PAD_BOTTOM_U16: u16 = 10;
+const PAD_LEFT_U16: u16 = 14;
+const PAD_TOP: i32 = PAD_TOP_U16 as i32;
+const PAD_LEFT: i32 = PAD_LEFT_U16 as i32;
+const LEFT_DOCK_WIDTH: i32 = 72;
 
 fn padded_config() -> Config {
     let options = MainOptions {
-        padding_top: Some(PADDING),
-        padding_right: Some(PADDING),
-        padding_bottom: Some(PADDING),
-        padding_left: Some(PADDING),
+        padding_top: Some(PAD_TOP_U16),
+        padding_right: Some(PAD_RIGHT_U16),
+        padding_bottom: Some(PAD_BOTTOM_U16),
+        padding_left: Some(PAD_LEFT_U16),
         ..MainOptions::default()
     };
     (options, vec![]).into()
+}
+
+fn attach_left_dock(harness: &mut TestHarness, display_id: u32, width: i32) {
+    harness.world().add_observer(
+        move |trigger: On<ReadDisplayProperties>,
+              displays: Query<&Display>,
+              mut commands: Commands| {
+            let entity = trigger.event().0;
+            if displays.get(entity).is_ok_and(|d| d.id() == display_id) {
+                commands.entity(entity).insert(DockPosition::Left(width));
+            }
+        },
+    );
 }
 
 fn saved_display(display_id: u32, active: bool) -> SavedDisplay {

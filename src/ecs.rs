@@ -1078,6 +1078,7 @@ fn autorelease_runner(mut app: BevyApp) -> bevy::app::AppExit {
 /// The test harness calls this too, so tests run systems as the daemon does.
 pub(crate) fn run_schedules_inline(app: &mut BevyApp) {
     for label in [
+        Startup.intern(),
         First.intern(),
         PreUpdate.intern(),
         Update.intern(),

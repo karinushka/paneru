@@ -861,6 +861,30 @@ impl Animated {
     }
 }
 
+/// Serializes headless `CALayer` tests and holds an explicit `CATransaction`
+/// across each test body (committing and flushing before releasing the lock).
+///
+/// On headless worker threads (no `NSWindow` / `CAContext`), any thread exiting
+/// with an uncommitted implicit `CATransaction` triggers Core Animation's root
+/// flush, which strips `removedOnCompletion` animations from headless layers
+/// process-wide — racing with tests that inspect live `CAAnimation`s.
+#[cfg(test)]
+pub(super) fn with_headless_ca<R>(f: impl FnOnce() -> R) -> R {
+    use objc2_quartz_core::CATransaction;
+
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    scopeguard::defer! {
+        CATransaction::commit();
+        CATransaction::flush();
+    }
+    f()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -870,92 +894,96 @@ mod tests {
 
     #[test]
     fn search_label_and_bar_skip_redundant_text_updates() {
-        let frame = Rect::new(0.0, 0.0, 640.0, 480.0);
-        let card = Animated::new(CALayer::new(), frame, frame, (1.0, 1.0));
-        let parent = CALayer::new();
-        let mut label = SearchLabel::new(&card, &parent, 2.0);
-        let first = CardMatch {
-            app: "Brave Browser".into(),
-            title: "GitHub - paneru".into(),
-            app_hits: vec![0, 1, 2, 3, 4],
-            title_hits: vec![],
-        };
-        label.show(&first);
-        let app_ptr = label.app.string().map(|s| Retained::as_ptr(&s) as usize);
-        let title_ptr = label.title.string().map(|s| Retained::as_ptr(&s) as usize);
-        assert!(app_ptr.is_some() && title_ptr.is_some());
+        with_headless_ca(|| {
+            let frame = Rect::new(0.0, 0.0, 640.0, 480.0);
+            let card = Animated::new(CALayer::new(), frame, frame, (1.0, 1.0));
+            let parent = CALayer::new();
+            let mut label = SearchLabel::new(&card, &parent, 2.0);
+            let first = CardMatch {
+                app: "Brave Browser".into(),
+                title: "GitHub - paneru".into(),
+                app_hits: vec![0, 1, 2, 3, 4],
+                title_hits: vec![],
+            };
+            label.show(&first);
+            let app_ptr = label.app.string().map(|s| Retained::as_ptr(&s) as usize);
+            let title_ptr = label.title.string().map(|s| Retained::as_ptr(&s) as usize);
+            assert!(app_ptr.is_some() && title_ptr.is_some());
 
-        // Identical match leaves both CATextLayers untouched.
-        label.show(&first);
-        assert_eq!(
-            label.app.string().map(|s| Retained::as_ptr(&s) as usize),
-            app_ptr
-        );
-        assert_eq!(
-            label.title.string().map(|s| Retained::as_ptr(&s) as usize),
-            title_ptr
-        );
+            // Identical match leaves both CATextLayers untouched.
+            label.show(&first);
+            assert_eq!(
+                label.app.string().map(|s| Retained::as_ptr(&s) as usize),
+                app_ptr
+            );
+            assert_eq!(
+                label.title.string().map(|s| Retained::as_ptr(&s) as usize),
+                title_ptr
+            );
 
-        // Changing only title_hits re-renders title without touching app.
-        let second = CardMatch {
-            title_hits: vec![0, 3],
-            ..first
-        };
-        label.show(&second);
-        assert_eq!(
-            label.app.string().map(|s| Retained::as_ptr(&s) as usize),
-            app_ptr
-        );
-        assert_ne!(
-            label.title.string().map(|s| Retained::as_ptr(&s) as usize),
-            title_ptr
-        );
+            // Changing only title_hits re-renders title without touching app.
+            let second = CardMatch {
+                title_hits: vec![0, 3],
+                ..first
+            };
+            label.show(&second);
+            assert_eq!(
+                label.app.string().map(|s| Retained::as_ptr(&s) as usize),
+                app_ptr
+            );
+            assert_ne!(
+                label.title.string().map(|s| Retained::as_ptr(&s) as usize),
+                title_ptr
+            );
 
-        // SearchBar caches `(query, matches)` and updates only count when query is unchanged.
-        let mut bar = search_bar(1200.0, 0.0, 2.0);
-        assert!(bar.bar.isHidden());
-        bar.show("brave", 3);
-        assert!(!bar.bar.isHidden());
-        let text_ptr = bar.text.string().map(|s| Retained::as_ptr(&s) as usize);
-        let count_ptr = bar.count.string().map(|s| Retained::as_ptr(&s) as usize);
-        bar.show("brave", 3);
-        assert_eq!(
-            bar.text.string().map(|s| Retained::as_ptr(&s) as usize),
-            text_ptr
-        );
-        assert_eq!(
-            bar.count.string().map(|s| Retained::as_ptr(&s) as usize),
-            count_ptr
-        );
-        bar.show("brave", 2);
-        assert_eq!(
-            bar.text.string().map(|s| Retained::as_ptr(&s) as usize),
-            text_ptr
-        );
-        assert_ne!(
-            bar.count.string().map(|s| Retained::as_ptr(&s) as usize),
-            count_ptr
-        );
-        bar.hide();
-        assert!(bar.bar.isHidden());
-        assert!(unsafe { bar.caret.animationForKey(ns_string!("blink")) }.is_none());
+            // SearchBar caches `(query, matches)` and updates only count when query is unchanged.
+            let mut bar = search_bar(1200.0, 0.0, 2.0);
+            assert!(bar.bar.isHidden());
+            bar.show("brave", 3);
+            assert!(!bar.bar.isHidden());
+            let text_ptr = bar.text.string().map(|s| Retained::as_ptr(&s) as usize);
+            let count_ptr = bar.count.string().map(|s| Retained::as_ptr(&s) as usize);
+            bar.show("brave", 3);
+            assert_eq!(
+                bar.text.string().map(|s| Retained::as_ptr(&s) as usize),
+                text_ptr
+            );
+            assert_eq!(
+                bar.count.string().map(|s| Retained::as_ptr(&s) as usize),
+                count_ptr
+            );
+            bar.show("brave", 2);
+            assert_eq!(
+                bar.text.string().map(|s| Retained::as_ptr(&s) as usize),
+                text_ptr
+            );
+            assert_ne!(
+                bar.count.string().map(|s| Retained::as_ptr(&s) as usize),
+                count_ptr
+            );
+            bar.hide();
+            assert!(bar.bar.isHidden());
+            assert!(unsafe { bar.caret.animationForKey(ns_string!("blink")) }.is_none());
+        });
     }
 
     #[test]
     fn showing_a_ring_during_opening_preserves_its_animated_geometry() {
-        let frame = Rect::new(0.0, 0.0, 640.0, 480.0);
-        let mut card = Animated::new(CALayer::new(), frame, frame, (1.0, 1.0));
-        card.corner = 12.0;
-        card.ring_outside(CALayer::new(), &color(1.0, 1.0, 1.0, 1.0), 4.0, 2.0);
-        card.show_ring(false);
-        card.set(0.25);
+        with_headless_ca(|| {
+            let frame = Rect::new(0.0, 0.0, 640.0, 480.0);
+            let mut card = Animated::new(CALayer::new(), frame, frame, (1.0, 1.0));
+            card.corner = 12.0;
+            card.ring_outside(CALayer::new(), &color(1.0, 1.0, 1.0, 1.0), 4.0, 2.0);
+            card.show_ring(false);
+            card.set(0.25);
 
-        let outline = card.outline.as_ref().unwrap();
-        assert!(outline.isHidden());
-        card.show_ring(true);
-        assert!(!outline.isHidden());
-        assert!((outline.borderWidth() - 1.0).abs() < 1e-6);
-        assert!((card.layer.cornerRadius() - 3.0).abs() < 1e-6);
+            let outline = card.outline.as_ref().unwrap();
+            assert!(outline.isHidden());
+            card.show_ring(true);
+            assert!(!outline.isHidden());
+            assert!((outline.borderWidth() - 1.0).abs() < 1e-6);
+            assert!((card.layer.cornerRadius() - 3.0).abs() < 1e-6);
+        });
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1104,107 +1132,101 @@ mod tests {
     fn repeated_morphs_preserve_in_flight_position_and_velocity() {
         use objc2_quartz_core::CATransaction;
 
-        // Hold an explicit outer `CATransaction` open for the test's duration:
-        // on a headless worker thread (no `NSWindow` / `CAContext`), committing
-        // or background-flushing the root transaction immediately discards
-        // `removedOnCompletion` animations because there is no render context.
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        scopeguard::defer! {
-            CATransaction::commit();
-        }
+        with_headless_ca(|| {
+            let rest = Rect::new(0.0, 0.0, 1200.0, 800.0);
+            let open_0 = Rect::new(1000.0, 100.0, 600.0, 400.0);
+            let mut card = Animated::new(CALayer::new(), rest, open_0, (1.0, 1.0));
+            // Freeze the test layer's media clock so OS scheduler preemption >363ms
+            // under heavy parallel test load never expires animations mid-assertion.
+            card.layer.setSpeed(0.0);
+            card.set(1.0);
 
-        let rest = Rect::new(0.0, 0.0, 1200.0, 800.0);
-        let open_0 = Rect::new(1000.0, 100.0, 600.0, 400.0);
-        let mut card = Animated::new(CALayer::new(), rest, open_0, (1.0, 1.0));
-        // Freeze the test layer's media clock so OS scheduler preemption >363ms
-        // under heavy parallel test load never expires animations mid-assertion.
-        card.layer.setSpeed(0.0);
-        card.set(1.0);
+            let spring = Spring::new(0.0, 1.0, 0.0, SPRING_RESPONSE);
+            let duration = spring.visible_duration();
+            let mut clock = AnimationClock::default();
+            let step = |card: &mut Animated, clock: &mut AnimationClock, target: Rect, now: f64| {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                card.morph(rest, target, &spring, duration);
+                CATransaction::commit();
+                clock.sync(&card.layer, now);
+            };
 
-        let spring = Spring::new(0.0, 1.0, 0.0, SPRING_RESPONSE);
-        let duration = spring.visible_duration();
-        let mut clock = AnimationClock::default();
-        let step = |card: &mut Animated, clock: &mut AnimationClock, target: Rect, now: f64| {
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            card.morph(rest, target, &spring, duration);
-            CATransaction::commit();
-            clock.sync(&card.layer, now);
-        };
+            // 1st focus change at t = 0ms: strip slides left by 400pt (1000 -> 600).
+            let open_1 = Rect::new(600.0, 100.0, 600.0, 400.0);
+            step(&mut card, &mut clock, open_1, 0.0);
 
-        // 1st focus change at t = 0ms: strip slides left by 400pt (1000 -> 600).
-        let open_1 = Rect::new(600.0, 100.0, 600.0, 400.0);
-        step(&mut card, &mut clock, open_1, 0.0);
+            let (x_start, vx_start, _) = clock.sample(&card, 0.0);
+            assert!(
+                (x_start - 1000.0).abs() < 1e-6 && vx_start.abs() < 1e-6,
+                "first morph must start smoothly from 1000.0, got x={x_start}, vx={vx_start}"
+            );
 
-        let (x_start, vx_start, _) = clock.sample(&card, 0.0);
-        assert!(
-            (x_start - 1000.0).abs() < 1e-6 && vx_start.abs() < 1e-6,
-            "first morph must start smoothly from 1000.0, got x={x_start}, vx={vx_start}"
-        );
+            // 60ms into the slide, the card is mid-flight with substantial leftward velocity.
+            let (x_mid_1, vx_mid_1, _) = clock.sample(&card, 0.06);
+            assert!(
+                x_mid_1 > 750.0 && x_mid_1 < 900.0 && vx_mid_1 < -2000.0,
+                "card should be mid-slide at t=60ms, got x={x_mid_1}, vx={vx_mid_1}"
+            );
 
-        // 60ms into the slide, the card is mid-flight with substantial leftward velocity.
-        let (x_mid_1, vx_mid_1, _) = clock.sample(&card, 0.06);
-        assert!(
-            x_mid_1 > 750.0 && x_mid_1 < 900.0 && vx_mid_1 < -2000.0,
-            "card should be mid-slide at t=60ms, got x={x_mid_1}, vx={vx_mid_1}"
-        );
+            // 2nd focus change in the same direction at t = 60ms (600 -> 200):
+            // must NOT snap forward to 600.0 or zero out velocity!
+            let open_2 = Rect::new(200.0, 100.0, 600.0, 400.0);
+            step(&mut card, &mut clock, open_2, 0.06);
 
-        // 2nd focus change in the same direction at t = 60ms (600 -> 200):
-        // must NOT snap forward to 600.0 or zero out velocity!
-        let open_2 = Rect::new(200.0, 100.0, 600.0, 400.0);
-        step(&mut card, &mut clock, open_2, 0.06);
+            let (x_after_2, vx_after_2, _) = clock.sample(&card, 0.06);
+            assert!(
+                (x_after_2 - x_mid_1).abs() < 1e-6,
+                "2nd morph jumped position instantaneously from {x_mid_1:.2} to {x_after_2:.2}"
+            );
+            assert!(
+                (vx_after_2 - vx_mid_1).abs() < 1e-6,
+                "2nd morph reset velocity from {vx_mid_1:.1} to {vx_after_2:.1}"
+            );
 
-        let (x_after_2, vx_after_2, _) = clock.sample(&card, 0.06);
-        assert!(
-            (x_after_2 - x_mid_1).abs() < 1e-6,
-            "2nd morph jumped position instantaneously from {x_mid_1:.2} to {x_after_2:.2}"
-        );
-        assert!(
-            (vx_after_2 - vx_mid_1).abs() < 1e-6,
-            "2nd morph reset velocity from {vx_mid_1:.1} to {vx_after_2:.1}"
-        );
+            // 3rd focus change in the same direction at t = 120ms (200 -> -200)
+            // plus a width change (600 -> 450) to verify scale continuity too.
+            let (x_mid_2, vx_mid_2, w_mid_2) = clock.sample(&card, 0.12);
+            let open_3 = Rect::new(-200.0, 100.0, 450.0, 300.0);
+            step(&mut card, &mut clock, open_3, 0.12);
 
-        // 3rd focus change in the same direction at t = 120ms (200 -> -200)
-        // plus a width change (600 -> 450) to verify scale continuity too.
-        let (x_mid_2, vx_mid_2, w_mid_2) = clock.sample(&card, 0.12);
-        let open_3 = Rect::new(-200.0, 100.0, 450.0, 300.0);
-        step(&mut card, &mut clock, open_3, 0.12);
+            let (x_after_3, vx_after_3, w_after_3) = clock.sample(&card, 0.12);
+            assert!(
+                (x_after_3 - x_mid_2).abs() < 1e-6,
+                "3rd morph jumped position instantaneously from {x_mid_2:.2} to {x_after_3:.2}"
+            );
+            assert!(
+                (vx_after_3 - vx_mid_2).abs() < 1e-6,
+                "3rd morph reset velocity from {vx_mid_2:.1} to {vx_after_3:.1}"
+            );
+            assert!(
+                (w_after_3 - w_mid_2).abs() < 1e-6,
+                "3rd morph jumped width from {w_mid_2:.2} to {w_after_3:.2}"
+            );
 
-        let (x_after_3, vx_after_3, w_after_3) = clock.sample(&card, 0.12);
-        assert!(
-            (x_after_3 - x_mid_2).abs() < 1e-6,
-            "3rd morph jumped position instantaneously from {x_mid_2:.2} to {x_after_3:.2}"
-        );
-        assert!(
-            (vx_after_3 - vx_mid_2).abs() < 1e-6,
-            "3rd morph reset velocity from {vx_mid_2:.1} to {vx_after_3:.1}"
-        );
-        assert!(
-            (w_after_3 - w_mid_2).abs() < 1e-6,
-            "3rd morph jumped width from {w_mid_2:.2} to {w_after_3:.2}"
-        );
+            // Once all additive springs finish, the card rests at the final target.
+            let settled_t = 0.12 + spring.visible_duration() + 0.01;
+            let (x_end, vx_end, w_end) = clock.sample(&card, settled_t);
+            assert!(
+                (x_end - (-200.0)).abs() < 1e-6
+                    && vx_end.abs() < 1e-6
+                    && (w_end - 450.0).abs() < 1e-6,
+                "settled card should rest at (-200, w=450), got x={x_end}, vx={vx_end}, w={w_end}"
+            );
 
-        // Once all additive springs finish, the card rests at the final target.
-        let settled_t = 0.12 + spring.visible_duration() + 0.01;
-        let (x_end, vx_end, w_end) = clock.sample(&card, settled_t);
-        assert!(
-            (x_end - (-200.0)).abs() < 1e-6 && vx_end.abs() < 1e-6 && (w_end - 450.0).abs() < 1e-6,
-            "settled card should rest at (-200, w=450), got x={x_end}, vx={vx_end}, w={w_end}"
-        );
-
-        // Reversing direction mid-flight (e.g. focus east then focus west 50ms
-        // later) also preserves position and velocity without snapping.
-        let open_4 = Rect::new(200.0, 100.0, 450.0, 300.0);
-        step(&mut card, &mut clock, open_4, settled_t);
-        let rev_t = settled_t + 0.05;
-        let (x_before_rev, vx_before_rev, _) = clock.sample(&card, rev_t);
-        step(&mut card, &mut clock, open_3, rev_t);
-        let (x_after_rev, vx_after_rev, _) = clock.sample(&card, rev_t);
-        assert!(
-            (x_after_rev - x_before_rev).abs() < 1e-6
-                && (vx_after_rev - vx_before_rev).abs() < 1e-6,
-            "direction reversal jumped from ({x_before_rev:.2}, {vx_before_rev:.1}) to ({x_after_rev:.2}, {vx_after_rev:.1})"
-        );
+            // Reversing direction mid-flight (e.g. focus east then focus west 50ms
+            // later) also preserves position and velocity without snapping.
+            let open_4 = Rect::new(200.0, 100.0, 450.0, 300.0);
+            step(&mut card, &mut clock, open_4, settled_t);
+            let rev_t = settled_t + 0.05;
+            let (x_before_rev, vx_before_rev, _) = clock.sample(&card, rev_t);
+            step(&mut card, &mut clock, open_3, rev_t);
+            let (x_after_rev, vx_after_rev, _) = clock.sample(&card, rev_t);
+            assert!(
+                (x_after_rev - x_before_rev).abs() < 1e-6
+                    && (vx_after_rev - vx_before_rev).abs() < 1e-6,
+                "direction reversal jumped from ({x_before_rev:.2}, {vx_before_rev:.1}) to ({x_after_rev:.2}, {vx_after_rev:.1})"
+            );
+        });
     }
 }

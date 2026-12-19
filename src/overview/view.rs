@@ -1471,96 +1471,99 @@ mod tests {
 
     #[test]
     fn active_row_cards_always_capture_their_own_window_not_a_screen_region() {
+        use crate::overview::layers::with_headless_ca;
         use crate::overview::{Metrics, StripInput, WindowInput, layout_display};
 
-        // Reproduces the 3-window strip (`[Gmail, Meet, Ghostty]` on 3840x2160)
-        // where `Meet` sits inside the display bounds while neighbours sit off
-        // left/right or slide underneath: every card must capture its own
-        // `window_id` (`Shot::Window`), never a screen region (`Shot::Region`),
-        // and `cards_of` recomputes ranks when focus moves right.
-        let make_layout = |focused_idx: usize| {
-            let strips = vec![StripInput {
-                virtual_index: 0,
-                active: true,
-                windows: vec![
-                    WindowInput {
-                        key: 1,
-                        window_id: 101,
-                        layout_frame: Rect::new(-1572.0, 0.0, 2328.0, 2160.0),
-                        real_frame: Some(Rect::new(-1572.0, 0.0, 2328.0, 2160.0)),
-                        focused: focused_idx == 0,
-                    },
-                    WindowInput {
-                        key: 2,
-                        window_id: 102,
-                        layout_frame: Rect::new(756.0, 0.0, 2328.0, 2160.0),
-                        real_frame: Some(Rect::new(350.0, 0.0, 2328.0, 2160.0)),
-                        focused: focused_idx == 1,
-                    },
-                    WindowInput {
-                        key: 3,
-                        window_id: 103,
-                        layout_frame: Rect::new(3084.0, 0.0, 2328.0, 2160.0),
-                        real_frame: Some(Rect::new(3835.0, 0.0, 2328.0, 2160.0)),
-                        focused: focused_idx == 2,
-                    },
-                ],
-            }];
-            layout_display((3840.0, 2160.0), &strips, &[], 1.0, &Metrics::default())
-        };
+        with_headless_ca(|| {
+            // Reproduces the 3-window strip (`[Gmail, Meet, Ghostty]` on 3840x2160)
+            // where `Meet` sits inside the display bounds while neighbours sit off
+            // left/right or slide underneath: every card must capture its own
+            // `window_id` (`Shot::Window`), never a screen region (`Shot::Region`),
+            // and `cards_of` recomputes ranks when focus moves right.
+            let make_layout = |focused_idx: usize| {
+                let strips = vec![StripInput {
+                    virtual_index: 0,
+                    active: true,
+                    windows: vec![
+                        WindowInput {
+                            key: 1,
+                            window_id: 101,
+                            layout_frame: Rect::new(-1572.0, 0.0, 2328.0, 2160.0),
+                            real_frame: Some(Rect::new(-1572.0, 0.0, 2328.0, 2160.0)),
+                            focused: focused_idx == 0,
+                        },
+                        WindowInput {
+                            key: 2,
+                            window_id: 102,
+                            layout_frame: Rect::new(756.0, 0.0, 2328.0, 2160.0),
+                            real_frame: Some(Rect::new(350.0, 0.0, 2328.0, 2160.0)),
+                            focused: focused_idx == 1,
+                        },
+                        WindowInput {
+                            key: 3,
+                            window_id: 103,
+                            layout_frame: Rect::new(3084.0, 0.0, 2328.0, 2160.0),
+                            real_frame: Some(Rect::new(3835.0, 0.0, 2328.0, 2160.0)),
+                            focused: focused_idx == 2,
+                        },
+                    ],
+                }];
+                layout_display((3840.0, 2160.0), &strips, &[], 1.0, &Metrics::default())
+            };
 
-        let layout = make_layout(0);
-        let initial_ranks: Vec<_> = cards_of(&layout)
-            .map(|(window, floating, best, rank)| {
-                let card = Card {
-                    animated: Animated::new(
-                        CALayer::new(),
-                        window.rest,
-                        window.overview,
-                        (1.0, 1.0),
-                    ),
-                    focused: window.focused,
-                    search_label: None,
-                    content: CALayer::new(),
-                    window_id: window.window_id,
-                    floating,
-                    best,
-                    rank,
-                };
-                assert_eq!(
-                    card.shot(),
-                    Shot::Window {
-                        id: window.window_id,
-                        best: true,
-                    },
-                    "window {} must capture by window_id, not display region",
-                    window.window_id,
-                );
-                (window.window_id, best, rank)
-            })
-            .collect();
-        assert_eq!(
-            initial_ranks,
-            [
-                (101, true, Rank::Focused),
-                (102, true, Rank::Neighbour),
-                (103, true, Rank::Row),
-            ]
-        );
+            let layout = make_layout(0);
+            let initial_ranks: Vec<_> = cards_of(&layout)
+                .map(|(window, floating, best, rank)| {
+                    let card = Card {
+                        animated: Animated::new(
+                            CALayer::new(),
+                            window.rest,
+                            window.overview,
+                            (1.0, 1.0),
+                        ),
+                        focused: window.focused,
+                        search_label: None,
+                        content: CALayer::new(),
+                        window_id: window.window_id,
+                        floating,
+                        best,
+                        rank,
+                    };
+                    assert_eq!(
+                        card.shot(),
+                        Shot::Window {
+                            id: window.window_id,
+                            best: true,
+                        },
+                        "window {} must capture by window_id, not display region",
+                        window.window_id,
+                    );
+                    (window.window_id, best, rank)
+                })
+                .collect();
+            assert_eq!(
+                initial_ranks,
+                [
+                    (101, true, Rank::Focused),
+                    (102, true, Rank::Neighbour),
+                    (103, true, Rank::Row),
+                ]
+            );
 
-        // Moving focus all the way to the rightmost window updates `cards_of`
-        // so `relayout` promotes the rightmost card to `Rank::Focused`.
-        let moved = make_layout(2);
-        let updated_ranks: Vec<_> = cards_of(&moved)
-            .map(|(w, _, best, rank)| (w.window_id, best, rank))
-            .collect();
-        assert_eq!(
-            updated_ranks,
-            [
-                (101, true, Rank::Row),
-                (102, true, Rank::Neighbour),
-                (103, true, Rank::Focused),
-            ]
-        );
+            // Moving focus all the way to the rightmost window updates `cards_of`
+            // so `relayout` promotes the rightmost card to `Rank::Focused`.
+            let moved = make_layout(2);
+            let updated_ranks: Vec<_> = cards_of(&moved)
+                .map(|(w, _, best, rank)| (w.window_id, best, rank))
+                .collect();
+            assert_eq!(
+                updated_ranks,
+                [
+                    (101, true, Rank::Row),
+                    (102, true, Rank::Neighbour),
+                    (103, true, Rank::Focused),
+                ]
+            );
+        });
     }
 }

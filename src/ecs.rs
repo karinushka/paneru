@@ -35,7 +35,7 @@ use crate::errors::Result;
 use crate::events::{Event, EventSender, InputEvent, OverviewEvent};
 #[cfg(feature = "lua")]
 use crate::lua;
-use crate::manager::position_writer::InlineWriter;
+use crate::manager::position_writer::ThreadedWriter;
 use crate::manager::{
     Application, Origin, PositionWriter, ProcessApi, Size, Window, WindowManager, WindowManagerApi,
     WindowManagerOS,
@@ -428,7 +428,12 @@ pub fn register_systems(app: &mut bevy::app::App) {
     // The runner exits only once the whole frame has run, so cleanup has to
     // come after every system that writes window frames, or a running
     // animation overwrites the frames it restores.
-    app.add_systems(Last, systems::cleanup_on_exit.run_if(on_message::<AppExit>));
+    app.add_systems(
+        Last,
+        (systems::stop_position_writes, systems::cleanup_on_exit)
+            .chain()
+            .run_if(on_message::<AppExit>),
+    );
 }
 
 /// Registers all the event triggers for the window manager.
@@ -1201,7 +1206,7 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
         .add_message::<Event>()
         .insert_resource(Time::<Virtual>::from_max_delta(Duration::from_secs(10)))
         .insert_resource(WindowManager(window_manager))
-        .insert_resource(PositionWriter(Box::new(InlineWriter)))
+        .insert_resource(PositionWriter(Box::new(ThreadedWriter::default())))
         .insert_resource(SkipReshuffle(false))
         .insert_resource(SystemTheme {
             is_dark: crate::util::is_dark_mode(),

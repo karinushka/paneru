@@ -374,6 +374,12 @@ pub(super) struct InputHandler {
     /// case it is the overview's fingers arriving one by one; see
     /// [`LANDING_GRACE_SECS`].
     held_swipes: Vec<Event>,
+    /// Whether a configured multi-finger strip/row swipe is active.
+    strip_swipe_active: bool,
+    /// Whether `Event::TouchpadUp` was already emitted when a tracked strip
+    /// swipe ended via per-finger lift or finger-count drop, so a trailing
+    /// `NS_EVENT_PHASE_ENDED` does not emit a duplicate release.
+    touchpad_up_sent: bool,
     last_window_scroll: Option<(Instant, Direction)>,
     invalid_device_size_warned: bool,
     // Prevents from being Unpin automatically
@@ -412,6 +418,8 @@ impl InputHandler {
             overview_scroll_live: false,
             finger_landed_at: None,
             held_swipes: Vec::new(),
+            strip_swipe_active: false,
+            touchpad_up_sent: false,
             last_window_scroll: None,
             invalid_device_size_warned: false,
             _pin: PhantomPinned,
@@ -913,9 +921,152 @@ impl InputHandler {
         Some(true)
     }
 
+    /// Ends an active multi-finger strip/row swipe and emits `Event::TouchpadUp`
+    /// once so release does not depend on macOS delivering `NS_EVENT_PHASE_ENDED`
+    /// (which `AppKit` omits when native gestures for that finger count are off).
+    fn end_strip_swipe(&mut self, flush_held: bool) {
+        self.previous_touches.clear();
+        self.invalid_device_size_warned = false;
+        self.last_swipe_sample_timestamp = None;
+        if flush_held {
+            self.flush_held_swipes();
+        } else {
+            self.held_swipes.clear();
+        }
+        if self.strip_swipe_active {
+            self.strip_swipe_active = false;
+            self.touchpad_up_sent = true;
+            if let Some(events) = &self.events {
+                _ = events.send(Event::TouchpadUp);
+            }
+        }
+    }
+
+    fn handle_swipe_phase_ended(&mut self) {
+        self.previous_touches.clear();
+        self.invalid_device_size_warned = false;
+        self.last_swipe_sample_timestamp = None;
+        // A quick flick shorter than the grace still counts.
+        if !self.overview_tracking {
+            self.flush_held_swipes();
+        }
+        let emit_touchpad_up = !std::mem::take(&mut self.touchpad_up_sent);
+        self.strip_swipe_active = false;
+        if let Some(events) = &self.events {
+            if emit_touchpad_up {
+                _ = events.send(Event::TouchpadUp);
+            }
+            // macOS also ends the gesture when the finger count
+            // changes (one finger lifts), with the rest still down.
+            // So this ends the overview's scrub but keeps claiming
+            // the sequence: only a finger landing again (see
+            // `overview_sample`) starts a new one, otherwise the
+            // remaining fingers would drive the strip gestures.
+            if self.overview_tracking && !self.overview_released {
+                self.overview_released = true;
+                _ = events.send(Event::OverviewSwipeEnd);
+            }
+        }
+    }
+
+    fn handle_swipe_touches(
+        &mut self,
+        configured_fingers: Option<usize>,
+        overview_fingers: Option<usize>,
+        fingers: Vec<Touch<Retained<AnyObject>>>,
+        timestamp: f64,
+    ) -> bool {
+        if self.overview_tracking
+            && let Some(intercept) = self.overview_sample(&fingers, overview_fingers, timestamp)
+        {
+            if intercept && !fingers.is_empty() {
+                self.last_swipe_time = Some(Instant::now());
+            }
+            return intercept;
+        }
+        let overview =
+            overview_fingers == Some(fingers.len()) && !fingers.iter().all(|finger| finger.ended);
+        if overview {
+            // Swipes from the first fingers to land were the overview's:
+            // drop held swipes and pair any premature `TouchpadDown` with a
+            // release so `Scrolling.is_user_swiping` is never left stuck true.
+            self.end_strip_swipe(false);
+            // The overview's fingers just landed: claim the sequence and
+            // let the ECS build the overview now, while nothing moves
+            // yet, so the first movement doesn't wait on captures.
+            self.overview_tracking = true;
+            self.overview_released = false;
+            self.overview_touches = fingers.iter().map(|f| f.identity.clone()).collect();
+            self.previous_touches = fingers;
+            self.last_swipe_sample_timestamp = Some(timestamp);
+            self.last_swipe_time = Some(Instant::now());
+            self.overview_scroll_live = false;
+            if let Some(events) = &self.events {
+                _ = events.send(Event::OverviewTouchDown);
+            }
+            return true;
+        }
+        if !gesture_should_intercept(configured_fingers, fingers.len()) {
+            // AppKit interleaves phase events with an empty touch set
+            // between usable samples. They do not mean the fingers lifted;
+            // swallow them while a swipe is active so macOS does not see
+            // stray gesture phases mid-swipe.
+            if should_intercept_empty_gesture(fingers.len(), self.previous_touches.len()) {
+                return true;
+            }
+            if should_reset_swipe_samples(fingers.len(), self.previous_touches.len()) {
+                self.end_strip_swipe(true);
+            } else if fingers.iter().any(|finger| finger.began) {
+                // A fresh touch sequence (e.g. a 2-finger scroll) began after a
+                // previous 3-finger swipe whose macOS phase-ended never arrived.
+                self.touchpad_up_sent = false;
+            }
+            return false;
+        }
+        // Arm scroll suppression immediately on configured multi-finger
+        // contact (including `TouchpadDown`, lift, and sub-threshold frames)
+        // so macOS-synthesized `ScrollWheel` events cannot sneak through
+        // before the first dispatched swipe sample.
+        self.last_swipe_time = Some(Instant::now());
+        // As soon as any finger lifts, fewer than `configured_fingers` remain
+        // down. Release immediately rather than waiting for `NS_EVENT_PHASE_ENDED`,
+        // which AppKit often omits when macOS's own gesture for this finger count
+        // is disabled.
+        if fingers.iter().any(|finger| finger.ended) {
+            self.end_strip_swipe(true);
+            return true;
+        }
+        self.touchpad_up_sent = false;
+        if fingers.iter().any(|finger| finger.began) {
+            self.finger_landed_at = Some(timestamp);
+            self.invalid_device_size_warned = false;
+            // A fresh gesture: nothing carries over from the last one.
+            self.previous_touches.clear();
+            self.last_swipe_sample_timestamp = None;
+            if let Some(events) = &self.events {
+                _ = events.send(Event::TouchpadDown);
+            }
+        }
+        self.strip_swipe_active = true;
+
+        let movement = swipe_movement(&self.previous_touches, &fingers, same_touch_identity);
+        let elapsed_secs = self
+            .last_swipe_sample_timestamp
+            .replace(timestamp)
+            .map(|previous| (timestamp - previous).max(0.0));
+        self.previous_touches = fingers;
+        let Some(configured_fingers) = configured_fingers else {
+            return false;
+        };
+        self.dispatch_swipe_movement(movement, configured_fingers, elapsed_secs, timestamp);
+
+        // If we have 3 or more fingers on the trackpad, we intercept the event
+        // to prevent it from being interpreted as a scroll by the OS.
+        true
+    }
+
     /// Handles swipe gesture events. Routes to horizontal `Swipe` or vertical
     /// `VerticalSwipe` based on axis dominance. Returns true to intercept the event.
-    #[allow(clippy::too_many_lines)]
     fn handle_swipe(&mut self, event: &CGEvent) -> bool {
         const NS_EVENT_PHASE_ENDED: usize = 1 << 3; // 8
         const NS_EVENT_PHASE_CANCELLED: usize = 1 << 4; // 16
@@ -939,107 +1090,16 @@ impl InputHandler {
                 return false;
             }
 
-            let timestamp = ns_event.timestamp();
-
             // Fingers lifted off touchpad.
             let phase = ns_event.phase();
             if phase.0 & NS_EVENT_PHASE_CANCELLED != 0 || phase.0 & NS_EVENT_PHASE_ENDED != 0 {
-                self.previous_touches.clear();
-                self.invalid_device_size_warned = false;
-                self.last_swipe_sample_timestamp = None;
-                // A quick flick shorter than the grace still counts.
-                if !self.overview_tracking {
-                    self.flush_held_swipes();
-                }
-                if let Some(events) = &self.events {
-                    _ = events.send(Event::TouchpadUp);
-                    // macOS also ends the gesture when the finger count
-                    // changes (one finger lifts), with the rest still down.
-                    // So this ends the overview's scrub but keeps claiming
-                    // the sequence: only a finger landing again (see
-                    // `overview_sample`) starts a new one, otherwise the
-                    // remaining fingers would drive the strip gestures.
-                    if self.overview_tracking && !self.overview_released {
-                        self.overview_released = true;
-                        _ = events.send(Event::OverviewSwipeEnd);
-                    }
-                }
+                self.handle_swipe_phase_ended();
                 return false;
             }
 
+            let timestamp = ns_event.timestamp();
             let fingers = Touch::sample(&ns_event.allTouches());
-            if self.overview_tracking
-                && let Some(intercept) = self.overview_sample(&fingers, overview_fingers, timestamp)
-            {
-                if intercept && !fingers.is_empty() {
-                    self.last_swipe_time = Some(Instant::now());
-                }
-                return intercept;
-            }
-            let overview = overview_fingers == Some(fingers.len())
-                && !fingers.iter().all(|finger| finger.ended);
-            if overview {
-                // The overview's fingers just landed: claim the sequence and
-                // let the ECS build the overview now, while nothing moves
-                // yet, so the first movement doesn't wait on captures.
-                self.overview_tracking = true;
-                self.overview_released = false;
-                self.overview_touches = fingers.iter().map(|f| f.identity.clone()).collect();
-                self.previous_touches = fingers;
-                self.last_swipe_sample_timestamp = Some(timestamp);
-                self.last_swipe_time = Some(Instant::now());
-                // Swipes from the first fingers to land were the overview's.
-                self.held_swipes.clear();
-                self.overview_scroll_live = false;
-                if let Some(events) = &self.events {
-                    _ = events.send(Event::OverviewTouchDown);
-                }
-                return true;
-            }
-            if !overview && !gesture_should_intercept(configured_fingers, fingers.len()) {
-                // AppKit interleaves phase events with an empty touch set
-                // between usable samples. They do not mean the fingers lifted;
-                // swallow them while a swipe is active so macOS does not see
-                // stray gesture phases mid-swipe.
-                if should_intercept_empty_gesture(fingers.len(), self.previous_touches.len()) {
-                    return true;
-                }
-                if should_reset_swipe_samples(fingers.len(), self.previous_touches.len()) {
-                    self.previous_touches.clear();
-                    self.last_swipe_sample_timestamp = None;
-                }
-                return false;
-            }
-            // Arm scroll suppression immediately on configured multi-finger
-            // contact (including `TouchpadDown` and sub-threshold frames) so
-            // macOS-synthesized `ScrollWheel` events cannot sneak through
-            // before the first dispatched swipe sample.
-            self.last_swipe_time = Some(Instant::now());
-            if fingers.iter().any(|finger| finger.began) {
-                self.finger_landed_at = Some(timestamp);
-                self.invalid_device_size_warned = false;
-                // A fresh gesture: nothing carries over from the last one.
-                self.previous_touches.clear();
-                self.last_swipe_sample_timestamp = None;
-                if let Some(events) = &self.events {
-                    _ = events.send(Event::TouchpadDown);
-                }
-            }
-
-            let movement = swipe_movement(&self.previous_touches, &fingers, same_touch_identity);
-            let elapsed_secs = self
-                .last_swipe_sample_timestamp
-                .replace(timestamp)
-                .map(|previous| (timestamp - previous).max(0.0));
-            self.previous_touches = fingers;
-            let Some(configured_fingers) = configured_fingers else {
-                return false;
-            };
-            self.dispatch_swipe_movement(movement, configured_fingers, elapsed_secs, timestamp);
-
-            // If we have 3 or more fingers on the trackpad, we intercept the event
-            // to prevent it from being interpreted as a scroll by the OS.
-            true
+            self.handle_swipe_touches(configured_fingers, overview_fingers, fingers, timestamp)
         })
     }
 
@@ -2180,5 +2240,185 @@ mod tests {
         assert!(!handler.handle_keypress(36, CGEventFlags(0)));
         assert!(!handler.handle_keypress(0x4C, CGEventFlags(0)));
         assert!(receiver.try_recv().is_err());
+    }
+
+    fn obj_touch(id: &str, x: f64, began: bool, ended: bool) -> Touch<Retained<AnyObject>> {
+        let identity: Retained<AnyObject> =
+            Retained::into_super(objc2_foundation::NSString::from_str(id)).into();
+        Touch {
+            identity,
+            x,
+            y: 0.5,
+            device_width_points: 144.0,
+            began,
+            ended,
+        }
+    }
+
+    fn drain_events(receiver: &std::sync::mpsc::Receiver<Event>) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[test]
+    fn strip_swipe_releases_immediately_when_a_finger_ends_without_phase_ended() {
+        let (sender, receiver) = EventSender::new();
+        let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\n").unwrap();
+        let mut handler = InputHandler::new(sender, config, Arc::new(AtomicBool::new(false)));
+
+        // Land 3 fingers and swipe left.
+        let down = vec![
+            obj_touch("a", 0.50, true, false),
+            obj_touch("b", 0.55, true, false),
+            obj_touch("c", 0.60, true, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), None, down, 1.00));
+
+        let moved = vec![
+            obj_touch("a", 0.45, false, false),
+            obj_touch("b", 0.50, false, false),
+            obj_touch("c", 0.55, false, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), None, moved, 1.02));
+
+        // Interleaved empty touch packet mid-swipe must stay intercepted without releasing.
+        assert!(handler.handle_swipe_touches(Some(3), None, Vec::new(), 1.03));
+
+        // One finger lifts (`ended = true`) while AppKit sends no `NS_EVENT_PHASE_ENDED`.
+        let one_lifted = vec![
+            obj_touch("a", 0.45, false, false),
+            obj_touch("b", 0.50, false, false),
+            obj_touch("c", 0.55, false, true),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), None, one_lifted, 1.04));
+
+        let events = drain_events(&receiver);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::TouchpadDown, Event::Swipe { .. }, Event::TouchpadUp]
+            ),
+            "lifting one finger must emit TouchpadUp right away, got {events:?}"
+        );
+
+        // If AppKit later delivers a trailing phase-ended event, it must not emit a duplicate TouchpadUp.
+        handler.handle_swipe_phase_ended();
+        assert!(drain_events(&receiver).is_empty());
+    }
+
+    #[test]
+    fn strip_swipe_releases_when_finger_count_drops_without_ended_flag() {
+        let (sender, receiver) = EventSender::new();
+        let config =
+            Config::try_from("[swipe.gesture]\nfingers_count = 3\noverview_fingers = 4\n").unwrap();
+        let mut handler = InputHandler::new(sender, config, Arc::new(AtomicBool::new(false)));
+
+        let down = vec![
+            obj_touch("a", 0.50, true, false),
+            obj_touch("b", 0.55, true, false),
+            obj_touch("c", 0.60, true, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), Some(4), down, 1.00));
+
+        // Movement within the overview landing grace is held in `held_swipes`.
+        let moved = vec![
+            obj_touch("a", 0.44, false, false),
+            obj_touch("b", 0.49, false, false),
+            obj_touch("c", 0.54, false, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), Some(4), moved, 1.02));
+        assert_eq!(handler.held_swipes.len(), 1);
+
+        // Finger count drops 3 -> 2 directly (no `ended` touch, no `phase == Ended`).
+        let two_left = vec![
+            obj_touch("a", 0.44, false, false),
+            obj_touch("b", 0.49, false, false),
+        ];
+        assert!(!handler.handle_swipe_touches(Some(3), Some(4), two_left, 1.04));
+
+        let events = drain_events(&receiver);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::TouchpadDown, Event::Swipe { .. }, Event::TouchpadUp]
+            ),
+            "3 -> 2 drop must flush held swipes and emit TouchpadUp, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn strip_swipe_releases_when_all_fingers_end_without_phase_ended() {
+        let (sender, receiver) = EventSender::new();
+        let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\n").unwrap();
+        let mut handler = InputHandler::new(sender, config, Arc::new(AtomicBool::new(false)));
+
+        let down = vec![
+            obj_touch("a", 0.50, true, false),
+            obj_touch("b", 0.55, true, false),
+            obj_touch("c", 0.60, true, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), None, down, 2.00));
+
+        let all_ended = vec![
+            obj_touch("a", 0.50, false, true),
+            obj_touch("b", 0.55, false, true),
+            obj_touch("c", 0.60, false, true),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), None, all_ended, 2.02));
+
+        let events = drain_events(&receiver);
+        assert!(
+            matches!(events.as_slice(), [Event::TouchpadDown, Event::TouchpadUp]),
+            "all fingers ending without phase-ended must still emit TouchpadUp, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn escalating_to_overview_drops_held_swipes_and_releases_premature_touchpad_down() {
+        let (sender, receiver) = EventSender::new();
+        let config =
+            Config::try_from("[swipe.gesture]\nfingers_count = 3\noverview_fingers = 4\n").unwrap();
+        let mut handler = InputHandler::new(sender, config, Arc::new(AtomicBool::new(false)));
+
+        let three_down = vec![
+            obj_touch("a", 0.50, true, false),
+            obj_touch("b", 0.55, true, false),
+            obj_touch("c", 0.60, true, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), Some(4), three_down, 3.00));
+
+        let three_moved = vec![
+            obj_touch("a", 0.45, false, false),
+            obj_touch("b", 0.50, false, false),
+            obj_touch("c", 0.55, false, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), Some(4), three_moved, 3.02));
+        assert_eq!(handler.held_swipes.len(), 1);
+
+        // Fourth finger lands within landing grace -> overview takes over.
+        let four_down = vec![
+            obj_touch("a", 0.45, false, false),
+            obj_touch("b", 0.50, false, false),
+            obj_touch("c", 0.55, false, false),
+            obj_touch("d", 0.60, true, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), Some(4), four_down, 3.03));
+        assert!(handler.held_swipes.is_empty());
+
+        let events = drain_events(&receiver);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    Event::TouchpadDown,
+                    Event::TouchpadUp,
+                    Event::OverviewTouchDown
+                ]
+            ),
+            "overview takeover must drop held swipes and release TouchpadDown, got {events:?}"
+        );
     }
 }

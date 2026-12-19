@@ -771,6 +771,9 @@ const MAX_SPEED_PAST_END: f64 = 10_000.0;
 
 impl Scrolling {
     fn release(&mut self, now: Duration) {
+        if !self.is_user_swiping {
+            return;
+        }
         if self.past_end().is_some() && now.abs_diff(self.last_event) > FINGER_LIFT_THRESHOLD {
             self.velocity = 0.0;
         }

@@ -6816,6 +6816,55 @@ fn stretched_swipe_recovers_on_timeout_and_programmatic_reposition() {
 }
 
 #[test]
+fn duplicate_touchpad_up_after_release_does_not_zero_spring_velocity() {
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            continuous_swipe: Some(false),
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+
+    harness.world().write_message(Event::TouchpadDown);
+    harness.world().write_message(Event::Swipe {
+        delta: -0.05,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.02),
+    });
+    harness.advance(Duration::from_millis(20));
+    harness.world().write_message(Event::TouchpadUp);
+
+    // Advance past FINGER_LIFT_THRESHOLD (100ms) while still springing back.
+    harness.advance(Duration::from_millis(120));
+    let vel_before = harness
+        .world()
+        .get::<crate::ecs::Scrolling>(strip)
+        .expect("strip still springing back")
+        .velocity;
+    assert!(vel_before.abs() > 0.01, "expected nonzero spring velocity");
+
+    // A duplicate trailing TouchpadUp must not zero the active spring velocity.
+    harness.world().write_message(Event::TouchpadUp);
+    harness.advance(Duration::from_millis(20));
+    let vel_after = harness
+        .world()
+        .get::<crate::ecs::Scrolling>(strip)
+        .expect("strip still springing back")
+        .velocity;
+    assert!(
+        vel_after.abs() > 0.01,
+        "duplicate TouchpadUp must not kill spring velocity (before={vel_before}, after={vel_after})"
+    );
+}
+
+#[test]
 fn stretched_swipe_interrupted_by_workspace_switch_restores_bound_on_return() {
     let config = Config::try_from(
         "default_workspaces = 2\n[options]\nswipe_gesture_fingers = 3\ncontinuous_swipe = false\nauto_center = false\n",

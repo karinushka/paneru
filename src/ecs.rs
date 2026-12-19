@@ -961,9 +961,14 @@ impl SpawnCommandsExt for Commands<'_, '_> {
 
     #[instrument(level = Level::TRACE, skip(self))]
     fn focus_entity(&mut self, entity: Entity, raise: bool) {
-        if let Ok(mut entity_commands) = self.get_entity(entity) {
-            entity_commands.try_insert(FocusedMarker);
+        if self.get_entity(entity).is_ok() {
+            // Trigger `FocusWindow` before inserting `FocusedMarker` so
+            // `focus_window_trigger` still sees the previously focused window
+            // via `windows.focused()` when calling `focus_without_raise`.
             self.trigger(focus::FocusWindow { entity, raise });
+            if let Ok(mut entity_commands) = self.get_entity(entity) {
+                entity_commands.try_insert(FocusedMarker);
+            }
         }
     }
 

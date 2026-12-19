@@ -2307,6 +2307,40 @@ fn mouse_outside_corner_still_changes_focus() {
 }
 
 #[test]
+fn focus_without_raise_receives_previously_focused_window() {
+    use crate::events::Event;
+    use crate::platform::Modifiers;
+    use objc2_core_foundation::CGPoint;
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::West)),
+        },
+        Event::MouseMoved {
+            point: CGPoint { x: 500.0, y: 400.0 },
+            modifiers: Modifiers::empty(),
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(3)
+        .on_iteration(1, |world, state| {
+            assert_focused!(world, 0);
+            let _ = state.take_focused_without_raise();
+        })
+        .on_iteration(2, |world, state| {
+            assert_focused!(world, 1);
+            assert_eq!(
+                state.take_focused_without_raise(),
+                vec![(1, 0)],
+                "focus_without_raise must receive the previously focused window, not self"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
 fn toggle_floating_layer_flips_state() {
     fn current_layer(world: &mut World) -> FloatingLayer {
         let mut query = world.query::<&FloatingLayer>();

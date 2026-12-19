@@ -156,6 +156,9 @@ pub(super) struct MockStateInner {
     /// Windows raised without focus, in order, so a test can check what ends
     /// up in front of what.
     pub(super) raised: Vec<WinID>,
+    /// `(target, currently_focused)` pairs passed to `focus_without_raise`,
+    /// in order.
+    pub(super) focused_without_raise: Vec<(WinID, WinID)>,
     /// How many times each app has been asked for its focused window or its
     /// window list, so a test can check who a lookup bothers.
     pub(super) app_reads: HashMap<Pid, usize>,
@@ -194,6 +197,7 @@ impl MockState {
                 unordered_windows: HashSet::new(),
                 background_tabs: HashSet::new(),
                 raised: Vec::new(),
+                focused_without_raise: Vec::new(),
                 app_reads: HashMap::new(),
                 app_probes: HashMap::new(),
                 app_observes: HashMap::new(),
@@ -211,6 +215,12 @@ impl MockState {
     /// The windows raised since this was last called, in the order they were.
     pub fn take_raised(&self) -> Vec<WinID> {
         std::mem::take(&mut self.inner.force_write().raised)
+    }
+
+    /// `(target, currently_focused)` pairs passed to `focus_without_raise`
+    /// since this was last called, in order.
+    pub fn take_focused_without_raise(&self) -> Vec<(WinID, WinID)> {
+        std::mem::take(&mut self.inner.force_write().focused_without_raise)
     }
 
     #[allow(dead_code)]
@@ -826,7 +836,11 @@ impl MockState {
         // window that had actually been focused.
         let s = self.clone();
         mw.expect_focus_without_raise()
-            .returning(move |_psn, _focused, _focused_psn| {
+            .returning(move |_psn, focused, _focused_psn| {
+                s.inner
+                    .force_write()
+                    .focused_without_raise
+                    .push((id, focused.id()));
                 s.set_focused_window(id);
             });
         let s = self.clone();

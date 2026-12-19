@@ -1303,7 +1303,7 @@ impl WindowApi for WindowOS {
     ) {
         let window_id = self.id();
         debug!("{window_id}");
-        if focused_psn == psn {
+        if focused_psn == psn && currently_focused.id() != window_id {
             let mut event_bytes = [0u8; 0xf8];
             event_bytes[0x04] = 0xf8;
             event_bytes[0x08] = 0x0d;

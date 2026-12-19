@@ -15,8 +15,8 @@ use crate::{
     config::Config,
     ecs::{
         ActiveWorkspaceMarker, Bounds, DockPosition, FlashMessage, FocusedMarker, FullWidthMarker,
-        Initializing, LayoutPosition, NativeFullscreenMarker, Position, RepositionMarker,
-        ResizeMarker, Scrolling, Unmanaged, WidthRatio, layout::LayoutStrip,
+        Initializing, LayoutPosition, NativeFullscreenMarker, PendingPositionWrite, Position,
+        RepositionMarker, ResizeMarker, Scrolling, Unmanaged, WidthRatio, layout::LayoutStrip,
     },
     manager::{Application, Display, Origin, Size, Window},
     platform::{ProcessSerialNumber, WinID},
@@ -214,13 +214,21 @@ pub struct LayoutMotion<'w, 's> {
     repositioning: Query<'w, 's, (), With<RepositionMarker>>,
     resizing: Query<'w, 's, (), With<ResizeMarker>>,
     scrolling: Query<'w, 's, (), With<Scrolling>>,
+    writing: Query<'w, 's, (), With<PendingPositionWrite>>,
     drag: Option<Res<'w, crate::ecs::drag::WindowDrag>>,
 }
 
 impl LayoutMotion<'_, '_> {
     /// Returns `true` while any layout strip or window is animating,
-    /// scrolling, or edge-scrolling (used to pace display frames).
+    /// scrolling, or edge-scrolling, or an app has yet to apply a move (used
+    /// to pace display frames).
     pub fn is_animating(&self) -> bool {
+        self.layout_is_changing() || !self.writing.is_empty()
+    }
+
+    /// Returns `true` while the layout itself still moves, whether or not the
+    /// apps have caught up with it.
+    pub fn layout_is_changing(&self) -> bool {
         !self.repositioning.is_empty()
             || !self.resizing.is_empty()
             || !self.scrolling.is_empty()

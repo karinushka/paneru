@@ -23,7 +23,8 @@ use crate::ecs::{
     SpawnWindowTrigger, register_systems, register_triggers,
 };
 use crate::events::Event;
-use crate::manager::{Window, WindowManager};
+use crate::manager::position_writer::InlineWriter;
+use crate::manager::{PositionWriter, Window, WindowManager};
 use crate::platform::{Pid, WinID, WorkspaceId};
 
 use super::*;
@@ -77,6 +78,7 @@ impl TestHarness {
 
         let wm = mock_state.create_window_manager();
         world.insert_resource(WindowManager(Box::new(wm)));
+        world.insert_resource(PositionWriter(Box::new(InlineWriter)));
         world.insert_non_send(crate::manager::spaces::DesktopBridge(Box::new(
             mock_state.create_desktop_bridge(),
         )));

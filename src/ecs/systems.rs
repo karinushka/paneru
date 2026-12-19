@@ -3,7 +3,7 @@ use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut};
 use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::message::{MessageReader, MessageWriter};
-use bevy::ecs::query::{Added, Changed, Has, Or, With, Without};
+use bevy::ecs::query::{Added, Changed, Has, Or, QueryFilter, With, Without};
 use bevy::ecs::system::{
     Commands, Local, NonSend, NonSendMut, Populated, Query, Res, ResMut, Single,
 };
@@ -27,17 +27,18 @@ use crate::commands::Command;
 use crate::config::{Config, decorations::BorderRadiusOption};
 use crate::ecs::display::FloatingLayer;
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, StackItem};
-use crate::ecs::params::{FrameActivity, Windows};
+use crate::ecs::params::{FrameActivity, LayoutMotion, Windows};
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
-    LowPowerMode, MissionControlActive, ParkedTabMarker, Position, ReadDisplayProperties,
+    ActiveWorkspaceMarker, Bounds, BruteforceWindows, CommitAfterWrite, FlashMessage,
+    FocusedMarker, Initializing, LowPowerMode, MissionControlActive, ParkedTabMarker,
+    PendingPositionWrite, Position, ReadDisplayProperties, RecheckPosition, RecheckSize,
     RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, SystemTheme, Unmanaged,
     WidthRatio, WindowProperties,
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
-    Application, Display, Origin, Process, ProcessApi, Size, Window, WindowManager, WindowOS,
-    bruteforce_windows,
+    Application, Display, Origin, PositionWriter, Process, ProcessApi, Size, Window, WindowManager,
+    WindowOS, bruteforce_windows,
 };
 use crate::overlay::{FlashMessageManager, OverlayManager, TabIndicatorGroup, TabIndicatorManager};
 use crate::platform::input::TapHealth;
@@ -227,8 +228,21 @@ type MovableWindows<'w, 's> = Query<
         Has<VerifyWindowPosition>,
         Has<ParkedTabMarker>,
         Option<&'static ReparkSuppressed>,
+        Has<PendingPositionWrite>,
     ),
     Without<LayoutStrip>,
+>;
+
+/// Whether a strip is parked, animating to a new offset, or scrolling.
+type StripMotion<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static LayoutStrip,
+        Has<crate::ecs::workspace::PreviousStripPosition>,
+        Has<RepositionMarker>,
+        Has<Scrolling>,
+    ),
 >;
 
 /// Windows as the resize handler rewrites them: the OS handle to re-read the
@@ -244,6 +258,7 @@ type ResizableWindows<'w, 's> = Query<
         &'static mut Bounds,
         Option<&'static Unmanaged>,
         Has<ResizeMarker>,
+        Has<PendingPositionWrite>,
     ),
     Without<LayoutStrip>,
 >;
@@ -1250,6 +1265,7 @@ pub(crate) fn window_resized_update_frame(
     drag: Res<crate::ecs::drag::WindowDrag>,
     mut windows: ResizableWindows,
     mut workspaces: Query<(&LayoutStrip, &mut Position)>,
+    mut commands: Commands,
 ) {
     let mut seen: Vec<WinID> = Vec::new();
     for event in messages.read() {
@@ -1261,9 +1277,10 @@ pub(crate) fn window_resized_update_frame(
         }
         seen.push(*window_id);
 
-        let Some((mut window, entity, position, mut bounds, unmanaged, resizing)) = windows
-            .iter_mut()
-            .find(|window| window.0.id() == *window_id)
+        let Some((mut window, entity, position, mut bounds, unmanaged, resizing, writing)) =
+            windows
+                .iter_mut()
+                .find(|window| window.0.id() == *window_id)
         else {
             continue;
         };
@@ -1284,6 +1301,12 @@ pub(crate) fn window_resized_update_frame(
             .as_ref()
             .is_some_and(|(strip, _)| strip.is_parked_tab(entity))
         {
+            continue;
+        }
+        if writing {
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(RecheckSize);
+            }
             continue;
         }
         let Ok(new_frame) = window.update_frame() else {
@@ -1324,7 +1347,7 @@ pub(crate) fn window_resized_update_frame(
         let diff = old_frame.min.y - new_frame.min.y;
         if diff.abs() > 0
             && let Some(above_entity) = strip.above(entity)
-            && let Ok((_, _, _, mut above_bounds, _, _)) = windows.get_mut(above_entity)
+            && let Ok((_, _, _, mut above_bounds, ..)) = windows.get_mut(above_entity)
             && above_bounds.0.y - diff > 200
         {
             above_bounds.0.y -= diff;
@@ -1372,11 +1395,7 @@ fn position_converged(
 pub(crate) fn window_moved_update_frame(
     mut messages: MessageReader<Event>,
     mut windows: MovableWindows,
-    strips: Query<(
-        &LayoutStrip,
-        Has<crate::ecs::workspace::PreviousStripPosition>,
-        Has<RepositionMarker>,
-    )>,
+    strips: StripMotion,
     mut commands: Commands,
 ) {
     let mut seen: Vec<WinID> = Vec::new();
@@ -1400,6 +1419,7 @@ pub(crate) fn window_moved_update_frame(
             verifying,
             parked_tab,
             suppressed,
+            writing,
         )) = windows
             .iter_mut()
             .find(|(_, window, ..)| window.id() == *window_id)
@@ -1420,15 +1440,21 @@ pub(crate) fn window_moved_update_frame(
         let strip_state = strips
             .iter()
             .find(|(strip, ..)| strip.contains(entity))
-            .map(|(_, strip_parked, strip_repositioning)| (strip_parked, strip_repositioning));
-        if strip_state.is_some_and(|(_, strip_repositioning)| strip_repositioning) {
+            .map(|(_, parked, repositioning, scrolling)| (parked, repositioning, scrolling));
+        if strip_state.is_some_and(|(_, repositioning, _)| repositioning) {
+            continue;
+        }
+        if writing || strip_state.is_some_and(|(.., scrolling)| scrolling) {
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(RecheckPosition);
+            }
             continue;
         }
         let Ok(new_frame) = window.update_frame() else {
             continue;
         };
 
-        let strip_parked = strip_state.is_some_and(|(parked, _)| parked);
+        let strip_parked = strip_state.is_some_and(|(parked, ..)| parked);
         // A tab marker can outlive the window's tiling; an unmanaged window
         // is nobody's to park.
         if (strip_parked || parked_tab) && unmanaged.is_none() {
@@ -1460,6 +1486,69 @@ pub(crate) fn window_moved_update_frame(
         let old_frame = IRect::from_corners(position.0, position.0 + bounds.0);
         if old_frame.min != new_frame.min {
             position.0 = new_frame.min;
+        }
+    }
+}
+
+/// Lets go of windows whose last move has landed. Runs before anything reads a
+/// frame, so one answer holds for the whole frame.
+///
+/// A window that also waits for a resize is let go right before the commits
+/// instead. Its real size is still the old one, and a system that read it any
+/// earlier would undo the resize.
+pub(super) fn settle_position_writes<F: QueryFilter + 'static>(
+    pending: Populated<(Entity, &Window), (With<PendingPositionWrite>, F)>,
+    writer: Res<PositionWriter>,
+    mut commands: Commands,
+) {
+    for (entity, window) in &pending {
+        let writing = window
+            .pid()
+            .is_ok_and(|pid| writer.is_pending(pid, window.id()));
+        if !writing && let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<PendingPositionWrite>();
+        }
+    }
+}
+
+type RecheckedFrames<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Window,
+        Has<RecheckPosition>,
+        Has<RecheckSize>,
+    ),
+    (
+        Or<(With<RecheckPosition>, With<RecheckSize>)>,
+        Without<PendingPositionWrite>,
+    ),
+>;
+
+/// Replays the moves and resizes that were reported while a window could not
+/// be read, so a change the app made itself is not lost. Waits for the layout
+/// to come to rest: one read per motion, and none while a slow app could hold
+/// up the frames of the others.
+pub(super) fn recheck_settled_frames(
+    windows: RecheckedFrames,
+    motion: LayoutMotion,
+    mut messages: MessageWriter<Event>,
+    mut commands: Commands,
+) {
+    if motion.layout_is_changing() {
+        return;
+    }
+    for (entity, window, moved, resized) in &windows {
+        let window_id = window.id();
+        if resized {
+            messages.write(Event::WindowResized { window_id });
+        }
+        if moved {
+            messages.write(Event::WindowMoved { window_id });
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<(RecheckPosition, RecheckSize)>();
         }
     }
 }
@@ -1851,7 +1940,10 @@ type ShrinkingWindows<'w, 's> = Populated<
     'w,
     's,
     (Entity, &'static mut Window, &'static Bounds),
-    (Changed<Bounds>, Changed<Position>),
+    (
+        Or<((Changed<Bounds>, Changed<Position>), With<CommitAfterWrite>)>,
+        Without<PendingPositionWrite>,
+    ),
 >;
 
 /// Shrinks any axis getting smaller before [`commit_window_position`] moves a
@@ -1883,11 +1975,69 @@ pub(super) fn commit_window_shrink(
         });
 }
 
+type MovedWindows<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Window,
+        &'static Position,
+        &'static Bounds,
+        Has<PendingPositionWrite>,
+    ),
+    Or<(Changed<Position>, With<CommitAfterWrite>)>,
+>;
+
+/// Hands each move to the [`PositionWriter`], so no frame waits for an app.
+///
+/// A window that is also being resized is the exception: its position and size
+/// depend on each other, and a resize animation that kept queueing positions
+/// would never get to the size. Such a window is moved here, once no earlier
+/// move of it is pending.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_position(
     drag: Res<crate::ecs::drag::WindowDrag>,
-    mut moved_windows: Populated<(Entity, &mut Window, &Position), Changed<Position>>,
+    writer: Res<PositionWriter>,
+    mut moved_windows: MovedWindows,
+    mut commands: Commands,
 ) {
+    let mut resizing = EntityHashSet::default();
+    for (entity, mut window, position, bounds, writing) in &mut moved_windows {
+        if drag.holds(entity) {
+            continue;
+        }
+        let frame = window.frame();
+        if frame.size() != bounds.0 {
+            if !writing {
+                resizing.insert(entity);
+            } else if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(CommitAfterWrite);
+            }
+            continue;
+        }
+        // The writer is already on its way there.
+        if writing && frame.min == position.0 {
+            continue;
+        }
+        let Ok(pid) = window.pid() else {
+            continue;
+        };
+        let Some(write) = window.queue_position(position.0) else {
+            continue;
+        };
+        let window_id = window.id();
+        writer.queue(pid, window_id, write);
+        if !writing
+            && writer.is_pending(pid, window_id)
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_insert(PendingPositionWrite);
+        }
+    }
+    if resizing.is_empty() {
+        return;
+    }
+
     // `par_iter_mut` runs on `ComputeTaskPool` worker threads, which have no
     // `CFRunLoop` of their own to drain thread-local autorelease pools.
     // Force 1 window per task: each `reposition` is an I/O-bound cross-process
@@ -1896,11 +2046,23 @@ pub(super) fn commit_window_position(
     moved_windows
         .par_iter_mut()
         .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-        .for_each(|(entity, mut window, position)| {
-            if !drag.holds(entity) {
+        .for_each(|(entity, mut window, position, ..)| {
+            if resizing.contains(&entity) {
                 objc2::rc::autoreleasepool(|_| window.reposition(position.0));
             }
         });
+}
+
+/// Drops [`CommitAfterWrite`] once the commits above have acted on it.
+pub(super) fn finish_deferred_commits(
+    windows: Populated<Entity, (With<CommitAfterWrite>, Without<PendingPositionWrite>)>,
+    mut commands: Commands,
+) {
+    for entity in &windows {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<CommitAfterWrite>();
+        }
+    }
 }
 
 /// Windows awaiting post-refresh/post-slide position verification.
@@ -1914,7 +2076,11 @@ type VerifiableWindows<'w, 's> = Populated<
         &'static mut VerifyWindowPosition,
         Has<ParkedTabMarker>,
     ),
-    (Without<RepositionMarker>, Without<Unmanaged>),
+    (
+        Without<RepositionMarker>,
+        Without<PendingPositionWrite>,
+        Without<Unmanaged>,
+    ),
 >;
 
 enum VerifyOutcome {
@@ -2017,22 +2183,45 @@ pub(super) fn verify_window_position(
     }
 }
 
+type ResizedBounds<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Window,
+        &'static Bounds,
+        &'static mut WidthRatio,
+        Has<PendingPositionWrite>,
+    ),
+    Or<(Changed<Bounds>, With<CommitAfterWrite>)>,
+>;
+
 /// Resizes windows whose `Bounds` changed, keeping each one's width as a
 /// share of the display its strip is on: a strip on the display without
 /// focus is sized for its own, and a share of the other would grow or shrink
 /// the window wherever it went next. A window in no strip falls back to the
 /// active display (or any remaining display if `ActiveDisplayMarker` is
 /// momentarily absent during a focused-display removal).
+///
+/// A resize also writes the window's position, so a window whose move is still
+/// pending is resized once that has landed.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_size(
     drag: Res<crate::ecs::drag::WindowDrag>,
     strips: Query<(&LayoutStrip, &ChildOf)>,
     displays: Query<(&Display, Has<ActiveDisplayMarker>)>,
-    mut resized_windows: Populated<
-        (Entity, &mut Window, &Bounds, &mut WidthRatio),
-        Changed<Bounds>,
-    >,
+    mut resized_windows: ResizedBounds,
+    mut commands: Commands,
 ) {
+    for (entity, window, bounds, _, writing) in &resized_windows {
+        if writing
+            && !drag.holds(entity)
+            && window.frame().size() != bounds.0
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_insert(CommitAfterWrite);
+        }
+    }
     let fallback = displays
         .iter()
         .find_map(|(display, active)| active.then(|| display.bounds().width()))
@@ -2057,7 +2246,7 @@ pub(super) fn commit_window_size(
     resized_windows
         .par_iter_mut()
         .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-        .for_each(|(entity, mut window, size, mut width_ratio)| {
+        .for_each(|(entity, mut window, size, mut width_ratio, writing)| {
             if drag.holds(entity) {
                 return;
             }
@@ -2066,7 +2255,9 @@ pub(super) fn commit_window_size(
             {
                 width_ratio.0 = f64::from(size.0.x) / f64::from(width);
             }
-            objc2::rc::autoreleasepool(|_| window.resize(size.0));
+            if !writing {
+                objc2::rc::autoreleasepool(|_| window.resize(size.0));
+            }
         });
 }
 

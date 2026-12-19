@@ -1,9 +1,9 @@
 use accessibility_sys::{
     AXUIElementCreateApplication, AXUIElementRef, AXValueCreate, AXValueGetValue,
-    kAXErrorAttributeUnsupported, kAXErrorInvalidUIElement, kAXErrorNoValue, kAXErrorSuccess,
-    kAXFloatingWindowSubrole, kAXPositionAttribute, kAXRaiseAction, kAXRoleAttribute,
-    kAXSizeAttribute, kAXStandardWindowSubrole, kAXUnknownRole, kAXUnknownSubrole,
-    kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole,
+    kAXErrorAttributeUnsupported, kAXErrorCannotComplete, kAXErrorInvalidUIElement,
+    kAXErrorNoValue, kAXErrorSuccess, kAXFloatingWindowSubrole, kAXPositionAttribute,
+    kAXRaiseAction, kAXRoleAttribute, kAXSizeAttribute, kAXStandardWindowSubrole, kAXUnknownRole,
+    kAXUnknownSubrole, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole,
 };
 use bevy::ecs::component::Component;
 use bevy::math::IRect;
@@ -16,7 +16,7 @@ use objc2_core_foundation::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ use super::skylight::{
 };
 use crate::config::Config;
 use crate::errors::{Error, Result};
+use crate::manager::position_writer::{PositionWrite, WriteOutcome};
 use crate::manager::{Origin, Size, irect_from, origin_to};
 use crate::platform::{OSStatus, Pid, ProcessSerialNumber, WinID, macos_major_version};
 use crate::util::{AXUIAttributes, AXUIWrapper, MacResult};
@@ -662,7 +663,13 @@ pub trait WindowApi: Send + Sync {
     /// resizable without poisoning the cache.
     fn is_resizable(&self) -> bool;
     fn reposition(&mut self, origin: Origin);
+    /// Like [`Self::reposition`], but leaves the accessibility calls to the
+    /// returned write. [`Self::frame`] reports the new origin at once. `None`
+    /// when the window is already there.
+    fn queue_position(&mut self, origin: Origin) -> Option<PositionWrite>;
     fn resize(&mut self, size: Size);
+    /// Reads the frame from the app. While a queued write is pending this
+    /// returns the frame the window is leaving, so callers must wait it out.
     fn update_frame(&mut self) -> Result<IRect>;
     fn focus_without_raise(
         &self,
@@ -741,6 +748,9 @@ struct WindowMover {
     /// in [`Self::disable_enhanced_ui`] is a relaxed atomic load instead of
     /// acquiring the PID lock from every worker.
     enhanced_ui_absent: AtomicBool,
+    /// The newest position write the app answered. A write that was dropped
+    /// or timed out leaves this behind, so the same position is asked again.
+    landed: AtomicU64,
 }
 
 impl WindowMover {
@@ -752,6 +762,7 @@ impl WindowMover {
             app_reference: OnceLock::new(),
             enhanced_ui_state: OnceLock::new(),
             enhanced_ui_absent: AtomicBool::new(false),
+            landed: AtomicU64::new(0),
         }
     }
 
@@ -837,7 +848,7 @@ impl WindowMover {
         }
     }
 
-    fn set_position(&self, origin: Origin) {
+    fn set_position(&self, origin: Origin) -> WriteOutcome {
         let mut point = origin_to(origin);
         let position_ref = unsafe {
             AXValueCreate(
@@ -845,14 +856,20 @@ impl WindowMover {
                 NonNull::from(&mut point).as_ptr().cast(),
             )
         };
-        if let Ok(position) = AXUIWrapper::from_retained(position_ref) {
-            unsafe {
-                AXUIElementSetAttributeValue(
-                    self.element.as_ptr(),
-                    CFString::from_static_str(kAXPositionAttribute).as_ref(),
-                    position.as_ref(),
-                )
-            };
+        let Ok(position) = AXUIWrapper::from_retained(position_ref) else {
+            return WriteOutcome::Answered;
+        };
+        let ax_error = unsafe {
+            AXUIElementSetAttributeValue(
+                self.element.as_ptr(),
+                CFString::from_static_str(kAXPositionAttribute).as_ref(),
+                position.as_ref(),
+            )
+        };
+        if ax_error == kAXErrorCannotComplete {
+            WriteOutcome::TimedOut
+        } else {
+            WriteOutcome::Answered
         }
     }
 }
@@ -866,6 +883,9 @@ pub struct WindowOS {
     horizontal_padding: i32,
     border_radius: OnceLock<Option<f64>>,
     mover: Arc<WindowMover>,
+    /// Counts position writes. `frame` is known to match the window's real
+    /// origin only once [`WindowMover::landed`] has caught up.
+    position_request: u64,
 
     /// The last title read off the element, cached because reading one is a
     /// synchronous cross-process call and many callers want it for every
@@ -932,6 +952,7 @@ impl WindowOS {
             horizontal_padding: 0,
             border_radius: OnceLock::new(),
             mover: Arc::new(WindowMover::new(id, element.clone())),
+            position_request: 0,
             title: RwLock::new(None),
             role: OnceLock::new(),
             subrole: OnceLock::new(),
@@ -1015,7 +1036,20 @@ impl WindowOS {
 
     fn set_ax_position(&mut self, origin: Origin) {
         self.mover.set_position(self.padded(origin));
+        self.position_is_current();
         self.frame = IRect::from_corners(origin, origin + self.frame.size());
+    }
+
+    /// `frame` holds the window's real origin, or the one just written.
+    fn position_is_current(&self) {
+        self.mover
+            .landed
+            .store(self.position_request, Ordering::Release);
+    }
+
+    fn is_at(&self, origin: Origin) -> bool {
+        self.frame.min == origin
+            && self.mover.landed.load(Ordering::Acquire) == self.position_request
     }
 
     /// Where the OS window goes for a padded frame at `origin`.
@@ -1214,12 +1248,34 @@ impl WindowApi for WindowOS {
 
     #[instrument(level = Level::TRACE)]
     fn reposition(&mut self, origin: Origin) {
-        if self.frame.min == origin {
+        if self.is_at(origin) {
             trace!("already in position.");
             return;
         }
         let _enhanced_ui = self.mover.disable_enhanced_ui();
         self.set_ax_position(origin);
+    }
+
+    #[instrument(level = Level::TRACE, skip(self))]
+    fn queue_position(&mut self, origin: Origin) -> Option<PositionWrite> {
+        if self.is_at(origin) {
+            trace!("already in position.");
+            return None;
+        }
+        self.frame = IRect::from_corners(origin, origin + self.frame.size());
+        self.position_request += 1;
+
+        let request = self.position_request;
+        let mover = Arc::clone(&self.mover);
+        let origin = self.padded(origin);
+        Some(PositionWrite::new(move || {
+            let _enhanced_ui = mover.disable_enhanced_ui();
+            let outcome = mover.set_position(origin);
+            if outcome == WriteOutcome::Answered {
+                mover.landed.fetch_max(request, Ordering::AcqRel);
+            }
+            outcome
+        }))
     }
 
     #[instrument(level = Level::TRACE)]
@@ -1336,6 +1392,7 @@ impl WindowApi for WindowOS {
         self.frame.min.y -= self.vertical_padding;
         self.frame.max.x += self.horizontal_padding;
         self.frame.max.y += self.vertical_padding;
+        self.position_is_current();
 
         Ok(self.frame)
     }

@@ -5,10 +5,10 @@ use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::lifecycle::{Add, Insert, Remove, RemovedComponents};
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{Added, Has, With, Without};
+use bevy::ecs::query::{Added, Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{
-    Commands, NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
+    Commands, Local, NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
 };
 use bevy::ecs::world::EntityWorldMut;
 use bevy::math::IRect;
@@ -33,9 +33,9 @@ use crate::ecs::state::PaneruState;
 use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
     ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, Initializing, LayoutPosition,
-    Position, ReparkSuppressed, RepositionMarker, ResizeAnchor, ResizeMarker, RestoreWindowState,
-    Scrolling, SendMessageTrigger, SpawnCommandsExt, VerifyFocus, VerifyWindowPosition, WidthRatio,
-    WindowProperties,
+    PendingPositionWrite, Position, ReparkSuppressed, RepositionMarker, ResizeAnchor, ResizeMarker,
+    RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, VerifyFocus,
+    VerifyWindowPosition, WidthRatio, WindowProperties,
 };
 use crate::events::{DestroySource, Event};
 use crate::manager::{
@@ -1911,6 +1911,10 @@ type RefusedResizes<'w, 's> = Populated<
     ),
 >;
 
+/// Windows whose real frame still trails the layout.
+type UnsettledWindows<'w, 's> =
+    Query<'w, 's, (), Or<(With<ResizeMarker>, With<PendingPositionWrite>)>>;
+
 /// Records the center a window resizes around. That is the center of where the
 /// window is moving to, so a resize during a strip animation keeps the place
 /// the animation settles on. A resize that replaces one still running has no
@@ -1948,14 +1952,22 @@ pub(super) fn record_resize_anchor(
 
 pub(super) fn window_resize_verifier(
     mut removed: RemovedComponents<ResizeMarker>,
+    mut moving: Local<Vec<Entity>>,
     resizing: Query<(), With<ResizeMarker>>,
+    writing: Query<(), With<PendingPositionWrite>>,
     mut windows: ResizedWindows,
     layout_strips: Query<&LayoutStrip>,
     mut commands: Commands,
 ) {
     use std::cmp::Ordering;
-    for entity in removed.read() {
+    // Windows a move was still pending for come back every frame until it lands.
+    let finished: Vec<Entity> = moving.drain(..).chain(removed.read()).collect();
+    for entity in finished {
         if resizing.contains(entity) {
+            continue;
+        }
+        if writing.contains(entity) {
+            moving.push(entity);
             continue;
         }
         let Ok(mut entity_commands) = commands.get_entity(entity) else {
@@ -2043,7 +2055,7 @@ pub(super) fn window_resize_verifier(
 pub(super) fn settle_refused_resize(
     mut waiting: RefusedResizes,
     mut windows: ResizedWindows,
-    resizing: Query<(), With<ResizeMarker>>,
+    unsettled: UnsettledWindows,
     layout_strips: Query<&LayoutStrip>,
     time: Res<Time>,
     mut commands: Commands,
@@ -2058,10 +2070,11 @@ pub(super) fn settle_refused_resize(
                 .ok()
                 .and_then(|idx| strip.get(idx).ok())
         });
-        if column
-            .as_ref()
-            .is_some_and(|column| column.window_iter().any(|member| resizing.contains(member)))
-        {
+        if column.as_ref().is_some_and(|column| {
+            column
+                .window_iter()
+                .any(|member| unsettled.contains(member))
+        }) {
             continue;
         }
         if let Ok(mut entity_commands) = commands.get_entity(entity) {

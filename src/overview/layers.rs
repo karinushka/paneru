@@ -57,6 +57,26 @@ fn text_layer(
     text
 }
 
+/// Computes an aspect-preserving frame for a row's workspace label inside its
+/// `band` rect, scaling uniformly against `base` (the label's built bounds)
+/// so zoom transitions never stretch or squash the text horizontally.
+pub(super) fn row_label_rect(band: &Rect, base: (f64, f64)) -> Rect {
+    let target_h = (LABEL_FONT_SIZE * 1.3).min(band.h).max(1.0);
+    let scale = target_h / base.1.max(1.0);
+    let h = (base.1 * scale).max(1.0);
+    let w = (base.0 * scale).max(1.0);
+    Rect::new(band.x + 4.0, band.y + band.h - h - 2.0, w, h)
+}
+
+/// Linear interpolation between two rects with a 1-point minimum extent so
+/// slight rubber-band overshoots can never produce zero or negative scales.
+pub(super) fn safe_lerp(a: &Rect, b: &Rect, t: f64) -> Rect {
+    let mut rect = a.lerp(b, t);
+    rect.w = rect.w.max(1.0);
+    rect.h = rect.h.max(1.0);
+    rect
+}
+
 /// A row's workspace name, in `rect` (overview points): it stays put
 /// while the overview opens and only fades in.
 pub(super) fn row_label(virtual_index: u32, rect: &Rect, scale: f64) -> Animated {
@@ -724,6 +744,30 @@ impl Animated {
         self.decorate(p);
     }
 
+    /// Places an already-open layer directly at `rect` (zoom-stage scrubbing),
+    /// removing any in-flight animations.
+    pub(super) fn set_open_rect(&self, rect: &Rect) {
+        self.layer.removeAllAnimations();
+        self.apply(rect, self.opacity_at(1.0));
+        self.decorate(1.0);
+    }
+
+    /// Springs an already-open layer from `a` to `b`, storing `target_overview`
+    /// as its new open frame while keeping `rest` untouched for a later close.
+    pub(super) fn animate_between(
+        &mut self,
+        a: &Rect,
+        b: &Rect,
+        target_overview: Rect,
+        spring: &Spring,
+        duration: f64,
+    ) {
+        self.overview = target_overview;
+        let opacity = self.opacity_at(1.0);
+        self.spring_between(a, b, (opacity, opacity), spring, duration);
+        self.decorate(1.0);
+    }
+
     fn spring_between(
         &self,
         a: &Rect,
@@ -1228,5 +1272,29 @@ mod tests {
                 "direction reversal jumped from ({x_before_rev:.2}, {vx_before_rev:.1}) to ({x_after_rev:.2}, {vx_after_rev:.1})"
             );
         });
+    }
+
+    #[test]
+    fn row_label_rect_scales_uniformly_when_band_shrinks_and_widens() {
+        let base_h = LABEL_FONT_SIZE * 1.3;
+        let base = (692.0, base_h);
+        // Normal band: 1:1 scale, exact match with initial row_label placement.
+        let normal_band = Rect::new(450.0, 48.0, 700.0, 26.0);
+        let normal = row_label_rect(&normal_band, base);
+        assert!((normal.w / base.0 - 1.0).abs() < 1e-9);
+        assert!((normal.h / base.1 - 1.0).abs() < 1e-9);
+        assert!((normal.x - 454.0).abs() < 1e-9);
+
+        // Fit-all band: wider horizontally, shorter vertically -> uniform scale.
+        let fit_band = Rect::new(24.0, 30.0, 1500.0, 13.0);
+        let fit = row_label_rect(&fit_band, base);
+        let sx = fit.w / base.0;
+        let sy = fit.h / base.1;
+        assert!(
+            (sx - sy).abs() < 1e-9,
+            "label must not stretch: {sx} vs {sy}"
+        );
+        assert!((fit.h - 13.0).abs() < 1e-9);
+        assert!((fit.x - 28.0).abs() < 1e-9);
     }
 }

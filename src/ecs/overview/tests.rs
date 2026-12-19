@@ -1308,6 +1308,7 @@ fn mouse_display_commands_respect_overview_keyboard_ownership() {
                 active: Some(ActiveSession {
                     displays: Vec::new(),
                     motion: Motion::Scrub(prebuilt()),
+                    fit_all: false,
                     committed: false,
                     search: None,
                     selection: None,
@@ -1486,6 +1487,7 @@ fn retain_live_search_labels_keeps_surviving_entries_and_drops_closed_ones() {
         display_id: 1,
         cg_bounds: Rect::new(0.0, 0.0, 1600.0, 1000.0),
         layout,
+        other_layout: None,
         strips: Vec::new(),
         origins: Vec::new(),
         parked: bevy::math::IVec2::ZERO,
@@ -1533,6 +1535,7 @@ fn floating_fallback_prefers_floating_displays_active_row() {
         display_id,
         cg_bounds: Rect::new(x_off, 0.0, 1600.0, 1000.0),
         layout: layout_display((1600.0, 1000.0), &strips, &[], 1.0, &Metrics::default()),
+        other_layout: None,
         strips: Vec::new(),
         origins: Vec::new(),
         parked: bevy::math::IVec2::ZERO,
@@ -1770,4 +1773,117 @@ fn first_and_last_commands_route_as_overview_selection_moves() {
             "{op:?} must not route to overview selection"
         );
     }
+}
+
+#[test]
+fn zoom_swipe_routing_follows_two_stage_detent_rules() {
+    // From Normal: swiping up enters ZoomScrub (0 -> 1) only when zoom-out is available.
+    assert_eq!(zoom_swipe_start(false, true, 0.05), Some(0.0));
+    assert_eq!(zoom_swipe_start(false, false, 0.05), None);
+    // From Normal: swiping down closes instead of zooming.
+    assert_eq!(zoom_swipe_start(false, true, -0.05), None);
+    // From Fit-All: swiping down returns to Normal (1 -> 0); swiping up rubber-bands at 1.0.
+    assert_eq!(zoom_swipe_start(true, true, -0.05), Some(1.0));
+    assert_eq!(zoom_swipe_start(true, true, 0.05), Some(1.0));
+}
+
+#[test]
+fn display_entry_stage_swap_preserves_committed_pan_in_display_points() {
+    let e = |n| Entity::from_raw_u32(n).unwrap();
+    let strips = vec![StripInput {
+        virtual_index: 0,
+        active: true,
+        windows: (0..6)
+            .map(|i| WindowInput {
+                key: e(i + 1),
+                window_id: (i + 1).cast_signed(),
+                layout_frame: Rect::new(f64::from(i) * 800.0, 0.0, 800.0, 900.0),
+                real_frame: None,
+                focused: i == 0,
+            })
+            .collect(),
+    }];
+    let metrics = Metrics::default();
+    let normal = layout_display((1600.0, 1000.0), &strips, &[], 1.0, &metrics);
+    let fit = layout_display_fit((1600.0, 1000.0), &strips, &[], &normal, &metrics)
+        .expect("wide strip needs fit-all");
+    let mut entry = DisplayEntry {
+        display_id: 1,
+        cg_bounds: Rect::new(0.0, 0.0, 1600.0, 1000.0),
+        layout: normal,
+        other_layout: Some(fit),
+        strips: Vec::new(),
+        origins: Vec::new(),
+        parked: bevy::math::IVec2::ZERO,
+        rejected_floating: Arc::default(),
+    };
+
+    // Pan in Normal by 250 display points, swap to Fit-All, then swap back.
+    assert!(entry.layout.pan_by(0, -250.0 * entry.layout.scale));
+    let expected_pan_points = entry.layout.pan_points(0);
+    assert!((expected_pan_points + 250.0).abs() < 1e-6);
+
+    entry.swap_stage();
+    assert!(entry.layout.fit_all);
+    assert!((entry.layout.pan_points(0) - expected_pan_points).abs() < 1e-6);
+
+    // Stage layouts always expose (normal, fit) in the same order regardless of active stage.
+    let (norm_ref, fit_ref) = entry.stage_layouts(true);
+    assert!(!norm_ref.fit_all && fit_ref.fit_all);
+
+    entry.swap_stage();
+    assert!(!entry.layout.fit_all);
+    assert!((entry.layout.pan_points(0) - expected_pan_points).abs() < 1e-6);
+}
+
+#[test]
+fn zoom_scrub_timeout_matches_scrub_timeout_budget() {
+    let fresh = Motion::ZoomScrub(ZoomScrub {
+        progress: 0.5,
+        raw: 0.5,
+        velocity: 0.0,
+        last_sample: Some(Instant::now()),
+    });
+    assert!(!fresh.is_timed_out(Instant::now()));
+
+    let stale = Motion::ZoomScrub(ZoomScrub {
+        progress: 0.5,
+        raw: 0.5,
+        velocity: 0.0,
+        last_sample: Instant::now().checked_sub(SCRUB_TIMEOUT + Duration::from_millis(10)),
+    });
+    assert!(stale.is_timed_out(Instant::now()));
+}
+
+#[test]
+fn gather_builds_fit_all_alternate_only_when_display_overflows_normal() {
+    let mut harness = TestHarness::new().with_windows(8);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    let mut entries = harness
+        .world()
+        .run_system_once(|scene: Scene| gather(&scene, None))
+        .expect("gather runs");
+    assert_eq!(entries.len(), 1);
+    let fit = entries[0]
+        .other_layout
+        .as_ref()
+        .expect("8-window strip must have a fit-all layout");
+    assert!(fit.fit_all);
+    assert!(fit.scale < entries[0].layout.scale);
+    assert!(crate::overview::fits_in_view(fit));
+
+    // A 1-window display already fits in Normal, so no fit-all alternate is built.
+    let mut small = TestHarness::new().with_windows(1);
+    small.run(vec![Event::MenuOpened { window_id: 0 }]);
+    let small_entries = small
+        .world()
+        .run_system_once(|scene: Scene| gather(&scene, None))
+        .expect("gather runs");
+    assert!(
+        small_entries[0].other_layout.is_none(),
+        "single-window strip already fits in normal overview"
+    );
+    // Keep clippy happy on `mut entries` by exercising `swap_stage`.
+    entries[0].swap_stage();
+    assert!(entries[0].layout.fit_all);
 }

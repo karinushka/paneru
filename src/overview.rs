@@ -216,10 +216,17 @@ pub struct DisplayLayout<K> {
     /// Whether paneru's `auto_center` option is enabled (centres a picked
     /// window when the row wasn't manually panned).
     pub auto_center: bool,
+    /// Whether this layout is the zoomed-out fit-all stage (`Stage 2`), where
+    /// all rows and strips are scaled to fit on screen.
+    pub fit_all: bool,
     pub strips: Vec<StripPlacement<K>>,
     /// Floating windows parked in a pinned top-right shelf above the strips.
     pub floating: Vec<WindowPlacement<K>>,
 }
+
+/// Minimum display-to-strip scale allowed in fit-all overview so even extreme
+/// grids stay clickable and scrollable rather than collapsing to zero.
+const MIN_FIT_SCALE: f64 = 0.08;
 
 /// Height of the top-right floating shelf as a fraction of the display height.
 const FLOATING_SHELF_HEIGHT_RATIO: f64 = 0.12;
@@ -289,6 +296,41 @@ fn layout_floating_shelf<K: Clone>(
     (reserved_top, placements)
 }
 
+fn place_strip_windows<K: Clone>(
+    strip: &StripInput<K>,
+    viewport_overview: Rect,
+    scale: f64,
+    card_gap: f64,
+    row_offset: f64,
+) -> Vec<WindowPlacement<K>> {
+    strip
+        .windows
+        .iter()
+        .map(|window| {
+            let local = window.layout_frame;
+            let overview = Rect::new(
+                viewport_overview.x + local.x * scale,
+                viewport_overview.y + local.y * scale,
+                local.w * scale,
+                local.h * scale,
+            )
+            .shrink(card_gap);
+            let rest = window
+                .real_frame
+                .filter(|_| strip.active)
+                .unwrap_or_else(|| local.offset(0.0, row_offset));
+            WindowPlacement {
+                key: window.key.clone(),
+                window_id: window.window_id,
+                layout: local,
+                rest,
+                overview,
+                focused: window.focused,
+            }
+        })
+        .collect()
+}
+
 /// Lays out one display's rows as niri does: a vertical stack of strips,
 /// each a scaled copy of the full display, with the active strip kept in
 /// view. Rows other than the active one rest one display height above or
@@ -340,33 +382,13 @@ pub fn layout_display<K: Clone>(
             );
             let row_offset = (row as f64 - active_row as f64) * height;
             let viewport_rest = Rect::new(0.0, row_offset, width, height);
-
-            let windows = strip
-                .windows
-                .iter()
-                .map(|window| {
-                    let local = window.layout_frame;
-                    let overview = Rect::new(
-                        viewport_overview.x + local.x * scale,
-                        viewport_overview.y + local.y * scale,
-                        local.w * scale,
-                        local.h * scale,
-                    )
-                    .shrink(metrics.card_gap * zoom);
-                    let rest = window
-                        .real_frame
-                        .filter(|_| strip.active)
-                        .unwrap_or_else(|| local.offset(0.0, row_offset));
-                    WindowPlacement {
-                        key: window.key.clone(),
-                        window_id: window.window_id,
-                        layout: local,
-                        rest,
-                        overview,
-                        focused: window.focused,
-                    }
-                })
-                .collect();
+            let windows = place_strip_windows(
+                strip,
+                viewport_overview,
+                scale,
+                metrics.card_gap * zoom,
+                row_offset,
+            );
 
             StripPlacement {
                 virtual_index: strip.virtual_index,
@@ -390,9 +412,199 @@ pub fn layout_display<K: Clone>(
         margins: (top, bottom),
         work_area: (0.0, width),
         auto_center: false,
+        fit_all: false,
         strips: placements,
         floating: floating_placements,
     }
+}
+
+/// Whether every row and every window of `layout` already sits inside its
+/// visible area (`[top, height - bottom]` vertically and `strip.ribbon`
+/// horizontally), so a fit-all zoom stage would reveal nothing extra.
+pub fn fits_in_view<K>(layout: &DisplayLayout<K>) -> bool {
+    let (Some(first), Some(last)) = (layout.strips.first(), layout.strips.last()) else {
+        return true;
+    };
+    let (top, bottom) = layout.margins;
+    let vertical_ok = first.label.y >= top - 0.5
+        && last.viewport_overview.y + last.viewport_overview.h <= layout.size.1 - bottom + 0.5;
+    if !vertical_ok {
+        return false;
+    }
+    layout.strips.iter().all(|strip| {
+        let left = strip.ribbon.x - 0.5;
+        let right = strip.ribbon.x + strip.ribbon.w + 0.5;
+        let vp_ok = strip.viewport_overview.x >= left
+            && strip.viewport_overview.x + strip.viewport_overview.w <= right;
+        vp_ok
+            && strip
+                .windows
+                .iter()
+                .all(|w| w.overview.x >= left && w.overview.x + w.overview.w <= right)
+    })
+}
+
+struct FitGeometry<K> {
+    scale: f64,
+    top: f64,
+    bottom: f64,
+    label_h: f64,
+    gap: f64,
+    ribbon_pad: f64,
+    floating: Vec<WindowPlacement<K>>,
+}
+
+fn solve_fit_geometry<K: Clone>(
+    size: (f64, f64),
+    floating: &[FloatingInput<K>],
+    row_count: f64,
+    max_span_w: f64,
+    normal_scale: f64,
+    metrics: &Metrics,
+) -> FitGeometry<K> {
+    let (width, height) = size;
+    let at_zoom = |spacing_zoom: f64| {
+        let (top, floating_placements) =
+            layout_floating_shelf(size, floating, spacing_zoom, metrics);
+        let bottom = metrics.bottom_padding * spacing_zoom;
+        let label_h = metrics.label_height * spacing_zoom;
+        let gap = metrics.section_gap * spacing_zoom;
+        let ribbon_pad = metrics.ribbon_padding * spacing_zoom;
+        let avail_w = (width - 2.0 * ribbon_pad).max(1.0);
+        let avail_h =
+            (height - top - bottom - row_count * label_h - (row_count - 1.0) * gap).max(1.0);
+        let horiz_scale = avail_w / max_span_w.max(1.0);
+        let vert_scale = avail_h / (row_count * height).max(1.0);
+        let scale = normal_scale
+            .min(horiz_scale)
+            .min(vert_scale)
+            .max(MIN_FIT_SCALE);
+        FitGeometry {
+            scale,
+            top,
+            bottom,
+            label_h,
+            gap,
+            ribbon_pad,
+            floating: floating_placements,
+        }
+    };
+
+    let init_zoom = (metrics.visible_rows / row_count).min(1.0).clamp(0.45, 1.0);
+    let est = at_zoom(init_zoom);
+    at_zoom((est.scale / normal_scale).clamp(0.45, 1.0))
+}
+
+/// Lays out one display's rows zoomed out enough to show every virtual
+/// workspace row and every window in every strip on screen simultaneously,
+/// while keeping windows arranged in their strips.
+///
+/// Returns `None` when `normal` already fits everything on screen, so swiping
+/// up from normal overview doesn't pointlessly shrink already-visible windows.
+#[allow(clippy::cast_precision_loss, reason = "row counts are tiny")]
+pub fn layout_display_fit<K: Clone>(
+    size: (f64, f64),
+    strips: &[StripInput<K>],
+    floating: &[FloatingInput<K>],
+    normal: &DisplayLayout<K>,
+    metrics: &Metrics,
+) -> Option<DisplayLayout<K>> {
+    if strips.is_empty() || fits_in_view(normal) {
+        return None;
+    }
+    let (width, height) = size;
+    let strip_spans: Vec<(f64, f64)> = strips
+        .iter()
+        .map(|strip| {
+            strip.windows.iter().fold((0.0_f64, width), |(lo, hi), w| {
+                (
+                    lo.min(w.layout_frame.x),
+                    hi.max(w.layout_frame.x + w.layout_frame.w),
+                )
+            })
+        })
+        .collect();
+    let max_span_w = strip_spans
+        .iter()
+        .map(|&(lo, hi)| (hi - lo).max(width))
+        .fold(width, f64::max);
+    let row_count = strips.len() as f64;
+    let normal_scale = normal.scale.max(f64::EPSILON);
+    let FitGeometry {
+        scale,
+        top,
+        bottom,
+        label_h,
+        gap,
+        ribbon_pad,
+        floating: floating_placements,
+    } = solve_fit_geometry(size, floating, row_count, max_span_w, normal_scale, metrics);
+
+    let card_gap = metrics.card_gap * (scale / normal_scale).clamp(0.25, 1.0);
+    let (strip_w, strip_h) = (width * scale, height * scale);
+    let section_h = label_h + strip_h + gap;
+    let active_row = strips.iter().position(|s| s.active).unwrap_or(0);
+    let usable = (height - top - bottom).max(1.0);
+    let total_h = row_count * (label_h + strip_h) + (row_count - 1.0) * gap;
+    let base_y = if total_h <= usable {
+        top + (usable - total_h) / 2.0
+    } else {
+        let centre = section_h * active_row as f64 + label_h + strip_h / 2.0;
+        top - (centre - usable / 2.0)
+    };
+
+    let ribbon_w = (width - 2.0 * ribbon_pad).max(1.0);
+    let placements = strips
+        .iter()
+        .zip(strip_spans)
+        .enumerate()
+        .map(|(row, (strip, (span_min, span_max)))| {
+            let section_y = base_y + section_h * row as f64;
+            let scaled_span = (span_max - span_min) * scale;
+            // Centre this strip's full content span inside the ribbon so
+            // asymmetric strips use the full screen width without changing
+            // committed pan offsets.
+            let content_left = ribbon_pad + (ribbon_w - scaled_span) / 2.0;
+            let viewport_x = content_left - span_min * scale;
+            let label = Rect::new(
+                content_left.max(ribbon_pad),
+                section_y,
+                scaled_span.min(ribbon_w).max(strip_w),
+                label_h,
+            );
+            let viewport_overview = Rect::new(viewport_x, section_y + label_h, strip_w, strip_h);
+            let ribbon = Rect::new(ribbon_pad, viewport_overview.y, ribbon_w, strip_h);
+            let row_offset = (row as f64 - active_row as f64) * height;
+            let viewport_rest = Rect::new(0.0, row_offset, width, height);
+            let windows =
+                place_strip_windows(strip, viewport_overview, scale, card_gap, row_offset);
+
+            StripPlacement {
+                virtual_index: strip.virtual_index,
+                active: strip.active,
+                label,
+                viewport_rest,
+                viewport_overview,
+                ribbon,
+                pan: 0.0,
+                view_pan: None,
+                windows,
+            }
+        })
+        .collect();
+
+    Some(DisplayLayout {
+        size,
+        scale,
+        scroll: 0.0,
+        view_scroll: None,
+        margins: (top, bottom),
+        work_area: normal.work_area,
+        auto_center: normal.auto_center,
+        fit_all: true,
+        strips: placements,
+        floating: floating_placements,
+    })
 }
 
 impl<K> StripPlacement<K> {
@@ -480,10 +692,14 @@ impl<K> DisplayLayout<K> {
             return (0.0, 0.0);
         };
         let (top, bottom) = self.margins;
-        let middle = top + (self.size.1 - top - bottom) / 2.0;
-        let centre = |s: &StripPlacement<K>| s.viewport_overview.centre().1;
         let content_top = first.label.y;
         let content_bottom = last.viewport_overview.y + last.viewport_overview.h;
+        if self.fit_all && content_top >= top - 0.5 && content_bottom <= self.size.1 - bottom + 0.5
+        {
+            return (0.0, 0.0);
+        }
+        let middle = top + (self.size.1 - top - bottom) / 2.0;
+        let centre = |s: &StripPlacement<K>| s.viewport_overview.centre().1;
         let min = (content_top - top).min(centre(first) - middle).min(0.0);
         let max = (content_bottom - (self.size.1 - bottom))
             .max(centre(last) - middle)
@@ -551,12 +767,29 @@ impl<K> DisplayLayout<K> {
             self.view_scroll = Some(next_scroll);
         }
 
-        let next_pan = viewport_centre_x - card_centre_x;
+        // In fit-all mode, keep a strip stationary when every card in the row
+        // already fits inside its ribbon so keyboard navigation moves the
+        // selection ring across the grid without sliding the whole row off-centre.
         let strip = &mut self.strips[row];
-        let panned = (next_pan - strip.shown_pan()).abs() > f64::EPSILON;
-        if panned {
-            strip.view_pan = Some(next_pan);
-        }
+        let row_fits_in_ribbon = self.fit_all && {
+            let left = strip.ribbon.x - 0.5;
+            let right = strip.ribbon.x + strip.ribbon.w + 0.5;
+            let pan = strip.shown_pan();
+            strip
+                .windows
+                .iter()
+                .all(|w| w.overview.x + pan >= left && w.overview.x + w.overview.w + pan <= right)
+        };
+        let panned = if row_fits_in_ribbon {
+            false
+        } else {
+            let next_pan = viewport_centre_x - card_centre_x;
+            let changed = (next_pan - strip.shown_pan()).abs() > f64::EPSILON;
+            if changed {
+                strip.view_pan = Some(next_pan);
+            }
+            changed
+        };
 
         scrolled || panned
     }
@@ -1253,6 +1486,21 @@ impl Spring {
 /// open/closed resists instead of stopping dead.
 pub fn rubber_band(progress: f64) -> f64 {
     const LIMIT: f64 = 0.15;
+    let band = |excess: f64| LIMIT * excess / (LIMIT + excess);
+    if progress > 1.0 {
+        1.0 + band(progress - 1.0)
+    } else if progress < 0.0 {
+        -band(-progress)
+    } else {
+        progress
+    }
+}
+
+/// Soft resistance past either end of the Normal (`0.0`) ↔ Fit-All (`1.0`)
+/// zoom scrub. Uses a tighter limit than [`rubber_band`] so small fit-all
+/// cards never over-shrink or invert.
+pub fn zoom_rubber_band(progress: f64) -> f64 {
+    const LIMIT: f64 = 0.06;
     let band = |excess: f64| LIMIT * excess / (LIMIT + excess);
     if progress > 1.0 {
         1.0 + band(progress - 1.0)
@@ -2182,5 +2430,117 @@ mod tests {
         assert!(!release_opens(0.9, -1.0));
         assert!(release_opens(0.6, 0.0));
         assert!(!release_opens(0.4, 0.0));
+    }
+
+    #[test]
+    fn zoom_rubber_band_stays_bounded_and_identity_inside() {
+        assert_eq!(zoom_rubber_band(0.0), 0.0);
+        assert_eq!(zoom_rubber_band(0.5), 0.5);
+        assert_eq!(zoom_rubber_band(1.0), 1.0);
+        assert!(zoom_rubber_band(5.0) > 1.0 && zoom_rubber_band(5.0) < 1.06);
+        assert!(zoom_rubber_band(-5.0) < 0.0 && zoom_rubber_band(-5.0) > -0.06);
+    }
+
+    #[test]
+    fn layout_display_fit_returns_none_when_normal_already_fits_everything() {
+        let strips = vec![StripInput {
+            virtual_index: 0,
+            active: true,
+            windows: vec![window(1, 0.0, None), window(2, 800.0, None)],
+        }];
+        let metrics = Metrics::default();
+        let normal = layout_display(SIZE, &strips, &[], 1.0, &metrics);
+        assert!(fits_in_view(&normal));
+        assert!(layout_display_fit(SIZE, &strips, &[], &normal, &metrics).is_none());
+    }
+
+    #[test]
+    fn layout_display_fit_fits_many_rows_vertically_on_screen() {
+        let strips: Vec<_> = (0..6)
+            .map(|row| StripInput {
+                virtual_index: row,
+                active: row == 2,
+                windows: vec![
+                    window(row * 10 + 1, 0.0, None),
+                    window(row * 10 + 2, 800.0, None),
+                ],
+            })
+            .collect();
+        let metrics = Metrics::default();
+        let normal = layout_display(SIZE, &strips, &[], 1.0, &metrics);
+        assert!(!fits_in_view(&normal));
+
+        let fit = layout_display_fit(SIZE, &strips, &[], &normal, &metrics)
+            .expect("six rows overflow normal overview");
+        assert!(fit.fit_all);
+        assert!(fit.scale < normal.scale);
+        assert!(fits_in_view(&fit));
+        assert_eq!(fit.scroll_range(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn layout_display_fit_fits_wide_asymmetric_strip_horizontally() {
+        let strips = vec![StripInput {
+            virtual_index: 0,
+            active: true,
+            windows: (0..6)
+                .map(|col| window(col + 1, f64::from(col) * 800.0, None))
+                .collect(),
+        }];
+        let metrics = Metrics::default();
+        let normal = layout_display(SIZE, &strips, &[], 1.0, &metrics);
+        assert!(!fits_in_view(&normal));
+
+        let fit = layout_display_fit(SIZE, &strips, &[], &normal, &metrics)
+            .expect("six-window strip overflows normal ribbon");
+        assert!(fit.fit_all);
+        assert!(fit.scale < normal.scale);
+        assert!(fits_in_view(&fit));
+        // Hit-testing the rightmost window succeeds and reanchoring lands it in view.
+        let last = fit.strips[0].windows.last().expect("last window").clone();
+        let (cx, cy) = last.overview.centre();
+        assert_eq!(
+            hit_test(&fit, cx, cy),
+            Hit::Window {
+                key: last.key,
+                virtual_index: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn layout_display_fit_keeps_min_scale_floor_and_steady_keyboard_nav() {
+        let many_rows: Vec<_> = (0..25)
+            .map(|row| StripInput {
+                virtual_index: row,
+                active: row == 0,
+                windows: vec![window(row + 1, 0.0, None)],
+            })
+            .collect();
+        let metrics = Metrics::default();
+        let normal_many = layout_display(SIZE, &many_rows, &[], 1.0, &metrics);
+        let fit_many = layout_display_fit(SIZE, &many_rows, &[], &normal_many, &metrics)
+            .expect("25 rows need fit-all");
+        assert!(fit_many.scale >= MIN_FIT_SCALE);
+        assert!(fit_many.strips.iter().all(|s| s.viewport_overview.h > 0.0));
+
+        // On a fitted 4-row grid, keyboard centering keeps the fitted strips steady.
+        let four_rows: Vec<_> = (0..4)
+            .map(|row| StripInput {
+                virtual_index: row,
+                active: row == 0,
+                windows: vec![
+                    window(row * 10 + 1, 0.0, None),
+                    window(row * 10 + 2, 800.0, None),
+                    window(row * 10 + 3, 1600.0, None),
+                ],
+            })
+            .collect();
+        let normal_four = layout_display(SIZE, &four_rows, &[], 1.0, &metrics);
+        let mut fit_four = layout_display_fit(SIZE, &four_rows, &[], &normal_four, &metrics)
+            .expect("4 rows need fit-all");
+        assert!(!fit_four.center_window(&33));
+        assert_eq!(fit_four.shown_scroll(), 0.0);
+        assert_eq!(fit_four.strips[3].shown_pan(), 0.0);
     }
 }

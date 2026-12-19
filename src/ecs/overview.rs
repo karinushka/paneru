@@ -47,14 +47,18 @@ use crate::overview::view::{
 use crate::overview::{
     Direction, DisplayLayout, FloatingInput, Hit, Metrics, OVERVIEW_ACCEPTS_KEYS, OVERVIEW_OPEN,
     OverviewMove, Rect, SPRING_RESPONSE, Spring, StripInput, WindowInput, hit_test, layout_display,
-    middle_row, navigate_across_displays, overview_move, reanchor, release_opens, rubber_band,
-    same_geometry, shown_middle_row,
+    layout_display_fit, middle_row, navigate_across_displays, overview_move, reanchor,
+    release_opens, rubber_band, same_geometry, shown_middle_row, zoom_rubber_band,
 };
 use crate::screen_capture;
 
 /// Progress per unit of normalized vertical finger travel: ~55% of the
 /// trackpad's height opens the overview fully.
 const GESTURE_GAIN: f64 = 1.8;
+
+/// Progress per unit of normalized vertical finger travel for the second
+/// stage (`Normal` ↔ `Fit-All`): ~45% of trackpad height reaches fit-all.
+const ZOOM_GESTURE_GAIN: f64 = 2.2;
 
 /// Last-resort release for a scrub that hears nothing for this long. Lifts
 /// are normally caught from the touches themselves (see the input
@@ -86,7 +90,11 @@ impl OverviewPhase {
 struct DisplayEntry {
     display_id: u32,
     cg_bounds: Rect,
+    /// Active stage layout (`Normal` or `Fit-All`).
     layout: DisplayLayout<Entity>,
+    /// Alternate zoom-stage layout (`Fit-All` while in Normal, `Normal` while
+    /// in Fit-All; `None` when everything already fits at Normal zoom).
+    other_layout: Option<DisplayLayout<Entity>>,
     /// Strip entities, parallel to `layout.strips`.
     strips: Vec<Entity>,
     /// Where each strip starts (the shown row) or will start when shown
@@ -100,6 +108,59 @@ struct DisplayEntry {
     /// displays and follow-up relayouts (which avoid re-querying
     /// `WindowServer`) so parked popovers and off-space windows stay hidden.
     rejected_floating: Arc<HashSet<i32>>,
+}
+
+impl DisplayEntry {
+    /// Returns `(normal, fit)` layout references for this display, using the
+    /// sole layout for both slots when everything already fits at Normal zoom.
+    fn stage_layouts(&self, fit_all: bool) -> (&DisplayLayout<Entity>, &DisplayLayout<Entity>) {
+        match (&self.layout, &self.other_layout, fit_all) {
+            (normal, Some(fit), false) | (fit, Some(normal), true) => (normal, fit),
+            (only, None, _) => (only, only),
+        }
+    }
+
+    /// Copies committed manual pans onto `other_layout` in display points so
+    /// scrubbing between zoom stages keeps manually panned strips aligned.
+    fn sync_other_pans(&mut self) {
+        let Some(other) = &mut self.other_layout else {
+            return;
+        };
+        let cur_scale = self.layout.scale.max(f64::EPSILON);
+        let other_scale = other.scale.max(f64::EPSILON);
+        for (cur, next) in self.layout.strips.iter().zip(&mut other.strips) {
+            next.pan = (cur.pan / cur_scale) * other_scale;
+        }
+    }
+
+    /// Swaps `layout` and `other_layout` (if present), preserving committed
+    /// manual pans across zoom stages and clearing visual-only preview offsets.
+    fn swap_stage(&mut self) {
+        self.sync_other_pans();
+        let Some(other) = &mut self.other_layout else {
+            return;
+        };
+        for strip in &mut other.strips {
+            strip.view_pan = None;
+        }
+        other.view_scroll = None;
+        std::mem::swap(&mut self.layout, other);
+    }
+}
+
+struct ZoomScrub {
+    /// Zoom progress: `0.0` = Normal, `1.0` = Fit-All.
+    progress: f64,
+    raw: f64,
+    velocity: f64,
+    last_sample: Option<Instant>,
+}
+
+impl ZoomScrub {
+    fn timed_out(&self, now: Instant) -> bool {
+        self.last_sample
+            .is_none_or(|last| now.saturating_duration_since(last) > SCRUB_TIMEOUT)
+    }
 }
 
 struct Scrub {
@@ -140,12 +201,31 @@ enum Motion {
         started_at: Instant,
         generation: u64,
     },
+    ZoomScrub(ZoomScrub),
+    ZoomSpring {
+        spring: Spring,
+        started_at: Instant,
+        generation: u64,
+    },
     Settled,
+}
+
+impl Motion {
+    fn is_timed_out(&self, now: Instant) -> bool {
+        match self {
+            Self::Scrub(scrub) => scrub.timed_out(now),
+            Self::ZoomScrub(scrub) => scrub.timed_out(now),
+            Self::Spring { .. } | Self::ZoomSpring { .. } | Self::Settled => false,
+        }
+    }
 }
 
 struct ActiveSession {
     displays: Vec<DisplayEntry>,
     motion: Motion,
+    /// Whether the settled open layout is currently the zoomed-out Fit-All
+    /// stage (`true`) or the Normal overview stage (`false`).
+    fit_all: bool,
     /// The close has written what the overview showed back to the ECS: no
     /// reopening into the stale layout, the next open builds afresh.
     committed: bool,
@@ -223,8 +303,31 @@ impl ActiveSession {
                 let t = started_at.elapsed().as_secs_f64();
                 (spring.value(t), spring.velocity_at(t))
             }
-            Motion::Settled => (1.0, 0.0),
+            Motion::ZoomScrub(_) | Motion::ZoomSpring { .. } | Motion::Settled => (1.0, 0.0),
         }
+    }
+
+    fn current_zoom_progress(&self) -> Option<f64> {
+        match &self.motion {
+            Motion::ZoomScrub(scrub) => Some(scrub.progress),
+            Motion::ZoomSpring {
+                spring, started_at, ..
+            } => Some(spring.value(started_at.elapsed().as_secs_f64())),
+            Motion::Scrub(_) | Motion::Spring { .. } | Motion::Settled => None,
+        }
+    }
+
+    fn can_zoom_out(&self) -> bool {
+        self.displays
+            .iter()
+            .any(|entry| entry.other_layout.is_some())
+    }
+
+    fn zoom_stage_refs(&self) -> (Vec<&DisplayLayout<Entity>>, Vec<&DisplayLayout<Entity>>) {
+        self.displays
+            .iter()
+            .map(|entry| entry.stage_layouts(self.fit_all))
+            .unzip()
     }
 }
 
@@ -309,6 +412,7 @@ impl OverviewSession {
         let active = self.active.insert(ActiveSession {
             displays,
             motion,
+            fit_all: false,
             committed: false,
             search: None,
             selection: None,
@@ -394,7 +498,7 @@ fn overview_tick(
     };
     if *phase == OverviewPhase::Scrubbing
         && let Some(active) = session.active.as_mut()
-        && matches!(&active.motion, Motion::Scrub(scrub) if scrub.timed_out(Instant::now()))
+        && active.motion.is_timed_out(Instant::now())
     {
         debug!("overview: scrub went quiet, releasing");
         release(
@@ -517,79 +621,16 @@ fn overview_handler(
                 delta,
                 elapsed_secs,
             } => {
-                if *phase == OverviewPhase::Closed {
-                    // Only an upward swipe opens.
-                    if *delta <= 0.0 {
-                        continue;
-                    }
-                    let Some(entries) = open_displays(&mut manager, &scene, &mut commands) else {
-                        continue;
-                    };
-                    session.activate(
-                        &mut phase,
-                        OverviewPhase::Scrubbing,
-                        entries,
-                        Motion::Scrub(Scrub {
-                            progress: 0.0,
-                            raw: 0.0,
-                            velocity: 0.0,
-                            last_sample: Some(Instant::now()),
-                            prebuilt_down_travel: None,
-                        }),
-                    );
-                } else {
-                    let Some(active) = session.active.as_mut() else {
-                        continue;
-                    };
-                    if active.committed {
-                        continue;
-                    }
-                    if !matches!(active.motion, Motion::Scrub(_)) {
-                        // Grab a running or settled transition where it is,
-                        // heading for where letting go closes into.
-                        preview_close(&active.displays, &mut manager, &scene.strips, &windows);
-                        let (p, _) = active.current_progress_and_velocity();
-                        *phase = OverviewPhase::Scrubbing;
-                        active.motion = Motion::Scrub(Scrub {
-                            progress: p,
-                            raw: p,
-                            velocity: 0.0,
-                            last_sample: Some(Instant::now()),
-                            prebuilt_down_travel: None,
-                        });
-                    }
-                }
-                let Some(active) = session.active.as_mut() else {
-                    continue;
-                };
-                if *delta < 0.0 {
-                    dismiss_search(active, &mut manager);
-                }
-                let Motion::Scrub(scrub) = &mut active.motion else {
-                    continue;
-                };
-                match scrub.downward_cancel(*delta) {
-                    Some(true) => {
-                        debug!("overview: swipe went down from closed, cancelling");
-                        finish_close(&mut phase, &mut session, &mut manager);
-                        continue;
-                    }
-                    Some(false) => {
-                        scrub.last_sample = Some(Instant::now());
-                        continue;
-                    }
-                    None => {}
-                }
-                let step = delta * GESTURE_GAIN;
-                // Nothing below closed: swiping down from it just stays put.
-                scrub.raw = (scrub.raw + step).max(0.0);
-                if *elapsed_secs > 0.0 {
-                    let sample = step / elapsed_secs;
-                    scrub.velocity = 0.3 * sample + 0.7 * scrub.velocity;
-                }
-                scrub.progress = rubber_band(scrub.raw);
-                scrub.last_sample = Some(Instant::now());
-                manager.set_progress(scrub.progress);
+                handle_overview_swipe(
+                    *delta,
+                    *elapsed_secs,
+                    &mut phase,
+                    &mut session,
+                    &mut manager,
+                    &scene,
+                    &windows,
+                    &mut commands,
+                );
             }
 
             Event::OverviewCaptureLanded => manager.poll_captures(),
@@ -792,7 +833,12 @@ fn overview_handler(
 
             Event::OverviewTransitionDone { generation } => {
                 if let Some(active) = session.active.as_mut()
-                    && matches!(active.motion, Motion::Spring { generation: g, .. } if g == *generation)
+                    && matches!(
+                        active.motion,
+                        Motion::Spring { generation: g, .. }
+                            | Motion::ZoomSpring { generation: g, .. }
+                            if g == *generation
+                    )
                 {
                     match *phase {
                         OverviewPhase::Closing => {
@@ -826,6 +872,187 @@ fn overview_handler(
     }
 }
 
+/// Decides whether a 4-finger swipe starting from a settled open overview
+/// should scrub the `Normal` (`0.0`) ↔ `Fit-All` (`1.0`) zoom stage instead
+/// of the `Closed` ↔ `Open` transition, returning the starting zoom progress.
+fn zoom_swipe_start(fit_all: bool, can_zoom_out: bool, delta: f64) -> Option<f64> {
+    if fit_all {
+        Some(1.0)
+    } else if delta > 0.0 && can_zoom_out {
+        Some(0.0)
+    } else {
+        None
+    }
+}
+
+fn step_zoom_scrub(
+    active: &mut ActiveSession,
+    manager: &mut OverviewManager,
+    delta: f64,
+    elapsed_secs: f64,
+) {
+    let Motion::ZoomScrub(scrub) = &mut active.motion else {
+        return;
+    };
+    let step = delta * ZOOM_GESTURE_GAIN;
+    scrub.raw = (scrub.raw + step).clamp(-0.2, 1.5);
+    if elapsed_secs > 0.0 {
+        let sample = step / elapsed_secs;
+        scrub.velocity = 0.3 * sample + 0.7 * scrub.velocity;
+    }
+    scrub.progress = zoom_rubber_band(scrub.raw);
+    scrub.last_sample = Some(Instant::now());
+    let t = scrub.progress;
+    let (normals, fits) = active.zoom_stage_refs();
+    manager.set_zoom_progress(&normals, &fits, t);
+}
+
+fn step_open_scrub(
+    phase: &mut OverviewPhase,
+    session: &mut OverviewSession,
+    manager: &mut OverviewManager,
+    delta: f64,
+    elapsed_secs: f64,
+) {
+    let Some(active) = session.active.as_mut() else {
+        return;
+    };
+    if delta < 0.0 {
+        dismiss_search(active, manager);
+    }
+    let Motion::Scrub(scrub) = &mut active.motion else {
+        return;
+    };
+    match scrub.downward_cancel(delta) {
+        Some(true) => {
+            debug!("overview: swipe went down from closed, cancelling");
+            finish_close(phase, session, manager);
+            return;
+        }
+        Some(false) => {
+            scrub.last_sample = Some(Instant::now());
+            return;
+        }
+        None => {}
+    }
+    let step = delta * GESTURE_GAIN;
+    // Nothing below closed: swiping down from it just stays put.
+    scrub.raw = (scrub.raw + step).max(0.0);
+    if elapsed_secs > 0.0 {
+        let sample = step / elapsed_secs;
+        scrub.velocity = 0.3 * sample + 0.7 * scrub.velocity;
+    }
+    scrub.progress = rubber_band(scrub.raw);
+    scrub.last_sample = Some(Instant::now());
+    manager.set_progress(scrub.progress);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_overview_swipe(
+    delta: f64,
+    elapsed_secs: f64,
+    phase: &mut OverviewPhase,
+    session: &mut OverviewSession,
+    manager: &mut OverviewManager,
+    scene: &Scene,
+    windows: &Windows,
+    commands: &mut Commands,
+) {
+    if *phase == OverviewPhase::Closed {
+        // Only an upward swipe opens.
+        if delta <= 0.0 {
+            return;
+        }
+        let Some(entries) = open_displays(manager, scene, commands) else {
+            return;
+        };
+        session.activate(
+            phase,
+            OverviewPhase::Scrubbing,
+            entries,
+            Motion::Scrub(Scrub {
+                progress: 0.0,
+                raw: 0.0,
+                velocity: 0.0,
+                last_sample: Some(Instant::now()),
+                prebuilt_down_travel: None,
+            }),
+        );
+    } else {
+        let Some(active) = session.active.as_mut() else {
+            return;
+        };
+        if active.committed {
+            return;
+        }
+        match active.motion {
+            Motion::Scrub(_) | Motion::ZoomScrub(_) => {}
+            Motion::ZoomSpring {
+                spring, started_at, ..
+            } => {
+                let t = spring.value(started_at.elapsed().as_secs_f64());
+                *phase = OverviewPhase::Scrubbing;
+                active.motion = Motion::ZoomScrub(ZoomScrub {
+                    progress: t,
+                    raw: t,
+                    velocity: 0.0,
+                    last_sample: Some(Instant::now()),
+                });
+            }
+            Motion::Settled => {
+                if let Some(start_t) =
+                    zoom_swipe_start(active.fit_all, active.can_zoom_out(), delta)
+                {
+                    for entry in &mut active.displays {
+                        entry.sync_other_pans();
+                    }
+                    *phase = OverviewPhase::Scrubbing;
+                    active.motion = Motion::ZoomScrub(ZoomScrub {
+                        progress: start_t,
+                        raw: start_t,
+                        velocity: 0.0,
+                        last_sample: Some(Instant::now()),
+                    });
+                } else {
+                    preview_close(&active.displays, manager, &scene.strips, windows);
+                    let (p, _) = active.current_progress_and_velocity();
+                    *phase = OverviewPhase::Scrubbing;
+                    active.motion = Motion::Scrub(Scrub {
+                        progress: p,
+                        raw: p,
+                        velocity: 0.0,
+                        last_sample: Some(Instant::now()),
+                        prebuilt_down_travel: None,
+                    });
+                }
+            }
+            Motion::Spring { .. } => {
+                // Grab a running open/close spring where it is, heading for
+                // where letting go closes into.
+                preview_close(&active.displays, manager, &scene.strips, windows);
+                let (p, _) = active.current_progress_and_velocity();
+                *phase = OverviewPhase::Scrubbing;
+                active.motion = Motion::Scrub(Scrub {
+                    progress: p,
+                    raw: p,
+                    velocity: 0.0,
+                    last_sample: Some(Instant::now()),
+                    prebuilt_down_travel: None,
+                });
+            }
+        }
+    }
+
+    let Some(active) = session.active.as_mut() else {
+        return;
+    };
+    if matches!(active.motion, Motion::ZoomScrub(_)) {
+        step_zoom_scrub(active, manager, delta, elapsed_secs);
+    } else {
+        step_open_scrub(phase, session, manager, delta, elapsed_secs);
+    }
+}
+
 /// Removes the overview and forgets it, ready for the next open.
 fn finish_close(
     phase: &mut OverviewPhase,
@@ -856,7 +1083,8 @@ fn restore_key_focus(windows: &Windows, commands: &mut Commands) {
     }
 }
 
-/// Ends a scrub: open or close depending on where and how fast it was let go.
+/// Ends a scrub: open/close or Normal/Fit-All depending on where and how fast
+/// it was let go.
 fn release(
     phase: &mut OverviewPhase,
     active: &mut ActiveSession,
@@ -865,22 +1093,30 @@ fn release(
     windows: &Windows,
     commands: &mut Commands,
 ) {
-    let Motion::Scrub(scrub) = &mut active.motion else {
-        return;
-    };
-    let (p, v) = (scrub.progress, scrub.velocity);
-    let prebuilt = scrub.prebuilt_down_travel.is_some();
-    scrub.last_sample = None;
-    if prebuilt {
-        // Lifted without ever moving up: never took key focus, nothing to commit.
-        settle(phase, active, manager, 0.0, 0.0);
-    } else if release_opens(p, v) {
-        settle(phase, active, manager, 1.0, v);
-    } else {
-        if !commit(active, manager, strips, windows, commands, None) {
-            restore_key_focus(windows, commands);
+    match &mut active.motion {
+        Motion::Scrub(scrub) => {
+            let (p, v) = (scrub.progress, scrub.velocity);
+            let prebuilt = scrub.prebuilt_down_travel.is_some();
+            scrub.last_sample = None;
+            if prebuilt {
+                // Lifted without ever moving up: never took key focus, nothing to commit.
+                settle(phase, active, manager, 0.0, 0.0);
+            } else if release_opens(p, v) {
+                settle(phase, active, manager, 1.0, v);
+            } else {
+                if !commit(active, manager, strips, windows, commands, None) {
+                    restore_key_focus(windows, commands);
+                }
+                settle(phase, active, manager, 0.0, v);
+            }
         }
-        settle(phase, active, manager, 0.0, v);
+        Motion::ZoomScrub(scrub) => {
+            let (t, v) = (scrub.progress, scrub.velocity);
+            scrub.last_sample = None;
+            let target_fit = release_opens(t, v);
+            settle_zoom(phase, active, manager, t, target_fit, v);
+        }
+        Motion::Spring { .. } | Motion::ZoomSpring { .. } | Motion::Settled => {}
     }
 }
 
@@ -1288,6 +1524,10 @@ fn settle(
     scrub_velocity: f64,
 ) {
     if target < 0.5 {
+        if let Some(zoom_t) = active.current_zoom_progress() {
+            let (normals, fits) = active.zoom_stage_refs();
+            manager.snapshot_zoom(&normals, &fits, zoom_t);
+        }
         dismiss_search(active, manager);
         active.reveal_on_open = false;
     }
@@ -1311,6 +1551,35 @@ fn settle(
     } else {
         OverviewPhase::Closing
     };
+    sync_keyboard_ownership(*phase, Some(active), manager);
+}
+
+/// Springs between Normal (`0.0`) and Fit-All (`1.0`) from zoom progress `from`.
+fn settle_zoom(
+    phase: &mut OverviewPhase,
+    active: &mut ActiveSession,
+    manager: &mut OverviewManager,
+    from: f64,
+    target_fit: bool,
+    velocity: f64,
+) {
+    if target_fit != active.fit_all {
+        for entry in &mut active.displays {
+            entry.swap_stage();
+        }
+        active.fit_all = target_fit;
+    }
+    let to = if target_fit { 1.0 } else { 0.0 };
+    let response = SPRING_RESPONSE * (1.0 - 0.25 * (velocity.abs() / 0.5).tanh());
+    let spring = Spring::new(from, to, velocity, response);
+    let (normals, fits) = active.zoom_stage_refs();
+    let generation = manager.animate_zoom(&normals, &fits, &spring);
+    active.motion = Motion::ZoomSpring {
+        spring,
+        started_at: Instant::now(),
+        generation,
+    };
+    *phase = OverviewPhase::Opening;
     sync_keyboard_ownership(*phase, Some(active), manager);
 }
 
@@ -1493,6 +1762,15 @@ fn overview_follow_layout(
         return;
     };
     let mut entries = gather_following(&scene, &active.displays);
+    if active.fit_all {
+        if entries.iter().any(|entry| entry.other_layout.is_some()) {
+            for entry in &mut entries {
+                entry.swap_stage();
+            }
+        } else {
+            active.fit_all = false;
+        }
+    }
     let unchanged = entries.len() == active.displays.len()
         && entries
             .iter()
@@ -2148,10 +2426,12 @@ fn gather_inner(
                 f64::from(viewport.max.x) - origin.0,
             );
             layout.auto_center = scene.config.auto_center();
+            let other_layout = layout_display_fit(size, &inputs, &floating, &layout, &metrics);
             Some(DisplayEntry {
                 display_id,
                 cg_bounds: display_rect,
                 layout,
+                other_layout,
                 strips: strip_entities,
                 origins,
                 parked: display.bounds().max - PARKED_STRIP_SLIVER,

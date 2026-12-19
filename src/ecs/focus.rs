@@ -28,7 +28,7 @@ use super::{
 use crate::commands::visible_floating_entities;
 use crate::config::Config;
 use crate::ecs::display::FloatingLayer;
-use crate::ecs::layout::{Column, LayoutStrip};
+use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip};
 use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::scroll::{PageGestureState, PageInFlight};
 use crate::ecs::workspace::RestoreFocusMarker;
@@ -824,63 +824,74 @@ fn focus_window_trigger(
     }
 }
 
+type ActiveStripPlacement<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static LayoutStrip,
+        &'static Position,
+        Option<&'static RepositionMarker>,
+        &'static ChildOf,
+    ),
+    With<ActiveWorkspaceMarker>,
+>;
+
 fn raise_window_trigger(
     trigger: On<RaiseWindow>,
-    windows: Query<(Entity, &Window, &Position, &Bounds)>,
-    all_windows: Windows,
+    windows: Windows,
+    active_strip: ActiveStripPlacement,
+    displays: DisplayViewports,
     floating_layers: Query<&FloatingLayer>,
     window_manager: Res<WindowManager>,
-    active_display: ActiveDisplay,
     config: Res<Config>,
 ) {
     let RaiseWindow { entity, with_strip } = *trigger.event();
 
-    let Ok((focus, window, _, _)) = windows.get(entity) else {
+    let Some(window) = windows.get(entity) else {
         return;
     };
 
-    if with_strip {
-        let viewport = active_display.actual_bounds(&config);
-        let strip = active_display.active_strip();
-        strip
-            .window_iter()
-            .filter_map(|entity| {
-                if entity == focus {
-                    None
-                } else {
-                    windows.get(entity).ok()
-                }
-            })
-            .filter(|(_, _, origin, size)| {
-                let frame = IRect::from_corners(origin.0, origin.0 + size.0);
-                viewport.intersect(frame).width() > 50
-            })
-            .for_each(|(_, window, _, _)| {
-                window.raise_without_focus();
-            });
+    if with_strip
+        && let Ok((strip, strip_position, strip_reposition, child)) = active_strip.single()
+    {
+        let strip_target = strip_reposition.map_or(strip_position.0, |target| target.0);
+        if let Ok((display, dock)) = displays.get(child.parent()) {
+            let display_bounds = display.bounds();
+            let viewport = display.actual_display_bounds(dock, &config);
 
-        // Raising the strip buried the floats, which a workspace switch would
-        // otherwise leave behind every tile. They go back over the other
-        // tiles, still under the focused window, unless the workspace has
-        // sent them behind on purpose.
-        let workspace_id = strip.id();
-        let floats_in_front = floating_layers
-            .iter()
-            .find(|layer| layer.workspace_id == workspace_id)
-            .is_none_or(|layer| layer.front);
-        if floats_in_front {
-            visible_floating_entities(
-                &all_windows,
-                &window_manager,
-                workspace_id,
-                active_display.bounds(),
-            )
-            .into_iter()
-            .filter(|&entity| entity != focus && !strip.contains(entity))
-            .filter_map(|entity| windows.get(entity).ok())
-            .for_each(|(_, window, _, _)| {
-                window.raise_without_focus();
-            });
+            // Project each window's frame from the strip's target origin +
+            // `LayoutPosition` rather than reading its `Position`: when a
+            // virtual workspace is shown in `UpdateSet::Workspace`, window
+            // `Position`s are still parked until `UpdateSet::Layout` runs.
+            strip
+                .window_iter()
+                .filter(|&member| member != entity && !strip.is_parked_tab(member))
+                .filter_map(|member| {
+                    let win = windows.get(member)?;
+                    let layout_pos = windows.layout_position(member)?.0;
+                    let size = windows.moving_frame(member)?.size();
+                    let origin = strip_target + layout_pos;
+                    let frame = IRect::from_corners(origin, origin + size);
+                    (viewport.intersect(frame).width() > 50).then_some(win)
+                })
+                .for_each(|win| win.raise_without_focus());
+
+            // Raising the strip buried the floats, which a workspace switch would
+            // otherwise leave behind every tile. They go back over the other
+            // tiles, still under the focused window, unless the workspace has
+            // sent them behind on purpose.
+            let workspace_id = strip.id();
+            let floats_in_front = floating_layers
+                .iter()
+                .find(|layer| layer.workspace_id == workspace_id)
+                .is_none_or(|layer| layer.front);
+            if floats_in_front {
+                visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
+                    .into_iter()
+                    .filter(|&float| float != entity && !strip.contains(float))
+                    .filter_map(|float| windows.get(float))
+                    .for_each(|win| win.raise_without_focus());
+            }
         }
     }
 

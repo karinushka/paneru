@@ -1850,28 +1850,19 @@ fn record_user_workspace_activation(
     }
 }
 
-#[instrument(level = Level::DEBUG, skip_all)]
-pub(crate) fn show_active_workspace(
-    activated: Single<Entity, Added<ActiveWorkspaceMarker>>,
-    windows: Windows,
-    mut workspaces: RestorableStrips,
-    displays: Query<(&Display, Option<&DockPosition>)>,
-    focus_markers: Query<Ref<FocusedMarker>>,
-    config: Res<Config>,
-    mut commands: Commands,
+fn park_inactive_strips(
+    activated: Entity,
+    workspace_id: WorkspaceId,
+    windows: &Windows,
+    workspaces: &mut RestorableStrips,
+    displays: &Query<(&Display, Option<&DockPosition>)>,
+    config: &Config,
+    commands: &mut Commands,
 ) {
-    let Some(workspace_id) = workspaces
-        .iter()
-        .find_map(|(entity, _, strip, _, _, _)| (entity == *activated).then_some(strip.id()))
-    else {
-        return;
-    };
-
-    // Hide other strips on the current workspace
     let current_focus = windows.focused();
     let current_workspace = workspaces
         .iter_mut()
-        .filter(|(entity, _, strip, _, _, _)| strip.id() == workspace_id && *entity != *activated);
+        .filter(|(entity, _, strip, _, _, _)| strip.id() == workspace_id && *entity != activated);
 
     for (entity, mut position, strip, child, previous, moving) in current_workspace {
         let Ok((active_display, _)) = displays.get(child.parent()) else {
@@ -1881,7 +1872,7 @@ pub(crate) fn show_active_workspace(
             let mut focus =
                 current_focus.and_then(|(_, entity)| strip.contains(entity).then_some(entity));
             if focus.is_none() {
-                focus = column_closest_to_center(strip, active_display, &windows);
+                focus = column_closest_to_center(strip, active_display, windows);
                 debug!("No previous focus, taking centered one {focus:?}.");
             }
 
@@ -1908,6 +1899,35 @@ pub(crate) fn show_active_workspace(
             position.0 = bounds.max - PARKED_STRIP_SLIVER;
         }
     }
+}
+
+#[instrument(level = Level::DEBUG, skip_all)]
+pub(crate) fn show_active_workspace(
+    activated: Single<Entity, Added<ActiveWorkspaceMarker>>,
+    windows: Windows,
+    mut workspaces: RestorableStrips,
+    displays: Query<(&Display, Option<&DockPosition>)>,
+    focus_markers: Query<Ref<FocusedMarker>>,
+    config: Res<Config>,
+    mut commands: Commands,
+) {
+    let Some(workspace_id) = workspaces
+        .iter()
+        .find_map(|(entity, _, strip, _, _, _)| (entity == *activated).then_some(strip.id()))
+    else {
+        return;
+    };
+
+    // Hide other strips on the current workspace.
+    park_inactive_strips(
+        *activated,
+        workspace_id,
+        &windows,
+        &mut workspaces,
+        &displays,
+        &config,
+        &mut commands,
+    );
 
     let Ok((_, mut position, strip, child, previous_position, _)) = workspaces.get_mut(*activated)
     else {
@@ -1934,7 +1954,6 @@ pub(crate) fn show_active_workspace(
             .focused()
             .map(|(_, entity)| entity)
             .filter(|entity| strip.contains(*entity));
-        let keeps_focus = focused.is_some();
 
         // Only a focus that arrived with this activation gets the strip moved
         // for it. A window that held focus all along - switching back from an
@@ -1974,7 +1993,7 @@ pub(crate) fn show_active_workspace(
             spawn_snap_strip_guard(*activated, &mut commands);
         }
 
-        if keeps_focus {
+        if let Some(focus_entity) = focused {
             // The layout of a strip that has just been unparked can still
             // settle over the next frames (widths recomputed, windows the
             // workspace picked up while it was hidden). Re-check the arriving
@@ -1985,9 +2004,13 @@ pub(crate) fn show_active_workspace(
             // `virtual_workspace_animations` is off — otherwise the strip
             // (and everything in it) visibly slides on top of the restore
             // this function just did instantly.
-            if let Some(focus_entity) = arriving_focus {
-                commands.ensure_visible_snap(focus_entity, !config.virtual_workspace_animations());
+            if let Some(arriving) = arriving_focus {
+                commands.ensure_visible_snap(arriving, !config.virtual_workspace_animations());
             }
+            commands.trigger(RaiseWindow {
+                entity: focus_entity,
+                with_strip: true,
+            });
             return;
         }
 

@@ -2447,9 +2447,18 @@ floating = true
 #[test]
 fn switching_back_raises_floats_over_the_tiles_and_under_the_focused_one() {
     let (raised, focused) = raises_after_switching_back(false);
+    let sibling_tiles: Vec<WinID> = raised
+        .iter()
+        .copied()
+        .filter(|&id| id != 9 && id != focused)
+        .collect();
+    assert!(
+        !sibling_tiles.is_empty(),
+        "visible non-focused sibling tiles must be raised too: {raised:?}"
+    );
     assert!(raised.contains(&9), "the float is raised again: {raised:?}");
     assert_eq!(raised.last(), Some(&focused), "focused is raised last");
-    // Every tile but the focused one comes before the float.
+    // Every visible tile other than the focused one comes before the float.
     assert_eq!(
         raised.iter().rev().nth(1),
         Some(&9),
@@ -2459,9 +2468,154 @@ fn switching_back_raises_floats_over_the_tiles_and_under_the_focused_one() {
 
 #[test]
 fn switching_back_leaves_floats_behind_when_the_layer_is() {
-    let (raised, _) = raises_after_switching_back(true);
-    assert!(!raised.is_empty(), "the strip is raised");
+    let (raised, focused) = raises_after_switching_back(true);
+    let sibling_tiles: Vec<WinID> = raised.iter().copied().filter(|&id| id != focused).collect();
+    assert!(
+        !sibling_tiles.is_empty(),
+        "visible non-focused sibling tiles must be raised: {raised:?}"
+    );
+    assert_eq!(raised.last(), Some(&focused), "focused is raised last");
     assert!(!raised.contains(&9), "the float stays behind: {raised:?}");
+}
+
+#[test]
+fn switching_back_with_virtual_workspace_animations_raises_visible_tiles() {
+    let config = Config::try_from(
+        r"
+[options]
+virtual_workspace_animations = true
+
+[bindings]
+",
+    )
+    .expect("config should parse");
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(1)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(0)),
+        },
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(5)
+        .on_iteration(2, |_world, state| {
+            let _ = state.take_raised();
+        })
+        .on_iteration(3, |world, state| {
+            let raised = state.take_raised();
+            let mut query = world.query::<(&Window, Has<crate::ecs::FocusedMarker>)>();
+            let focused = query
+                .iter(world)
+                .find_map(|(window, focused)| focused.then_some(window.id()))
+                .expect("a window is focused");
+            assert_eq!(raised.last(), Some(&focused), "focused is raised last");
+            assert!(
+                raised.iter().any(|&id| id != focused),
+                "visible sibling tiles must be raised even when strip unparks via RepositionMarker: {raised:?}"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn switching_back_from_empty_workspace_raises_visible_tiles() {
+    // Switching to an empty virtual workspace keeps focus on workspace 0, so
+    // returning takes the `keeps_focus` branch in `show_active_workspace`.
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::VirtualAdd),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Virtual(Direction::First)),
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(4)
+        .on_iteration(1, |_world, state| {
+            let _ = state.take_raised();
+        })
+        .on_iteration(2, |world, state| {
+            let raised = state.take_raised();
+            let mut query = world.query::<(&Window, Has<crate::ecs::FocusedMarker>)>();
+            let focused = query
+                .iter(world)
+                .find_map(|(window, focused)| focused.then_some(window.id()))
+                .expect("a window is focused");
+            assert_eq!(raised.last(), Some(&focused), "focused is raised last");
+            assert!(
+                raised.iter().any(|&id| id != focused),
+                "visible sibling tiles must be raised when returning from an empty workspace: {raised:?}"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn switching_back_skips_parked_tabs_when_raising_strip() {
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::ToggleTabbedDisplay),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualAdd),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Virtual(Direction::First)),
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(4)
+        .on_iteration(4, |_world, state| {
+            let _ = state.take_raised();
+        })
+        .on_iteration(5, |world, state| {
+            let raised = state.take_raised();
+            let mut strip_q = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+            let parked_entities: Vec<Entity> = {
+                let strip = strip_q.single(world).expect("active strip");
+                strip
+                    .window_iter()
+                    .filter(|&entity| strip.is_parked_tab(entity))
+                    .collect()
+            };
+            let parked: Vec<WinID> = parked_entities
+                .into_iter()
+                .map(|entity| world.get::<Window>(entity).expect("window entity").id())
+                .collect();
+            assert!(
+                !parked.is_empty(),
+                "test setup: stack must have parked tabs"
+            );
+            for id in parked {
+                assert!(
+                    !raised.contains(&id),
+                    "parked tab {id} must not be raised on workspace switch: {raised:?}"
+                );
+            }
+            assert!(
+                raised.len() >= 2,
+                "active tab and visible sibling tile must still be raised: {raised:?}"
+            );
+        })
+        .run(commands);
 }
 
 #[test]

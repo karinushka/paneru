@@ -49,24 +49,102 @@ use crate::tab_indicator::TabIndicatorLayout;
 #[derive(bevy::ecs::component::Component)]
 pub(super) struct PendingApplicationObservation;
 
-/// An application that left an observer registration unanswered until the
-/// accessibility timeout. Every further call could hold the main thread, and
-/// the input tap with it, for that long, so the launch and recovery systems
-/// leave the application alone until it answers a probe on a worker thread.
-#[derive(bevy::ecs::component::Component)]
-pub(super) enum AwaitingAccessibility {
+#[derive(Debug)]
+enum ProbePhase {
     /// Probe again once this much time has elapsed since startup.
     Resting(Duration),
     Probing(Task<bool>),
 }
 
+/// An application that left an observer registration unanswered until the
+/// accessibility timeout. Every further call could hold the main thread, and
+/// the input tap with it, for that long, so the launch and recovery systems
+/// leave the application alone until it answers a probe on a worker thread.
+#[derive(bevy::ecs::component::Component)]
+pub(super) struct AwaitingAccessibility {
+    phase: ProbePhase,
+    next_rest: Duration,
+    remaining_probes: u32,
+    remaining_observe_stalls: u32,
+    remaining_observe_retries: u32,
+}
+
 impl AwaitingAccessibility {
-    /// Rest for an application that answers probes but still leaves
-    /// registrations unanswered.
-    const REST: Duration = Duration::from_secs(1);
+    /// Initial rest after a failed probe or timed-out registration (`1s -> 2s -> 4s -> 8s`).
+    const INITIAL_REST: Duration = Duration::from_secs(1);
+    const MAX_REST: Duration = Duration::from_secs(8);
+    /// Elapsed wall-clock duration above which an `Ok(false)` from `app.observe()`
+    /// is treated as a real main-thread stall (approaching the 250ms AX timeout)
+    /// rather than a fast partial refusal (such as Emacs startup).
+    const OBSERVE_STALL_THRESHOLD: Duration = Duration::from_millis(100);
+    /// Total worker probes across the backoff schedule (~2 minutes: 0 + 1 + 2 + 4 + 14*8 = 119s).
+    const MAX_PROBES: u32 = 18;
+    /// Tighter cap when probes answer but main-thread `observe()` still stalls,
+    /// since each attempt blocks the main thread for `AX_MESSAGING_TIMEOUT_SEC`.
+    const MAX_OBSERVE_STALLS: u32 = 5;
+    /// Bounded 1s retries when probes answer and `observe()` returns a fast
+    /// `Ok(false)` (matching `WINDOW_RECOVERY_ATTEMPTS`).
+    const MAX_OBSERVE_RETRIES: u32 = WINDOW_RECOVERY_ATTEMPTS;
 
     fn probe_now() -> Self {
-        Self::Resting(Duration::ZERO)
+        Self {
+            phase: ProbePhase::Resting(Duration::ZERO),
+            next_rest: Self::INITIAL_REST,
+            remaining_probes: Self::MAX_PROBES,
+            remaining_observe_stalls: Self::MAX_OBSERVE_STALLS,
+            remaining_observe_retries: Self::MAX_OBSERVE_RETRIES,
+        }
+    }
+
+    fn schedule_backoff_rest(&mut self, now: Duration) {
+        let rest = self.next_rest;
+        self.next_rest = (rest * 2).min(Self::MAX_REST);
+        self.phase = ProbePhase::Resting(now + rest);
+    }
+
+    /// Records a failed worker probe. Returns `true` if another probe should be
+    /// attempted after resting, or `false` once the probe budget is exhausted.
+    fn record_failed_probe(&mut self, now: Duration) -> bool {
+        self.remaining_probes = self.remaining_probes.saturating_sub(1);
+        if self.remaining_probes == 0 {
+            return false;
+        }
+        self.schedule_backoff_rest(now);
+        true
+    }
+
+    /// Records a slow main-thread `observe()` timeout after a probe answered.
+    /// Returns `true` if retries remain, or `false` once the stall cap is hit.
+    fn record_observe_stall(&mut self, now: Duration) -> bool {
+        self.remaining_observe_stalls = self.remaining_observe_stalls.saturating_sub(1);
+        if self.remaining_observe_stalls == 0 {
+            return false;
+        }
+        self.schedule_backoff_rest(now);
+        true
+    }
+
+    /// Records a fast partial `observe() == Ok(false)` from a responsive app.
+    /// Returns `true` if retries remain, or `false` once the retry cap is hit.
+    fn record_fast_observe_retry(&mut self, now: Duration) -> bool {
+        self.remaining_observe_retries = self.remaining_observe_retries.saturating_sub(1);
+        if self.remaining_observe_retries == 0 {
+            return false;
+        }
+        self.next_rest = Self::INITIAL_REST;
+        self.phase = ProbePhase::Resting(now + Self::INITIAL_REST);
+        true
+    }
+}
+
+fn stop_awaiting_accessibility(commands: &mut Commands, entity: Entity) {
+    if let Ok(mut entity_commands) = commands.get_entity(entity) {
+        entity_commands.try_remove::<(
+            AwaitingAccessibility,
+            PendingApplicationObservation,
+            FreshMarker,
+            PendingWindowRecovery,
+        )>();
     }
 }
 
@@ -664,36 +742,73 @@ pub(super) fn await_accessibility(
 ) {
     let now = time.elapsed();
     for (entity, mut app, mut state, has_windows) in &mut waiting {
-        let answered = match &mut *state {
-            AwaitingAccessibility::Resting(until) if now < *until => continue,
-            AwaitingAccessibility::Resting(_) => false,
-            AwaitingAccessibility::Probing(task) => {
-                match future::block_on(future::poll_once(task)) {
-                    Some(answered) => answered,
-                    None => continue,
-                }
+        match &mut state.phase {
+            ProbePhase::Resting(until) if now < *until => continue,
+            ProbePhase::Resting(_) => {
+                state.phase = ProbePhase::Probing(window_manager.probe_accessibility(app.pid()));
+                continue;
             }
-        };
-        if !answered {
-            *state = AwaitingAccessibility::Probing(window_manager.probe_accessibility(app.pid()));
-            continue;
+            ProbePhase::Probing(task) => match future::block_on(future::poll_once(task)) {
+                None => continue,
+                Some(false) => {
+                    if !state.record_failed_probe(now) {
+                        warn!(
+                            "stopping accessibility probes for pid {} after {} unanswered attempts",
+                            app.pid(),
+                            AwaitingAccessibility::MAX_PROBES
+                        );
+                        stop_awaiting_accessibility(&mut commands, entity);
+                    }
+                    continue;
+                }
+                Some(true) => {}
+            },
         }
 
+        let observe_started = Instant::now();
         let observation = app.observe();
+        let observe_stalled =
+            observe_started.elapsed() >= AwaitingAccessibility::OBSERVE_STALL_THRESHOLD;
+        if matches!(observation, Ok(false)) && observe_stalled {
+            if !state.record_observe_stall(now) {
+                warn!(
+                    "stopping accessibility retries for pid {} after {} stalled observer registrations",
+                    app.pid(),
+                    AwaitingAccessibility::MAX_OBSERVE_STALLS
+                );
+                stop_awaiting_accessibility(&mut commands, entity);
+            }
+            continue;
+        }
         // Nothing replays a creation missed while the application was stuck,
         // and a missing observer must not gate discovery of usable windows.
+        let mut found_windows = false;
         if !has_windows {
             let windows = app.window_list(&config);
             if !windows.is_empty() {
+                found_windows = true;
                 commands.trigger(SpawnWindowTrigger(windows));
             }
         }
         if matches!(observation, Ok(false)) {
-            *state = AwaitingAccessibility::Resting(now + AwaitingAccessibility::REST);
+            if found_windows && let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_remove::<FreshMarker>();
+            }
+            if !state.record_fast_observe_retry(now) {
+                warn!(
+                    "stopping accessibility retries for pid {} after {} partial observer registrations",
+                    app.pid(),
+                    AwaitingAccessibility::MAX_OBSERVE_RETRIES
+                );
+                stop_awaiting_accessibility(&mut commands, entity);
+            }
             continue;
         }
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_remove::<AwaitingAccessibility>();
+            if found_windows {
+                entity_commands.try_remove::<FreshMarker>();
+            }
             if observation.is_ok() {
                 entity_commands.try_remove::<PendingApplicationObservation>();
                 debug!("application observers ready for pid {}", app.pid());

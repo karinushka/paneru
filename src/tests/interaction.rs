@@ -5347,26 +5347,18 @@ fn observer_registration_recovery(all_failed: bool) {
     );
 }
 
-/// Counts the accessibility calls the main thread makes to one application.
+/// Installs a `WindowManager` mock that accepts newly launched applications and
+/// returns a counter of main-thread accessibility calls made to `pid`.
 fn count_main_thread_calls(harness: &mut TestHarness, pid: Pid) -> impl Fn() -> usize + use<> {
     use crate::manager::WindowManager;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let observes = Arc::new(AtomicUsize::new(0));
     let state = harness.mock_state.clone();
     let mut wm = state.create_window_manager();
-    let (counter, apps) = (observes.clone(), state.clone());
-    wm.expect_new_application().returning(move |process| {
-        let (counter, apps) = (counter.clone(), apps.clone());
-        Ok(apps
-            .clone()
-            .create_application_with_observer(process.pid(), move || {
-                counter.fetch_add(1, Ordering::Relaxed);
-                Ok(!apps.is_unresponsive(pid))
-            }))
-    });
+    let apps = state.clone();
+    wm.expect_new_application()
+        .returning(move |process| Ok(apps.create_application(process.pid())));
     harness.world().insert_resource(WindowManager(Box::new(wm)));
-    move || observes.swap(0, Ordering::Relaxed) + state.take_app_reads(pid)
+    move || state.take_app_observes(pid) + state.take_app_reads(pid)
 }
 
 /// Each main-thread call to an application that does not answer holds every
@@ -5402,7 +5394,7 @@ fn launched_app_that_stops_answering_is_probed_off_the_main_thread() {
     );
 
     state.update_app(pid, |app| app.unresponsive = false);
-    harness.advance(Duration::from_secs(2));
+    harness.advance(Duration::from_secs(9));
     find_window_entity(44, harness.world());
     main_thread_calls();
     harness.advance(Duration::from_secs(5));
@@ -5434,8 +5426,140 @@ fn running_app_that_stops_answering_is_probed_off_the_main_thread() {
     );
 
     state.update_app(pid, |app| app.unresponsive = false);
-    harness.advance(Duration::from_secs(3));
+    harness.advance(Duration::from_secs(9));
     find_window_entity(44, harness.world());
+}
+
+/// Failed worker probes must rest with capped backoff instead of spinning
+/// continuously, and stop after a bounded budget while keeping the
+/// `Application` entity alive for focus-based discovery.
+#[test]
+fn unresponsive_app_backs_off_worker_probes_and_eventually_stops() {
+    let pid = TEST_PROCESS_ID + 1;
+    let mut harness = TestHarness::new().with_app(pid, "com.example.Busy", "Busy", |app| {
+        app.unresponsive = true;
+    });
+    let state = harness.mock_state.clone();
+    harness.advance(Duration::from_secs(30));
+
+    let probes_first_30s = state.take_app_probes(pid);
+    assert!(
+        (4..=8).contains(&probes_first_30s),
+        "expected backed-off worker probes in first 30s, got {probes_first_30s}"
+    );
+    assert_eq!(state.take_app_reads(pid), 0);
+
+    // Advance well past the ~2 minute bounded budget.
+    harness.advance(Duration::from_secs(150));
+    state.take_app_probes(pid);
+    state.take_app_observes(pid);
+    state.take_app_reads(pid);
+
+    // Once the budget expires, neither worker probes nor main-thread calls continue,
+    // while the Application entity remains present for focus-based discovery.
+    harness.advance(Duration::from_secs(30));
+    assert_eq!(
+        state.take_app_probes(pid),
+        0,
+        "worker probes must stop once the budget is exhausted"
+    );
+    assert_eq!(
+        state.take_app_observes(pid) + state.take_app_reads(pid),
+        0,
+        "main-thread polling must stay idle after giving up"
+    );
+    let mut apps = harness.world().query::<&crate::manager::Application>();
+    assert!(
+        apps.iter(harness.world()).any(|app| app.pid() == pid),
+        "Application entity should stay alive for focus-based discovery"
+    );
+}
+
+/// When an app answers worker probes (`kAXRoleAttribute`) but main-thread
+/// `observe()` still stalls past the timeout threshold, Paneru must skip
+/// `window_list()` on that tick and stop retrying once the stall cap is reached.
+#[test]
+fn probe_answering_app_that_stalls_observe_skips_window_list_and_caps_retries() {
+    use crate::ecs::{BProcess, FreshMarker};
+
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_secs(1));
+    let pid = 45;
+    let state = harness.mock_state.clone();
+    state.spawn_app(pid, "com.example.HalfBusy", "HalfBusy");
+    state.update_app(pid, |app| {
+        app.unresponsive = true;
+        app.probe_answers = Some(true);
+        app.observe_delay = Duration::from_millis(105);
+    });
+    let _ = count_main_thread_calls(&mut harness, pid);
+    let process = state.create_process(pid);
+    harness
+        .world()
+        .spawn((BProcess(Box::new(process)), FreshMarker));
+
+    harness.advance(Duration::from_secs(60));
+    assert_eq!(
+        state.take_app_reads(pid),
+        0,
+        "window_list must not run on the main thread when observe() stalled"
+    );
+    assert_eq!(
+        state.take_app_observes(pid),
+        6,
+        "expected 1 initial observe() plus 5 capped stall retries"
+    );
+    assert_eq!(
+        state.take_app_probes(pid),
+        5,
+        "expected 5 worker probes matching the 5 stall retries"
+    );
+
+    // Advancing further must not resume main-thread polling via PendingWindowRecovery
+    // or retry_application_observers.
+    harness.advance(Duration::from_secs(30));
+    assert_eq!(state.take_app_reads(pid), 0);
+    assert_eq!(state.take_app_observes(pid), 0);
+    assert_eq!(state.take_app_probes(pid), 0);
+}
+
+/// Adopting a launched app inside its `FreshMarker` grace period clears
+/// `FreshMarker` right away instead of letting `add_launched_application` do a
+/// redundant main-thread `window_list()` round-trip 200ms later.
+#[test]
+fn adopted_app_removes_fresh_marker_without_redundant_window_list() {
+    use crate::ecs::{BProcess, FreshMarker};
+
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_secs(1));
+    let pid = 46;
+    let state = harness.mock_state.clone();
+    state.spawn_app(pid, "com.example.SlowLaunch", "SlowLaunch");
+    state.update_app(pid, |app| app.unresponsive = true);
+    state.spawn_window(
+        pid,
+        TEST_WORKSPACE_ID,
+        46,
+        IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT),
+    );
+    let _ = count_main_thread_calls(&mut harness, pid);
+    let process = state.create_process(pid);
+    harness
+        .world()
+        .spawn((BProcess(Box::new(process)), FreshMarker));
+
+    // Initial observe() times out; still well within the 10s FreshMarker window.
+    harness.advance(Duration::from_millis(500));
+    assert_eq!(state.take_app_reads(pid), 0);
+
+    state.update_app(pid, |app| app.unresponsive = false);
+    harness.advance(Duration::from_secs(3));
+    find_window_entity(46, harness.world());
+    assert_eq!(
+        state.take_app_reads(pid),
+        1,
+        "adoption should list windows once without a follow-up FreshMarker poll"
+    );
 }
 
 /// Exit cleanup must leave a floating window exactly where the user put it,

@@ -350,7 +350,8 @@ pub fn register_systems(app: &mut bevy::app::App) {
             )
                 .chain()
                 .after(systems::add_launched_application)
-                .after(systems::add_existing_application),
+                .after(systems::add_existing_application)
+                .after(systems::await_accessibility),
             systems::finish_setup
                 .after(triggers::apply_window_positions)
                 .run_if(resource_exists::<Initializing>)

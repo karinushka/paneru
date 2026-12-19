@@ -27,7 +27,7 @@ use crate::commands::Command;
 use crate::config::{Config, decorations::BorderRadiusOption};
 use crate::ecs::display::FloatingLayer;
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, StackItem};
-use crate::ecs::params::{ActiveDisplay, FrameActivity, Windows};
+use crate::ecs::params::{FrameActivity, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
     LowPowerMode, MissionControlActive, ParkedTabMarker, Position, ReadDisplayProperties,
@@ -1846,6 +1846,43 @@ pub(super) fn update_tab_indicators(
     );
 }
 
+/// Windows whose position and size both changed on the same tick.
+type ShrinkingWindows<'w, 's> = Populated<
+    'w,
+    's,
+    (Entity, &'static mut Window, &'static Bounds),
+    (Changed<Bounds>, Changed<Position>),
+>;
+
+/// Shrinks any axis getting smaller before [`commit_window_position`] moves a
+/// window whose `Position` and `Bounds` both changed on the same tick.
+///
+/// Moving a full-height window downward into a stacked slot before shrinking
+/// it pushes its bottom half past the display boundary (and onto the lower
+/// monitor in a vertical dual-display setup), where macOS/`AppKit` can clamp
+/// the subsequent vertical shrink. Growing axes still wait until after
+/// [`commit_window_position`] in [`commit_window_size`] so unstacking and
+/// stack-to-tabbed expansions move to the top of the column first.
+#[instrument(level = Level::TRACE, skip_all)]
+pub(super) fn commit_window_shrink(
+    drag: Res<crate::ecs::drag::WindowDrag>,
+    mut shrinking_windows: ShrinkingWindows,
+) {
+    shrinking_windows
+        .par_iter_mut()
+        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
+        .for_each(|(entity, mut window, bounds)| {
+            if drag.holds(entity) {
+                return;
+            }
+            let current = window.frame().size();
+            let pre_size = current.min(bounds.0);
+            if pre_size != current && pre_size.x > 0 && pre_size.y > 0 {
+                objc2::rc::autoreleasepool(|_| window.resize(pre_size));
+            }
+        });
+}
+
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_position(
     drag: Res<crate::ecs::drag::WindowDrag>,
@@ -1983,29 +2020,38 @@ pub(super) fn verify_window_position(
 /// Resizes windows whose `Bounds` changed, keeping each one's width as a
 /// share of the display its strip is on: a strip on the display without
 /// focus is sized for its own, and a share of the other would grow or shrink
-/// the window wherever it went next. A window in no strip is of the active
-/// display.
+/// the window wherever it went next. A window in no strip falls back to the
+/// active display (or any remaining display if `ActiveDisplayMarker` is
+/// momentarily absent during a focused-display removal).
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_size(
     drag: Res<crate::ecs::drag::WindowDrag>,
-    active_display: ActiveDisplay,
     strips: Query<(&LayoutStrip, &ChildOf)>,
-    displays: Query<&Display>,
+    displays: Query<(&Display, Has<ActiveDisplayMarker>)>,
     mut resized_windows: Populated<
         (Entity, &mut Window, &Bounds, &mut WidthRatio),
         Changed<Bounds>,
     >,
 ) {
-    let fallback = active_display.bounds().width();
+    let fallback = displays
+        .iter()
+        .find_map(|(display, active)| active.then(|| display.bounds().width()))
+        .or_else(|| {
+            displays
+                .iter()
+                .next()
+                .map(|(display, _)| display.bounds().width())
+        });
     let widths: EntityHashMap<i32> = resized_windows
         .iter()
-        .map(|(entity, ..)| {
+        .filter_map(|(entity, ..)| {
             let width = strips
                 .iter()
                 .find(|(strip, _)| strip.contains(entity))
                 .and_then(|(_, parent)| displays.get(parent.parent()).ok())
-                .map_or(fallback, |display| display.bounds().width());
-            (entity, width)
+                .map(|(display, _)| display.bounds().width())
+                .or(fallback)?;
+            Some((entity, width))
         })
         .collect();
     resized_windows
@@ -2015,8 +2061,11 @@ pub(super) fn commit_window_size(
             if drag.holds(entity) {
                 return;
             }
-            let width = widths.get(&entity).copied().unwrap_or(fallback);
-            width_ratio.0 = f64::from(size.0.x) / f64::from(width);
+            if let Some(&width) = widths.get(&entity)
+                && width > 0
+            {
+                width_ratio.0 = f64::from(size.0.x) / f64::from(width);
+            }
             objc2::rc::autoreleasepool(|_| window.resize(size.0));
         });
 }

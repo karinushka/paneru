@@ -67,6 +67,10 @@ pub(crate) struct MockWindowData {
     /// display's bottom edge and rejects height growth while parked off-screen,
     /// modelling macOS WindowServer/AppKit frame constraints.
     pub(crate) clamp_height_to_display: bool,
+    /// When true, `resize()` partially clamps vertical shrinks (+50 px) if the
+    /// window currently overhangs below the active display's bottom edge,
+    /// modelling `AppKit` cross-display shrink clamping on vertical monitors.
+    pub(crate) clamp_shrink_past_display: bool,
     /// Moves still to be lost, as an app that misses a write would.
     pub(crate) drops_moves: u32,
     /// Number of `reposition()` calls that reached the OS layer (past the
@@ -103,6 +107,7 @@ impl Default for MockWindowData {
             min_width: 0,
             max_width: 0,
             clamp_height_to_display: false,
+            clamp_shrink_past_display: false,
             drops_moves: 0,
             reposition_calls: 0,
             cached_origin: None,
@@ -159,6 +164,9 @@ pub(super) struct MockStateInner {
     /// `(target, currently_focused)` pairs passed to `focus_without_raise`,
     /// in order.
     pub(super) focused_without_raise: Vec<(WinID, WinID)>,
+    /// Chronological `(window_id, op, resulting_frame)` trace of OS `resize`
+    /// and `reposition` calls.
+    pub(super) geometry_ops: Vec<(WinID, &'static str, IRect)>,
     /// How many times each app has been asked for its focused window or its
     /// window list, so a test can check who a lookup bothers.
     pub(super) app_reads: HashMap<Pid, usize>,
@@ -198,6 +206,7 @@ impl MockState {
                 background_tabs: HashSet::new(),
                 raised: Vec::new(),
                 focused_without_raise: Vec::new(),
+                geometry_ops: Vec::new(),
                 app_reads: HashMap::new(),
                 app_probes: HashMap::new(),
                 app_observes: HashMap::new(),
@@ -221,6 +230,12 @@ impl MockState {
     /// since this was last called, in order.
     pub fn take_focused_without_raise(&self) -> Vec<(WinID, WinID)> {
         std::mem::take(&mut self.inner.force_write().focused_without_raise)
+    }
+
+    /// Chronological `(window_id, op, resulting_frame)` trace of OS `resize`
+    /// and `reposition` calls since this was last called.
+    pub fn take_geometry_ops(&self) -> Vec<(WinID, &'static str, IRect)> {
+        std::mem::take(&mut self.inner.force_write().geometry_ops)
     }
 
     #[allow(dead_code)]
@@ -623,13 +638,16 @@ impl MockState {
                 .get(&inner.active_display_id)
                 .map(|d| d.bounds);
             if let Some(w) = inner.windows.get_mut(&id) {
+                if w.frame.size() == size {
+                    return;
+                }
                 let max_width = if w.max_width > 0 {
                     w.max_width
                 } else {
                     i32::MAX
                 };
                 let width = size.x.max(w.min_width).min(max_width);
-                let height = if w.clamp_height_to_display
+                let mut height = if w.clamp_height_to_display
                     && let Some(bounds) = display_bounds
                 {
                     let on_screen_horizontally =
@@ -642,7 +660,16 @@ impl MockState {
                 } else {
                     size.y
                 };
+                if w.clamp_shrink_past_display
+                    && let Some(bounds) = display_bounds
+                    && size.y < w.frame.height()
+                    && w.frame.max.y > bounds.max.y
+                {
+                    height = (size.y + 50).min(w.frame.height());
+                }
                 w.frame.max = w.frame.min + Size::new(width, height);
+                let frame = w.frame;
+                inner.geometry_ops.push((id, "resize", frame));
             }
         });
 
@@ -664,6 +691,8 @@ impl MockState {
                 if w.cached_origin.is_some() {
                     w.cached_origin = Some(origin);
                 }
+                let frame = w.frame;
+                inner.geometry_ops.push((id, "reposition", frame));
             }
         });
 

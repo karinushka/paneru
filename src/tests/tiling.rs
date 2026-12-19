@@ -3665,3 +3665,290 @@ fn test_float_ignores_window_before_its_app_reports_new_focus() {
         })
         .run(commands);
 }
+
+/// Regression: stacking a full-height window into the bottom slot must shrink
+/// it before moving it downward so it never crosses the display's bottom edge
+/// (bleeding onto a lower display in a vertical dual-monitor setup, where
+/// `AppKit` can clamp the subsequent shrink). Unstacking must still move up
+/// before growing so full-height expansion succeeds under screen clamping.
+#[test]
+fn test_stacking_shrinks_before_moving_down_and_unstacking_moves_up_before_growing() {
+    const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+    const STACKED_HEIGHT: i32 = VIEWPORT_HEIGHT / 2;
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(false)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+    ];
+
+    let mut harness = TestHarness::new().with_display(
+        TEST_DISPLAY_ID + 1,
+        IRect::new(
+            0,
+            TEST_DISPLAY_HEIGHT,
+            TEST_DISPLAY_WIDTH,
+            TEST_DISPLAY_HEIGHT * 2,
+        ),
+        vec![TEST_WORKSPACE_ID + 1],
+    );
+    for id in 0..2 {
+        harness = harness.with_window(id, |w| {
+            w.frame = IRect::new(
+                id * TEST_WINDOW_WIDTH,
+                TEST_MENUBAR_HEIGHT,
+                (id + 1) * TEST_WINDOW_WIDTH,
+                TEST_DISPLAY_HEIGHT,
+            );
+            w.clamp_height_to_display = true;
+            w.clamp_shrink_past_display = true;
+        });
+    }
+
+    harness
+        .on_iteration(1, |_world, state| {
+            let _ = state.take_geometry_ops();
+        })
+        .on_iteration(2, |world, state| {
+            let ops: Vec<_> = state
+                .take_geometry_ops()
+                .into_iter()
+                .filter(|(id, _, _)| *id == 1)
+                .collect();
+            assert_eq!(
+                ops.iter().map(|(_, op, _)| *op).collect::<Vec<_>>(),
+                vec!["resize", "reposition"],
+                "bottom stacked window must shrink before moving down: {ops:?}"
+            );
+            for (_, op, frame) in &ops {
+                assert!(
+                    frame.max.y <= TEST_DISPLAY_HEIGHT,
+                    "window 1 overflowed top display during {op}: {frame:?}"
+                );
+            }
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, STACKED_HEIGHT);
+            assert_eq!(state.create_window(1).frame().height(), STACKED_HEIGHT);
+        })
+        .on_iteration(3, |world, state| {
+            let ops: Vec<_> = state
+                .take_geometry_ops()
+                .into_iter()
+                .filter(|(id, _, _)| *id == 1)
+                .collect();
+            assert_eq!(
+                ops.iter().map(|(_, op, _)| *op).collect::<Vec<_>>(),
+                vec!["reposition", "resize"],
+                "unstacking window must move up before growing: {ops:?}"
+            );
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
+            assert_eq!(state.create_window(1).frame().height(), VIEWPORT_HEIGHT);
+        })
+        .on_iteration(4, |world, state| {
+            let ops: Vec<_> = state
+                .take_geometry_ops()
+                .into_iter()
+                .filter(|(id, _, _)| *id == 1)
+                .collect();
+            for (_, op, frame) in &ops {
+                assert!(
+                    frame.max.y <= TEST_DISPLAY_HEIGHT,
+                    "re-stacked window 1 overflowed top display during {op}: {frame:?}"
+                );
+            }
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, STACKED_HEIGHT);
+            assert_eq!(state.create_window(1).frame().height(), STACKED_HEIGHT);
+        })
+        .run(commands);
+}
+
+/// Mixed shrink + grow: stacking a narrow window into a wider column must
+/// shrink its height before moving down, then grow its width after moving.
+#[test]
+fn test_stacking_narrow_window_into_wider_column_shrinks_height_before_move_and_grows_width_after()
+{
+    const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+    const STACKED_HEIGHT: i32 = VIEWPORT_HEIGHT / 2;
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+    ];
+
+    TestHarness::new()
+        .with_window(0, |w| {
+            w.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 600, TEST_DISPLAY_HEIGHT);
+            w.clamp_height_to_display = true;
+            w.clamp_shrink_past_display = true;
+        })
+        .with_window(1, |w| {
+            w.frame = IRect::new(600, TEST_MENUBAR_HEIGHT, 900, TEST_DISPLAY_HEIGHT);
+            w.clamp_height_to_display = true;
+            w.clamp_shrink_past_display = true;
+        })
+        .on_iteration(1, |_world, state| {
+            let _ = state.take_geometry_ops();
+        })
+        .on_iteration(2, |world, state| {
+            let ops: Vec<_> = state
+                .take_geometry_ops()
+                .into_iter()
+                .filter(|(id, _, _)| *id == 1)
+                .collect();
+            assert_eq!(
+                ops.iter().map(|(_, op, _)| *op).collect::<Vec<_>>(),
+                vec!["resize", "reposition", "resize"],
+                "narrow window stacked into wider column must pre-shrink height, move, then grow width: {ops:?}"
+            );
+            assert_eq!(ops[0].2.size(), IVec2::new(300, STACKED_HEIGHT));
+            assert!(
+                ops[1].2.max.y <= TEST_DISPLAY_HEIGHT,
+                "reposition must not cross display bottom: {:?}",
+                ops[1].2
+            );
+            assert_eq!(ops[2].2.size(), IVec2::new(600, STACKED_HEIGHT));
+            assert_window_size!(world, 1, 600, STACKED_HEIGHT);
+        })
+        .run(commands);
+}
+
+/// Growing the top window of a stack pushes the bottom sibling down while
+/// shrinking it; the bottom sibling must shrink before moving down too.
+#[test]
+fn test_growing_top_stacked_window_shrinks_bottom_sibling_before_moving_it_down() {
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::North)),
+        },
+        binding("window_vertical_step_grow"),
+    ];
+
+    let mut harness = TestHarness::new().with_config(resize_step_config(0.1));
+    for id in 0..2 {
+        harness = harness.with_window(id, |w| {
+            w.frame = IRect::new(
+                id * TEST_WINDOW_WIDTH,
+                TEST_MENUBAR_HEIGHT,
+                (id + 1) * TEST_WINDOW_WIDTH,
+                TEST_DISPLAY_HEIGHT,
+            );
+            w.clamp_height_to_display = true;
+            w.clamp_shrink_past_display = true;
+        });
+    }
+
+    harness
+        .on_iteration(3, |_world, state| {
+            let _ = state.take_geometry_ops();
+        })
+        .on_iteration(4, |world, state| {
+            let ops: Vec<_> = state
+                .take_geometry_ops()
+                .into_iter()
+                .filter(|(id, _, _)| *id == 1)
+                .collect();
+            assert_eq!(
+                ops.iter().map(|(_, op, _)| *op).collect::<Vec<_>>(),
+                vec!["resize", "reposition"],
+                "bottom sibling must shrink before moving down when top window grows: {ops:?}"
+            );
+            for (_, op, frame) in &ops {
+                assert!(
+                    frame.max.y <= TEST_DISPLAY_HEIGHT,
+                    "bottom sibling overflowed display during {op}: {frame:?}"
+                );
+            }
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, 299);
+            assert_eq!(state.create_window(1).frame().height(), 299);
+        })
+        .run(commands);
+}
+
+/// With smooth animations enabled (`animation_speed = 12.0`), stacking a full-
+/// height window into the bottom slot still shrinks before any downward motion
+/// frame, so no intermediate frame overflows the display bottom.
+#[test]
+fn test_animated_stacking_shrinks_before_moving_down() {
+    const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+    const STACKED_HEIGHT: i32 = VIEWPORT_HEIGHT / 2;
+
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(12.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+    ];
+
+    let mut harness = TestHarness::new().with_config(config);
+    for id in 0..2 {
+        harness = harness.with_window(id, |w| {
+            w.frame = IRect::new(
+                id * TEST_WINDOW_WIDTH,
+                TEST_MENUBAR_HEIGHT,
+                (id + 1) * TEST_WINDOW_WIDTH,
+                TEST_DISPLAY_HEIGHT,
+            );
+            w.clamp_height_to_display = true;
+            w.clamp_shrink_past_display = true;
+        });
+    }
+
+    harness
+        .on_iteration(1, |_world, state| {
+            let _ = state.take_geometry_ops();
+        })
+        .on_iteration(2, |world, state| {
+            let ops: Vec<_> = state
+                .take_geometry_ops()
+                .into_iter()
+                .filter(|(id, _, _)| *id == 1)
+                .collect();
+            assert_eq!(
+                ops.first().map(|(_, op, _)| *op),
+                Some("resize"),
+                "animated stacking must shrink before the first move frame: {ops:?}"
+            );
+            for (_, op, frame) in &ops {
+                assert!(
+                    frame.max.y <= TEST_DISPLAY_HEIGHT,
+                    "animated window 1 overflowed display during {op}: {frame:?}"
+                );
+            }
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, STACKED_HEIGHT);
+            assert_eq!(state.create_window(1).frame().height(), STACKED_HEIGHT);
+        })
+        .run(commands);
+}

@@ -2631,17 +2631,68 @@ fn test_remove_focused_display_shows_the_focused_window() {
                 "window {id} at {frame:?} overlaps the focused window at {focused:?}"
             );
         }
+        let expected_width = crate::util::round_px(
+            f64::from(TEST_WINDOW_WIDTH) / f64::from(EXT_DISPLAY_WIDTH)
+                * f64::from(TEST_DISPLAY_WIDTH),
+        );
         assert_eq!(
             focused,
-            IRect::new(
-                0,
-                TEST_MENUBAR_HEIGHT,
-                TEST_WINDOW_WIDTH,
-                TEST_DISPLAY_HEIGHT
-            ),
-            "the focused window takes the first slot of the shown row"
+            IRect::new(0, TEST_MENUBAR_HEIGHT, expected_width, TEST_DISPLAY_HEIGHT),
+            "the focused window takes the first slot of the shown row at its preserved width share"
         );
     });
+}
+
+/// Unplugging a smaller focused display must still commit growing width-ratio
+/// resizes on the tick `ActiveDisplayMarker` is transitioning.
+#[test]
+fn test_remove_smaller_focused_display_grows_migrated_window() {
+    const SMALL_WIDTH: i32 = 640;
+    const SMALL_HEIGHT: i32 = 480;
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::WindowFocused { window_id: 100 },
+        Event::DisplayRemoved {
+            display_id: EXT_DISPLAY_ID,
+        },
+    ];
+
+    let mut harness = TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -SMALL_HEIGHT, SMALL_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(1)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {});
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            500,
+        )));
+
+    harness
+        .on_iteration(0, |_world, state| {
+            state.activate_display(EXT_DISPLAY_ID);
+            state.set_focused_window(100);
+        })
+        .on_iteration(1, |world, state| {
+            crate::assert_focused!(world, 100);
+            state.remove_display(EXT_DISPLAY_ID);
+            state.update_window(100, |w| w.workspace_id = TEST_WORKSPACE_ID);
+        })
+        .on_iteration(2, |world, state| {
+            let expected_width = crate::util::round_px(
+                f64::from(TEST_WINDOW_WIDTH) / f64::from(SMALL_WIDTH)
+                    * f64::from(TEST_DISPLAY_WIDTH),
+            );
+            assert_hotplug_window_width(world, 100, expected_width);
+            assert_eq!(
+                state.create_window(100).frame(),
+                IRect::new(0, TEST_MENUBAR_HEIGHT, expected_width, TEST_DISPLAY_HEIGHT)
+            );
+        })
+        .run(commands);
 }
 
 #[test]

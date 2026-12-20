@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use bevy::app::{AppExit, First, Last, PostUpdate, PreUpdate, Startup};
 use bevy::ecs::change_detection::DetectChanges;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
-use bevy::ecs::message::Messages;
+use bevy::ecs::message::{Message, Messages};
 use bevy::ecs::query::{Added, Changed, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::SystemCondition;
@@ -285,6 +286,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
     // double-buffered and dropped after a frame like any other message stream.
     app.add_message::<InputEvent>();
     app.add_message::<OverviewEvent>();
+    app.add_message::<RecheckFrameEvent>();
     // Sample Bevy time after the blocking OS wait, so this frame uses its own
     // elapsed interval rather than the previous frame's sleep.
     app.add_systems(
@@ -552,9 +554,30 @@ pub struct CommitAfterWrite;
 #[derive(Component)]
 pub struct RecheckPosition;
 
-/// Like [`RecheckPosition`], for a reported or suspected resize.
+/// Like [`RecheckPosition`], for a reported resize.
 #[derive(Component)]
 pub struct RecheckSize;
+
+/// Deferred [`VerifyWindowSize`] check queued when a window gained focus while
+/// a position write was still pending. Kept separate from [`RecheckSize`] so it
+/// never fabricates a `WindowResized` event or triggers edge-resize strip shifts.
+#[derive(Component)]
+pub struct PendingSizeVerify;
+
+/// Deferred resize verification queued when `ResizeMarker` finished while a
+/// position write was still pending.
+#[derive(Component)]
+pub struct PendingResizeVerify;
+
+/// Internal recheck requests emitted by [`systems::recheck_settled_frames`]
+/// once a window and the layout have come to rest. Kept off the global
+/// [`Event`] stream so Lua hooks and query subscribers do not receive
+/// duplicate `WindowMoved` / `WindowResized` notifications.
+#[derive(Message)]
+pub(crate) enum RecheckFrameEvent {
+    Moved(WinID),
+    Resized(WinID),
+}
 
 /// Marker component indicating that windows around the marked entity need to be reshuffled.
 #[derive(Component)]
@@ -1206,7 +1229,9 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
         .add_message::<Event>()
         .insert_resource(Time::<Virtual>::from_max_delta(Duration::from_secs(10)))
         .insert_resource(WindowManager(window_manager))
-        .insert_resource(PositionWriter(Box::new(ThreadedWriter::default())))
+        .insert_resource(PositionWriter(Box::new(ThreadedWriter::with_waker(
+            Arc::clone(sender.waker()),
+        ))))
         .insert_resource(SkipReshuffle(false))
         .insert_resource(SystemTheme {
             is_dark: crate::util::is_dark_mode(),

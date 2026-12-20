@@ -1035,9 +1035,12 @@ impl WindowOS {
     }
 
     fn set_ax_position(&mut self, origin: Origin) {
-        self.mover.set_position(self.padded(origin));
-        self.position_is_current();
         self.frame = IRect::from_corners(origin, origin + self.frame.size());
+        if self.mover.set_position(self.padded(origin)) == WriteOutcome::Answered {
+            self.position_is_current();
+        } else {
+            self.position_request += 1;
+        }
     }
 
     /// `frame` holds the window's real origin, or the one just written.
@@ -1864,6 +1867,7 @@ mod tests {
         let returned = finished.recv_timeout(Duration::from_secs(5));
         drop(busy);
         restore.join().unwrap();
+        forget_enhanced_ui_state(175_011);
 
         assert!(returned.is_ok(), "waited for the app's lock");
     }

@@ -13,7 +13,7 @@ use bevy::ecs::resource::Resource;
 use derive_more::with_trait::Deref;
 use tracing::{debug, warn};
 
-use crate::platform::{Pid, WinID};
+use crate::platform::{EventLoopWaker, Pid, WinID};
 
 /// What came of asking an app to move a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +84,9 @@ struct Shared {
     state: Mutex<State>,
     /// Signalled whenever a write finishes, for [`ThreadedWriter::close`].
     finished: Condvar,
+    /// Wakes the main event loop once a window has no pending writes left,
+    /// so `settle_position_writes` runs without spinning `CVDisplayLink`.
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -132,14 +135,38 @@ impl AppQueue {
 
 impl Default for ThreadedWriter {
     fn default() -> Self {
-        Self::new(WORKER_LINGER)
+        Self {
+            shared: Arc::default(),
+            linger: WORKER_LINGER,
+        }
     }
 }
 
 impl ThreadedWriter {
+    #[cfg(test)]
     fn new(linger: Duration) -> Self {
         Self {
             shared: Arc::default(),
+            linger,
+        }
+    }
+
+    /// Creates a writer that wakes `waker` whenever a window's pending writes
+    /// finish, so the main loop can sleep instead of polling while slow apps
+    /// drain their queues.
+    pub fn with_waker(waker: Arc<EventLoopWaker>) -> Self {
+        Self::with_wake(WORKER_LINGER, move || {
+            objc2::rc::autoreleasepool(|_| waker.wake());
+        })
+    }
+
+    fn with_wake(linger: Duration, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::default(),
+                finished: Condvar::new(),
+                wake: Some(Arc::new(wake)),
+            }),
             linger,
         }
     }
@@ -237,6 +264,7 @@ impl Shared {
 
             state = self.lock();
             let closed = state.closed;
+            let mut window_settled = false;
             if let Some(app) = state.apps.get_mut(&pid) {
                 app.writing = None;
                 if outcome == WriteOutcome::TimedOut {
@@ -255,8 +283,14 @@ impl Shared {
                         });
                     }
                 }
+                window_settled = !closed && app.waiting_for(queued.window_id).is_none();
             }
             self.finished.notify_all();
+            if window_settled && let Some(wake) = &self.wake {
+                drop(state);
+                wake();
+                state = self.lock();
+            }
         }
     }
 }
@@ -481,5 +515,36 @@ mod tests {
         writer.close(Duration::from_millis(1));
 
         assert!(writer.is_pending(BUSY, 10), "the move never finished");
+    }
+
+    #[test]
+    fn waker_fires_only_when_a_window_has_no_more_pending_writes() {
+        let app = App::new();
+        let (woke_tx, woke_rx) = channel();
+        let writer = ThreadedWriter::with_wake(WORKER_LINGER, move || {
+            let _ = woke_tx.send(());
+        });
+
+        writer.queue(BUSY, 10, app.write(1));
+        assert_eq!(app.started(), 1);
+        writer.queue(BUSY, 10, app.write(2));
+
+        // Write 1 finishes, but write 2 is still waiting for window 10: no wake yet.
+        app.answer(WriteOutcome::Answered);
+        assert_eq!(app.started(), 2);
+        assert!(woke_rx.try_recv().is_err());
+
+        // Write 2 times out and schedules a retry for window 10: still no wake.
+        app.answer(WriteOutcome::TimedOut);
+        assert_eq!(app.started(), 2);
+        assert!(woke_rx.try_recv().is_err());
+
+        // Retry completes and window 10 settles: waker fires once.
+        app.answer(WriteOutcome::Answered);
+        woke_rx
+            .recv_timeout(TOO_LONG)
+            .expect("waker fires once window settles");
+        writer.wait_for_rest(BUSY);
+        assert!(woke_rx.try_recv().is_err());
     }
 }

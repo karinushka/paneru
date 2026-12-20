@@ -249,6 +249,7 @@ type VerifyingPositions<'w, 's> = Query<
     (
         With<crate::ecs::VerifyWindowPosition>,
         Without<RepositionMarker>,
+        Without<PendingPositionWrite>,
         Without<Unmanaged>,
     ),
 >;
@@ -265,8 +266,11 @@ pub struct FrameActivity<'w, 's> {
 }
 
 impl FrameActivity<'_, '_> {
+    /// Returns `true` only while the layout itself is stepping frames.
+    /// Pending async position writes wake the loop via `EventLoopWaker` when
+    /// they land instead of spinning `CVDisplayLink`.
     pub fn has_layout_motion(&self) -> bool {
-        self.layout_motion.is_animating()
+        self.layout_motion.layout_is_changing()
     }
 
     /// Returns `true` while any window is still awaiting a post-refresh position check.

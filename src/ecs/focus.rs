@@ -33,8 +33,8 @@ use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::scroll::{PageGestureState, PageInFlight};
 use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, LayoutPosition, PendingPositionWrite, Position, RaiseWindow,
-    RecheckSize, RepositionMarker, ReshuffleAroundMarker, ResizeMarker, Scrolling,
+    ActiveWorkspaceMarker, Bounds, LayoutPosition, PendingPositionWrite, PendingSizeVerify,
+    Position, RaiseWindow, RepositionMarker, ReshuffleAroundMarker, ResizeMarker, Scrolling,
     SendMessageTrigger, SpawnCommandsExt, StrayFocusEvent, VerifyWindowSize,
 };
 use crate::events::Event;
@@ -154,6 +154,7 @@ impl Plugin for FocusEventsPlugin {
                     .in_set(super::UpdateSet::Events)
                     .run_if(bevy::ecs::schedule::common_conditions::on_message::<Event>),
                 fix_window_size_on_focus.in_set(super::UpdateSet::Focus),
+                finish_deferred_size_verify.in_set(super::UpdateSet::Focus),
                 autocenter_window_on_focus
                     .in_set(super::UpdateSet::Layout)
                     .after(super::layout::layout_strip_changed)
@@ -438,6 +439,16 @@ fn shares_a_tab_group(
         })
 }
 
+fn verify_window_size_from_ax(window: &mut Window, bounds: &mut Bounds, resizing: bool) {
+    if !resizing
+        && let Ok(frame) = window.update_frame()
+        && frame.size() != bounds.0
+    {
+        debug!("fixing window {} size!", window.id());
+        bounds.0 = frame.size();
+    }
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(focused))]
 pub(super) fn fix_window_size_on_focus(
     focused: Single<(Entity, Has<VerifyWindowSize>), Added<FocusedMarker>>,
@@ -464,15 +475,34 @@ pub(super) fn fix_window_size_on_focus(
     }
     if writing {
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
-            entity_commands.try_insert(RecheckSize);
+            entity_commands.try_insert(PendingSizeVerify);
         }
         return;
     }
-    if let Ok(frame) = window.update_frame()
-        && frame.size() != bounds.0
-    {
-        debug!("fixing window {} size!", window.id());
-        bounds.0 = frame.size();
+    verify_window_size_from_ax(&mut window, &mut bounds, resizing);
+}
+
+type DeferredSizeChecks<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Window,
+        &'static mut Bounds,
+        Has<ResizeMarker>,
+    ),
+    (With<PendingSizeVerify>, Without<PendingPositionWrite>),
+>;
+
+/// Completes [`VerifyWindowSize`] checks deferred by [`fix_window_size_on_focus`]
+/// once the window's pending position write has landed.
+#[instrument(level = Level::DEBUG, skip_all)]
+pub(super) fn finish_deferred_size_verify(mut windows: DeferredSizeChecks, mut commands: Commands) {
+    for (entity, mut window, mut bounds, resizing) in &mut windows {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<PendingSizeVerify>();
+        }
+        verify_window_size_from_ax(&mut window, &mut bounds, resizing);
     }
 }
 

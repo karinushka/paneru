@@ -31,9 +31,9 @@ use crate::ecs::params::{FrameActivity, LayoutMotion, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, CommitAfterWrite, FlashMessage,
     FocusedMarker, Initializing, LowPowerMode, MissionControlActive, ParkedTabMarker,
-    PendingPositionWrite, Position, ReadDisplayProperties, RecheckPosition, RecheckSize,
-    RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, SystemTheme, Unmanaged,
-    WidthRatio, WindowProperties,
+    PendingPositionWrite, Position, ReadDisplayProperties, RecheckFrameEvent, RecheckPosition,
+    RecheckSize, RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, SystemTheme,
+    Unmanaged, WidthRatio, WindowProperties,
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
@@ -1262,25 +1262,31 @@ pub(crate) fn pump_events(
 #[instrument(level = Level::TRACE, skip_all)]
 pub(crate) fn window_resized_update_frame(
     mut messages: MessageReader<Event>,
+    mut rechecks: MessageReader<RecheckFrameEvent>,
     drag: Res<crate::ecs::drag::WindowDrag>,
     mut windows: ResizableWindows,
     mut workspaces: Query<(&LayoutStrip, &mut Position)>,
     mut commands: Commands,
 ) {
     let mut seen: Vec<WinID> = Vec::new();
-    for event in messages.read() {
-        let Event::WindowResized { window_id } = event else {
-            continue;
-        };
-        if seen.contains(window_id) {
+    let window_ids = messages
+        .read()
+        .filter_map(|event| match event {
+            Event::WindowResized { window_id } => Some(*window_id),
+            _ => None,
+        })
+        .chain(rechecks.read().filter_map(|event| match event {
+            RecheckFrameEvent::Resized(window_id) => Some(*window_id),
+            RecheckFrameEvent::Moved(_) => None,
+        }));
+    for window_id in window_ids {
+        if seen.contains(&window_id) {
             continue;
         }
-        seen.push(*window_id);
+        seen.push(window_id);
 
         let Some((mut window, entity, position, mut bounds, unmanaged, resizing, writing)) =
-            windows
-                .iter_mut()
-                .find(|window| window.0.id() == *window_id)
+            windows.iter_mut().find(|window| window.0.id() == window_id)
         else {
             continue;
         };
@@ -1394,19 +1400,27 @@ fn position_converged(
 #[instrument(level = Level::TRACE, skip_all)]
 pub(crate) fn window_moved_update_frame(
     mut messages: MessageReader<Event>,
+    mut rechecks: MessageReader<RecheckFrameEvent>,
     mut windows: MovableWindows,
     strips: StripMotion,
     mut commands: Commands,
 ) {
     let mut seen: Vec<WinID> = Vec::new();
-    for event in messages.read() {
-        let Event::WindowMoved { window_id } = event else {
-            continue;
-        };
-        if seen.contains(window_id) {
+    let window_ids = messages
+        .read()
+        .filter_map(|event| match event {
+            Event::WindowMoved { window_id } => Some(*window_id),
+            _ => None,
+        })
+        .chain(rechecks.read().filter_map(|event| match event {
+            RecheckFrameEvent::Moved(window_id) => Some(*window_id),
+            RecheckFrameEvent::Resized(_) => None,
+        }));
+    for window_id in window_ids {
+        if seen.contains(&window_id) {
             continue;
         }
-        seen.push(*window_id);
+        seen.push(window_id);
         trace!("window {window_id} moved");
 
         let Some((
@@ -1422,7 +1436,7 @@ pub(crate) fn window_moved_update_frame(
             writing,
         )) = windows
             .iter_mut()
-            .find(|(_, window, ..)| window.id() == *window_id)
+            .find(|(_, window, ..)| window.id() == window_id)
         else {
             continue;
         };
@@ -1533,7 +1547,7 @@ type RecheckedFrames<'w, 's> = Populated<
 pub(super) fn recheck_settled_frames(
     windows: RecheckedFrames,
     motion: LayoutMotion,
-    mut messages: MessageWriter<Event>,
+    mut rechecks: MessageWriter<RecheckFrameEvent>,
     mut commands: Commands,
 ) {
     if motion.layout_is_changing() {
@@ -1542,10 +1556,10 @@ pub(super) fn recheck_settled_frames(
     for (entity, window, moved, resized) in &windows {
         let window_id = window.id();
         if resized {
-            messages.write(Event::WindowResized { window_id });
+            rechecks.write(RecheckFrameEvent::Resized(window_id));
         }
         if moved {
-            messages.write(Event::WindowMoved { window_id });
+            rechecks.write(RecheckFrameEvent::Moved(window_id));
         }
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_remove::<(RecheckPosition, RecheckSize)>();
@@ -1982,8 +1996,10 @@ type MovedWindows<'w, 's> = Populated<
         Entity,
         &'static mut Window,
         &'static Position,
-        &'static Bounds,
+        bevy::ecs::change_detection::Ref<'static, Bounds>,
         Has<PendingPositionWrite>,
+        Has<CommitAfterWrite>,
+        Has<ResizeMarker>,
     ),
     Or<(Changed<Position>, With<CommitAfterWrite>)>,
 >;
@@ -2002,7 +2018,9 @@ pub(super) fn commit_window_position(
     mut commands: Commands,
 ) {
     let mut resizing = EntityHashSet::default();
-    for (entity, mut window, position, bounds, writing) in &mut moved_windows {
+    for (entity, mut window, position, bounds, writing, deferred, has_resize_marker) in
+        &mut moved_windows
+    {
         if drag.holds(entity) {
             continue;
         }
@@ -2013,6 +2031,14 @@ pub(super) fn commit_window_position(
             } else if let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_insert(CommitAfterWrite);
             }
+            continue;
+        }
+        // `commit_window_shrink` may have already shrunk `frame.size()` down to
+        // `bounds.0` on this tick. Keep the paired move synchronous so shrink
+        // animations and deferred `CommitAfterWrite` shrinks do not re-enter
+        // `PendingPositionWrite` and stall subsequent resize steps.
+        if !writing && (deferred || has_resize_marker || bounds.is_changed()) {
+            resizing.insert(entity);
             continue;
         }
         // The writer is already on its way there.

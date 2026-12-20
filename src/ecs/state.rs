@@ -196,7 +196,7 @@ impl SavedWindow {
         apps: &Query<&Application>,
     ) -> Option<Self> {
         let window = windows.get(entity)?;
-        let (_, _, app_entity) = windows.find_parent(window.id())?;
+        let app_entity = windows.parent(entity)?;
         let app = apps.get(app_entity).ok()?;
 
         Some(Self {
@@ -652,7 +652,7 @@ impl QueryStateParams<'_, '_> {
         sliver_width: i32,
     ) -> Option<crate::types::windowset::WindowRec> {
         let (window, _, unmanaged) = self.windows.get_managed(entity)?;
-        let (_, _, app_entity) = self.windows.find_parent(window.id())?;
+        let app_entity = self.windows.parent(entity)?;
         let app = self.apps.get(app_entity).ok()?;
         let frame = self.windows.frame(entity);
         // Minimized and hidden windows are never on screen, whatever their last
@@ -793,7 +793,7 @@ impl QueryState for PaneruQueryState {
                 .chain(floating)
                 .filter_map(|entity| {
                     let (window, _, unmanaged) = windows.get_managed(entity)?;
-                    let (_, _, app_entity) = windows.find_parent(window.id())?;
+                    let app_entity = windows.parent(entity)?;
                     let app = apps.get(app_entity).ok()?;
                     let bundle_id = app.bundle_id().unwrap_or_default().clone();
                     let app_name = app.name().to_string();

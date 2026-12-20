@@ -159,7 +159,7 @@ pub struct ActiveDisplayMut<'w, 's> {
     display: Single<
         'w,
         's,
-        (&'static mut Display, Entity, Option<&'static DockPosition>),
+        (&'static Display, Entity, Option<&'static DockPosition>),
         With<ActiveDisplayMarker>,
     >,
     /// A query for all other `Display` components that are not marked as active.
@@ -168,7 +168,7 @@ pub struct ActiveDisplayMut<'w, 's> {
 
 impl ActiveDisplayMut<'_, '_> {
     pub fn display(&self) -> &Display {
-        &self.display.0
+        self.display.0
     }
 
     pub fn dock(&self) -> Option<&DockPosition> {
@@ -340,17 +340,7 @@ pub struct Windows<'w, 's> {
         ),
     >,
     focus: Query<'w, 's, (&'static Window, Entity), With<FocusedMarker>>,
-    previous_size: Query<
-        'w,
-        's,
-        (
-            &'static Window,
-            Entity,
-            &'static WidthRatio,
-            &'static FullWidthMarker,
-        ),
-        With<FullWidthMarker>,
-    >,
+    previous_size: Query<'w, 's, &'static FullWidthMarker>,
     positions: WindowPlacements<'w, 's>,
 }
 
@@ -369,6 +359,13 @@ impl Windows<'_, '_> {
 
     pub fn get(&self, entity: Entity) -> Option<&Window> {
         self.get_all(entity).map(|(window, _, _, _)| window)
+    }
+
+    pub fn parent(&self, entity: Entity) -> Option<Entity> {
+        self.all
+            .get(entity)
+            .ok()
+            .map(|(_, _, child, _)| child.parent())
     }
 
     pub fn find(&self, window_id: WinID) -> Option<(&Window, Entity)> {
@@ -408,16 +405,25 @@ impl Windows<'_, '_> {
             })
     }
 
-    pub fn full_width(&self, entity: Entity) -> Option<&FullWidthMarker> {
-        self.previous_size
-            .get(entity)
-            .map(|(_, _, _, marker)| marker)
-            .ok()
+    pub fn floating_iter(&self) -> impl Iterator<Item = (&Window, Entity)> {
+        self.all
+            .iter()
+            .filter_map(|(window, entity, _, unmanaged)| {
+                matches!(unmanaged, Some(Unmanaged::Floating)).then_some((window, entity))
+            })
     }
 
-    pub fn psn(&self, window_id: WinID, apps: &Query<&Application>) -> Option<ProcessSerialNumber> {
-        self.find_parent(window_id)
-            .and_then(|(_, _, parent)| apps.get(parent).ok())
+    pub fn full_width(&self, entity: Entity) -> Option<&FullWidthMarker> {
+        self.previous_size.get(entity).ok()
+    }
+
+    pub fn psn_of(
+        &self,
+        entity: Entity,
+        apps: &Query<&Application>,
+    ) -> Option<ProcessSerialNumber> {
+        self.parent(entity)
+            .and_then(|parent| apps.get(parent).ok())
             .map(|app| app.psn())
     }
 

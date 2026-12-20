@@ -164,7 +164,9 @@ pub fn register_commands(app: &mut bevy::app::App) {
     app.init_resource::<crate::ecs::script_state::ScriptStateStore>();
     app.add_systems(
         PreUpdate,
-        crate::ecs::script_state::script_state_handler.in_set(crate::ecs::PreUpdateSet::Dispatch),
+        crate::ecs::script_state::script_state_handler
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .run_if(on_message::<Event>),
     );
     app.add_systems(
         PreUpdate,
@@ -182,7 +184,6 @@ pub fn register_commands(app: &mut bevy::app::App) {
             balance_strip,
             manage_window,
             stack_windows_handler,
-            command_move_focus,
             command_focus_unmanaged,
             command_focus_managed,
             command_raise_floating,
@@ -191,9 +192,17 @@ pub fn register_commands(app: &mut bevy::app::App) {
             snap_window,
         )
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
-            .after(OverviewInput),
+            .after(OverviewInput)
+            .run_if(on_message::<Event>),
     );
-    // A separate registration because the tuple above is already at Bevy's
+    app.add_systems(
+        PreUpdate,
+        command_move_focus
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .after(OverviewInput)
+            .run_if(on_message::<Event>.or_eager(on_message::<PageFocusRequest>)),
+    );
+    // A separate registration because the tuple above is near Bevy's
     // 20-system limit.
     //
     // A default dialect so the mock harness has one; the real app overwrites it
@@ -208,7 +217,8 @@ pub fn register_commands(app: &mut bevy::app::App) {
             expel_windows_handler,
         )
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
-            .after(OverviewInput),
+            .after(OverviewInput)
+            .run_if(on_message::<Event>),
     );
     app.add_systems(
         PreUpdate,
@@ -414,23 +424,27 @@ pub(crate) fn visible_floating_entities(
     workspace_id: WorkspaceId,
     display_bounds: IRect,
 ) -> Vec<Entity> {
+    let candidates: Vec<(crate::platform::WinID, Entity)> = windows
+        .floating_iter()
+        .filter_map(|(window, entity)| {
+            let frame = windows.frame(entity)?;
+            (!display_bounds.intersect(frame).is_empty()).then_some((window.id(), entity))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
     let workspace_window_ids: std::collections::HashSet<_> = window_manager
         .windows_in_workspace(workspace_id)
         .ok()
         .map(|ids| ids.into_iter().collect())
         .unwrap_or_default();
 
-    windows
-        .iter()
-        .filter_map(|(_, entity)| {
-            let (window, _, Some(Unmanaged::Floating)) = windows.get_managed(entity)? else {
-                return None;
-            };
-            if !workspace_window_ids.contains(&window.id()) {
-                return None;
-            }
-            let frame = windows.frame(entity)?;
-            (!display_bounds.intersect(frame).is_empty()).then_some(entity)
+    candidates
+        .into_iter()
+        .filter_map(|(window_id, entity)| {
+            workspace_window_ids.contains(&window_id).then_some(entity)
         })
         .collect()
 }
@@ -748,7 +762,7 @@ fn command_focus_managed(
     let target = focus_history
         .last_managed(workspace_id)
         .filter(|entity| active_strip.contains(*entity))
-        .or_else(|| active_strip.all_columns().into_iter().next());
+        .or_else(|| active_strip.first());
 
     if let Some(entity) = target {
         commands.focus_entity(entity, true);
@@ -857,7 +871,7 @@ fn command_toggle_floating_layer(
     let managed_target = focus_history
         .last_managed(workspace_id)
         .filter(|entity| active_strip.contains(*entity))
-        .or_else(|| active_strip.all_columns().into_iter().next());
+        .or_else(|| active_strip.first());
 
     // When both tiers exist on this workspace, switch directly to the opposite
     // tier of the currently focused window (one press in either direction, even
@@ -932,53 +946,91 @@ fn command_swap_focus(
         return;
     };
 
-    let active_strip = active_display.active_strip();
-    let mut handler = || {
+    enum SwapPlan {
+        Stack {
+            index: usize,
+            pos_a: usize,
+            pos_b: usize,
+        },
+        Columns {
+            index: usize,
+            new_index: usize,
+        },
+    }
+
+    let strip_ref = active_display.strip();
+    let plan = (|| {
         let (_, current) = windows.focused()?;
-        let index = active_strip.index_of(current).ok()?;
+        let index = strip_ref.index_of(current).ok()?;
         // Reordering tabs North/South is invisible (only the active tab is
         // shown), so fall through to the cross-display fallback instead.
         if matches!(direction, Direction::North | Direction::South)
-            && active_strip.is_tabbed_display(current)
+            && strip_ref.is_tabbed_display(current)
         {
             return None;
         }
-        let other_window = get_window_in_direction(direction, current, active_strip)?;
-        let new_index = active_strip.index_of(other_window).ok()?;
+        let other_window = get_window_in_direction(direction, current, strip_ref)?;
+        let new_index = strip_ref.index_of(other_window).ok()?;
         debug!(
             "swap {direction:?}: current={current} idx={index}, other={other_window} idx={new_index}, strip_len={}",
-            active_strip.len()
+            strip_ref.len()
         );
-
-        if index == new_index
-            && let Some(Column::Stack(stack)) = active_strip.get_column_mut(index)
-        {
+        if index == new_index {
+            let Column::Stack(stack) = strip_ref.get(index).ok()? else {
+                return None;
+            };
             let pos_a = stack.iter().position(|i| i.contains(current))?;
             let pos_b = stack.iter().position(|i| i.contains(other_window))?;
-            stack.swap(pos_a, pos_b);
-        } else if index < new_index {
-            (index..new_index).for_each(|idx| active_strip.swap(idx, idx + 1));
+            Some((
+                current,
+                SwapPlan::Stack {
+                    index,
+                    pos_a,
+                    pos_b,
+                },
+            ))
         } else {
-            (new_index..index)
-                .rev()
-                .for_each(|idx| active_strip.swap(idx, idx + 1));
+            Some((current, SwapPlan::Columns { index, new_index }))
         }
-        Some(current)
-    };
+    })();
+
+    let swapped = plan.map(|(current, plan)| {
+        let active_strip = active_display.active_strip();
+        match plan {
+            SwapPlan::Stack {
+                index,
+                pos_a,
+                pos_b,
+            } => {
+                if let Some(Column::Stack(stack)) = active_strip.get_column_mut(index) {
+                    stack.swap(pos_a, pos_b);
+                }
+            }
+            SwapPlan::Columns { index, new_index } => {
+                if index < new_index {
+                    (index..new_index).for_each(|idx| active_strip.swap(idx, idx + 1));
+                } else {
+                    (new_index..index)
+                        .rev()
+                        .for_each(|idx| active_strip.swap(idx, idx + 1));
+                }
+            }
+        }
+        current
+    });
 
     // Keep the focused window on-screen, but don't anchor it: if its new
     // layout slot is already visible with the strip where it is, the strip
     // stays put and per-window animation slides the window into the slot.
     // Only when the slot would fall off the edge does the strip scroll —
     // and only by the shortfall.
-    let swapped = handler();
     if let Some(window) = swapped {
         commands.ensure_visible(window);
     } else {
         debug!(
             "swap {direction:?}: handler returned None (focused={:?}, strip_len={})",
             windows.focused().map(|(_, e)| e),
-            active_strip.len()
+            active_display.strip().len()
         );
     }
 
@@ -1344,14 +1396,8 @@ fn full_width_window(
         commands.resize_entity(entity, bounds);
         commands.reshuffle_around(entity);
     } else {
-        let strip = active_display.active_strip();
-        if strip
-            .index_of(entity)
-            .ok()
-            .and_then(|idx| strip.get(idx).ok())
-            .is_some_and(|col| matches!(col, Column::Stack(_)))
-        {
-            _ = strip.unstack(entity);
+        if active_display.strip().can_unstack(entity) {
+            _ = active_display.active_strip().unstack(entity);
         }
         // FullWidthMarker restores against the usable viewport, whereas
         // WidthRatio is maintained against the display's raw bounds.
@@ -1398,8 +1444,8 @@ fn manage_window(
     // window the engine does not manage. Only skip when macOS reports another
     // window, so an app too busy to answer can still float its window.
     let focused_elsewhere = windows
-        .find_parent(window.id())
-        .and_then(|(_, _, parent)| apps.get(parent).ok())
+        .parent(entity)
+        .and_then(|parent| apps.get(parent).ok())
         .is_some_and(|app| {
             !app.is_frontmost() || app.focused_window_id().is_ok_and(|id| id != window.id())
         });
@@ -1461,8 +1507,7 @@ fn copy_window_rule(
 
     let Some((window, app)) = windows
         .focused()
-        .and_then(|(window, _)| windows.find_parent(window.id()))
-        .and_then(|(window, _, app_entity)| Some((window, apps.get(app_entity).ok()?)))
+        .and_then(|(window, entity)| Some((window, apps.get(windows.parent(entity)?).ok()?)))
     else {
         debug!("no focused window to copy a rule for");
         return;
@@ -1751,8 +1796,7 @@ fn mouse_to_next_display(
 
     let visible_width = |frame: IRect| other.bounds().intersect(frame).width();
     let Some((frame, entity)) = other_strip
-        .all_windows()
-        .into_iter()
+        .window_iter()
         .filter(|&entity| !other_strip.is_parked_tab(entity))
         .filter_map(|entity| windows.frame(entity).zip(Some(entity)))
         .max_by(|left, right| {
@@ -2014,6 +2058,15 @@ pub fn stack_windows_handler(
         .and_then(|(_, entity)| windows.get_managed(entity))
         && unmanaged.is_none()
     {
+        let strip_ref = active_display.strip();
+        let can_change = if *stack {
+            strip_ref.can_stack(entity)
+        } else {
+            strip_ref.can_unstack(entity)
+        };
+        if !can_change {
+            return;
+        }
         if windows.full_width(entity).is_some()
             && let Ok(mut entity_commands) = commands.get_entity(entity)
         {
@@ -2309,9 +2362,8 @@ fn print_internal_state_handler(
             .filter(|child| child.0.parent() == display_entity)
         {
             let windows = strip
-                .all_windows()
-                .iter()
-                .filter_map(|entity| windows.get(*entity).ok())
+                .window_iter()
+                .filter_map(|entity| windows.get(entity).ok())
                 .inspect(|(_, entity, _, _)| {
                     seen.insert(*entity);
                 })

@@ -8,7 +8,7 @@ use bevy::ecs::message::MessageReader;
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Changed, Has, With, Without};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
-use bevy::ecs::schedule::common_conditions::{not, resource_exists};
+use bevy::ecs::schedule::common_conditions::{not, on_message, resource_exists};
 use bevy::ecs::system::{
     Commands, Local, NonSend, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
 };
@@ -41,7 +41,7 @@ use crate::ecs::{
 use crate::errors::Result;
 use crate::events::{DestroySource, Event};
 use crate::manager::{Application, Display, Origin, Window, WindowManager};
-use crate::platform::{WinID, WorkspaceId};
+use crate::platform::{Pid, WinID, WorkspaceId};
 
 pub struct WorkspaceEventsPlugin;
 
@@ -158,7 +158,8 @@ impl Plugin for WorkspaceEventsPlugin {
             PreUpdate,
             (switch_virtual_workspace_bind, move_virtual_workspace_bind)
                 .in_set(super::PreUpdateSet::Dispatch)
-                .after(OverviewInput),
+                .after(OverviewInput)
+                .run_if(on_message::<Event>),
         );
         app.add_systems(
             PreUpdate,
@@ -170,7 +171,8 @@ impl Plugin for WorkspaceEventsPlugin {
         app.add_systems(
             Update,
             (
-                renumber_virtual_indexes,
+                renumber_virtual_indexes
+                    .run_if(|added: Query<(), Added<LayoutStrip>>| !added.is_empty()),
                 reap_empty_virtual_workspaces
                     .run_if(reap_workspaces)
                     .run_if(not(resource_exists::<Initializing>))
@@ -179,8 +181,8 @@ impl Plugin for WorkspaceEventsPlugin {
                     .run_if(reap_workspaces)
                     .run_if(not(resource_exists::<Initializing>))
                     .run_if(not(resource_exists::<super::restore::SessionRestore>)),
-                workspace_change_handler,
-                workspace_created_handler,
+                workspace_change_handler.run_if(on_message::<Event>),
+                workspace_created_handler.run_if(on_message::<Event>),
                 handle_virtual_window_moves,
                 detect_moved_windows
                     .run_if(not(resource_exists::<Initializing>))
@@ -200,7 +202,9 @@ impl Plugin for WorkspaceEventsPlugin {
         app.add_systems(
             PostUpdate,
             (
-                workspace_destroyed_handler.in_set(super::PostUpdateSet::Bookkeeping),
+                workspace_destroyed_handler
+                    .in_set(super::PostUpdateSet::Bookkeeping)
+                    .run_if(on_message::<Event>),
                 flash_workspace_on_activation
                     .in_set(super::PostUpdateSet::Ui)
                     .run_if(workspace_or_display_activated)
@@ -567,12 +571,16 @@ pub(crate) fn detect_moved_windows(
         Has<NativeFullscreenMarker>,
         Option<&ChildOf>,
     )>,
-    apps: Query<&mut Application>,
+    apps: Query<&Application>,
     guards: MovedWindowGuards,
     window_manager: Res<WindowManager>,
     mut ignored_windows: Local<HashSet<WinID>>,
     mut ctx: WindowCtx,
 ) {
+    const IGNORED_CACHE_LIMIT: usize = 1000;
+    if ignored_windows.len() > IGNORED_CACHE_LIMIT {
+        ignored_windows.clear();
+    }
     let Ok((workspace_id, target_display)) = workspaces
         .get(*activated_workspace)
         .map(|(strip, _, _, child)| (strip.id(), child.map(ChildOf::parent)))
@@ -606,23 +614,35 @@ pub(crate) fn detect_moved_windows(
 
     if !unresolved.is_empty() {
         let unresolved_ids = unresolved.iter().copied().collect::<HashSet<_>>();
+        // Narrow to owning PIDs via WindowServer metadata before touching AX
+        // IPC so unresponsive unrelated apps cannot stall the main thread.
+        let owners: Vec<(WinID, Pid)> = unresolved_ids
+            .iter()
+            .filter_map(|&wid| window_manager.window_owner(wid).map(|pid| (wid, pid)))
+            .collect();
+        let owner_pids: HashSet<Pid> = owners.iter().map(|&(_, pid)| pid).collect();
+        let mut queried_pids = HashSet::new();
         // Retry unresolved window IDs: during startup bruteforce, windows on
         // inactive workspaces may have stale AX attributes (e.g. AXGroup instead
-        // of AXWindow).  Now that this workspace is active, re-query each app's
-        // window list — the AX data should be correct.
+        // of AXWindow). Now that this workspace is active, re-query only the
+        // owning apps' window lists — the AX data should be correct.
         let retry_windows = apps
-            .into_iter()
+            .iter()
+            .filter(|app| owner_pids.contains(&app.pid()))
             .flat_map(|app| {
+                queried_pids.insert(app.pid());
                 app.window_list(&ctx.config)
                     .into_iter()
                     .filter(|window| unresolved_ids.contains(&window.id()))
             })
             .collect::<Vec<_>>();
-        if retry_windows.is_empty() {
-            for id in unresolved_ids {
-                ignored_windows.insert(id);
+        let found_ids: HashSet<WinID> = retry_windows.iter().map(|window| window.id()).collect();
+        for &(wid, pid) in &owners {
+            if queried_pids.contains(&pid) && !found_ids.contains(&wid) {
+                ignored_windows.insert(wid);
             }
-        } else {
+        }
+        if !retry_windows.is_empty() {
             debug!(
                 "retrying unresolved windows: {}",
                 retry_windows
@@ -764,8 +784,7 @@ fn is_batch_workspace_move(
             return false;
         }
         let matching: Vec<Entity> = strip
-            .all_windows()
-            .into_iter()
+            .window_iter()
             .filter(|entity| moved_set.contains(entity))
             .collect();
         if matching.is_empty() {
@@ -990,7 +1009,7 @@ fn find_orphaned_workspaces(
         if timeout.timer.is_finished() {
             // Rescue windows from orphaned strips before despawning by floating them.
             debug!("Rescue windows from timed out orphan {}.", orphan.id());
-            for lost_window in orphan.all_windows() {
+            for lost_window in orphan.window_iter() {
                 if let Ok(mut cmd) = commands.get_entity(lost_window) {
                     cmd.try_insert(Unmanaged::Floating);
                 }
@@ -1169,25 +1188,40 @@ pub(crate) fn cleanup_unordered_windows(
     }
 }
 
-/// Removes previuos `ActiveWorkspaceMarker`'s when a new one is inserted.
+type ActiveScrollingStrips<'w, 's> =
+    Query<'w, 's, (Entity, Has<Scrolling>), (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>;
+
+/// Removes previous `ActiveWorkspaceMarker`s (and any active `Scrolling` on
+/// them so cross-display focus never leaves two `Scrolling` strips behind)
+/// when a new one is inserted.
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn cleanup_active_workspace_marker(
     trigger: On<Add<ActiveWorkspaceMarker>>,
-    workspaces: Query<(Entity, Has<ActiveWorkspaceMarker>), With<LayoutStrip>>,
+    workspaces: ActiveScrollingStrips,
     mut commands: Commands,
 ) {
-    workspaces.iter().for_each(|(entity, marker)| {
-        if entity == trigger.entity
+    debug!(
+        "cleanup_active_workspace_marker: TRIGGERED for entity={:?}",
+        trigger.entity
+    );
+    if let Ok(mut entity_commands) = commands.get_entity(trigger.entity) {
+        entity_commands.try_insert(SelectedVirtualMarker);
+    }
+    for (entity, scrolling) in &workspaces {
+        if entity != trigger.entity
             && let Ok(mut entity_commands) = commands.get_entity(entity)
         {
-            // Mark the currently selected VW with selected marker. This also removes the previously
-            // selected markers from other VW's on the same workspace.
-            entity_commands.try_insert(SelectedVirtualMarker);
-        } else if marker && let Ok(mut entity_commands) = commands.get_entity(entity) {
-            // Remove the active marker from any other workspace.
-            entity_commands.try_remove::<ActiveWorkspaceMarker>();
+            debug!(
+                "cleanup_active_workspace_marker: Removing ActiveWorkspaceMarker from other={:?}",
+                entity
+            );
+            if scrolling {
+                entity_commands.try_remove::<(ActiveWorkspaceMarker, Scrolling)>();
+            } else {
+                entity_commands.try_remove::<ActiveWorkspaceMarker>();
+            }
         }
-    });
+    }
 }
 
 #[derive(SystemParam)]
@@ -1302,30 +1336,28 @@ fn flash_workspace_on_activation(
     }
 }
 
-/// Removes previuos `SelectedVirtualMarker`'s when a new one is inserted.
+/// Removes previous `SelectedVirtualMarker`s on the same workspace when a new
+/// one is inserted.
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn cleanup_selected_space_marker(
     trigger: On<Add<SelectedVirtualMarker>>,
-    workspaces: Query<(Entity, &LayoutStrip, Has<SelectedVirtualMarker>)>,
+    workspaces: Query<(Entity, &LayoutStrip), With<SelectedVirtualMarker>>,
     mut commands: Commands,
 ) {
-    let Ok(workspace_id) = workspaces
-        .get(trigger.entity)
-        .map(|(_, strip, _)| strip.id())
-    else {
+    let Ok((_, strip)) = workspaces.get(trigger.entity) else {
         return;
     };
+    let workspace_id = strip.id();
 
     // Remove the marker from other strips on the same workspace.
-    workspaces.iter().for_each(|(entity, strip, marker)| {
-        if marker
-            && entity != trigger.entity
+    for (entity, strip) in &workspaces {
+        if entity != trigger.entity
             && strip.id() == workspace_id
             && let Ok(mut entity_commands) = commands.get_entity(entity)
         {
             entity_commands.try_remove::<SelectedVirtualMarker>();
         }
-    });
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1940,7 +1972,7 @@ pub(crate) fn show_active_workspace(
         if let Ok(mut entity_commands) = commands.get_entity(*activated) {
             entity_commands.try_remove::<PreviousStripPosition>();
         }
-        for window_entity in strip.all_windows() {
+        for window_entity in strip.window_iter() {
             if let Ok(mut entity_commands) = commands.get_entity(window_entity) {
                 entity_commands.try_remove::<ReparkSuppressed>();
             }
@@ -2165,5 +2197,42 @@ fn reap_empty_virtual_workspaces(
         {
             entity_commands.try_despawn();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activating_another_strip_clears_scrolling_on_previous_active_strip() {
+        let mut world = World::new();
+        world.add_observer(cleanup_active_workspace_marker);
+
+        let first = world
+            .spawn((
+                LayoutStrip::new(1, 0),
+                ActiveWorkspaceMarker,
+                Scrolling {
+                    velocity: 0.5,
+                    position: 0.0,
+                    is_user_swiping: false,
+                    last_event: Duration::ZERO,
+                    rubber_band: true,
+                    ends: None,
+                },
+            ))
+            .id();
+        let second = world.spawn(LayoutStrip::new(2, 0)).id();
+
+        world.entity_mut(second).insert(ActiveWorkspaceMarker);
+        world.flush();
+
+        assert!(world.get::<ActiveWorkspaceMarker>(first).is_none());
+        assert!(
+            world.get::<Scrolling>(first).is_none(),
+            "previous active strip must drop Scrolling so cross-display Single queries stay unique"
+        );
+        assert!(world.get::<ActiveWorkspaceMarker>(second).is_some());
     }
 }

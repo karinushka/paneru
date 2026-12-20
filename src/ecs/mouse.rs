@@ -8,7 +8,7 @@ use bevy::ecs::system::{Commands, Local, Query, Res, ResMut, Single};
 use bevy::math::IRect;
 use bevy::time::Time;
 use std::time::{Duration, Instant};
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
 
 use super::{ClickFocusMarker, MouseHeldMarker, Timeout, Unmanaged};
 use crate::config::Config;
@@ -221,24 +221,6 @@ fn mouse_moved_trigger(
         if in_hidden_workspace(entity, &hidden_workspaces) {
             trace!("mouse focus suppressed on a window in a hidden workspace");
             continue;
-        }
-
-        let child_window = window_manager
-            .get_associated_windows(window_id)
-            .into_iter()
-            .find_map(|child_wid| {
-                windows.find(child_wid).and_then(|(window, _)| {
-                    window
-                        .child_role()
-                        .inspect_err(|err| {
-                            warn!("getting role {window_id}: {err}");
-                        })
-                        .is_ok_and(|child| child)
-                        .then_some(window)
-                })
-            });
-        if let Some(child) = child_window {
-            debug!("found child of {}: {}", child.id(), window.id());
         }
 
         // Do not reshuffle windows due to moved mouse focus.

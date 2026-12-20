@@ -38,13 +38,12 @@ pub use process::{Process, ProcessApi};
 pub use skylight::AXUIElementCopyAttributeValue;
 use skylight::{
     _AXUIElementCreateWithRemoteToken, SLSConnectionGetPID, SLSCopyActiveMenuBarDisplayIdentifier,
-    SLSCopyAssociatedWindows, SLSCopyWindowsWithOptionsAndTags, SLSFindWindowAndOwner,
-    SLSGetConnectionIDForPSN, SLSGetCurrentCursorLocation, SLSGetDisplayMenubarHeight,
-    SLSGetSpaceManagementMode, SLSGetWindowOwner, SLSMainConnectionID,
-    SLSManagedDisplayGetCurrentSpace, SLSSpaceGetType, SLSWindowIsOrderedIn,
-    SLSWindowIteratorAdvance, SLSWindowIteratorGetAttributes, SLSWindowIteratorGetParentID,
-    SLSWindowIteratorGetTags, SLSWindowIteratorGetWindowID, SLSWindowQueryResultCopyWindows,
-    SLSWindowQueryWindows,
+    SLSCopyWindowsWithOptionsAndTags, SLSFindWindowAndOwner, SLSGetConnectionIDForPSN,
+    SLSGetCurrentCursorLocation, SLSGetDisplayMenubarHeight, SLSGetSpaceManagementMode,
+    SLSGetWindowOwner, SLSMainConnectionID, SLSManagedDisplayGetCurrentSpace, SLSSpaceGetType,
+    SLSWindowIsOrderedIn, SLSWindowIteratorAdvance, SLSWindowIteratorGetAttributes,
+    SLSWindowIteratorGetParentID, SLSWindowIteratorGetTags, SLSWindowIteratorGetWindowID,
+    SLSWindowQueryResultCopyWindows, SLSWindowQueryWindows,
 };
 pub use windows::{Window, WindowApi, WindowOS, WindowPadding, ax_window_id, try_ax_window_id};
 pub(crate) use windows::{
@@ -113,16 +112,6 @@ pub trait WindowManagerApi: Send + Sync {
     /// Asks the app one accessibility question on a worker thread. Resolves to
     /// `false` when the app did not answer within the messaging timeout.
     fn probe_accessibility(&self, pid: Pid) -> Task<bool>;
-    /// Retrieves a list of window IDs associated with a parent window.
-    ///
-    /// # Arguments
-    ///
-    /// * `window_id` - The `WinID` of the parent window.
-    ///
-    /// # Returns
-    ///
-    /// A `Vec<WinID>` containing the IDs of associated child windows.
-    fn get_associated_windows(&self, window_id: WinID) -> Vec<WinID>;
     /// Retrieves a list of all currently present displays.
     ///
     /// # Returns
@@ -317,21 +306,6 @@ impl WindowManagerApi for WindowManagerOS {
 
     fn probe_accessibility(&self, pid: Pid) -> Task<bool> {
         AsyncComputeTaskPool::get().spawn(async move { app::answers_accessibility(pid) })
-    }
-
-    /// Returns child windows of the main window.
-    #[instrument(level = Level::TRACE, skip(self), ret)]
-    fn get_associated_windows(&self, window_id: WinID) -> Vec<WinID> {
-        trace!("for window {window_id}");
-        let Some(ptr) = NonNull::new(unsafe { SLSCopyAssociatedWindows(self.main_cid, window_id) })
-        else {
-            return Vec::new();
-        };
-        let windows = unsafe { CFRetained::from_raw(ptr) };
-        windows
-            .iter()
-            .filter_map(|v| v.downcast_ref::<CFNumber>()?.as_i32())
-            .collect()
     }
 
     /// Retrieves a list of all currently present displays, along with their associated spaces.

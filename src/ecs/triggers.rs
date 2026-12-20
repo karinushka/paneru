@@ -56,6 +56,10 @@ impl ConfirmedAppFocus {
     pub(crate) fn record(&mut self, app_entity: Entity, window_id: WinID) {
         self.0.insert(app_entity, window_id);
     }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 #[derive(SystemParam)]
@@ -170,9 +174,8 @@ pub(crate) fn apply_config_side_effects(
     }
 
     // Recompute passthrough keys for the currently focused window.
-    if let Some((window, _, parent)) = windows
-        .focused()
-        .and_then(|(w, e)| windows.find_parent(w.id()).map(|(w, _, p)| (w, e, p)))
+    if let Some((window, entity)) = windows.focused()
+        && let Some(parent) = windows.parent(entity)
         && let Ok(app) = applications.get(parent)
     {
         update_passthrough(window, app, config);
@@ -325,12 +328,20 @@ pub(super) fn window_focused_trigger(
     const STRAY_FOCUS_RETRY_SEC: u64 = 2;
 
     // Drain any same-frame `app.focused_window_id()` results recorded in
-    // `UpdateSet::Events` unconditionally so entries never leak across frames.
-    let mut frame_app_focus: EntityHashMap<Option<WinID>> = focus_state
+    // `UpdateSet::Events` without marking `ConfirmedAppFocus` changed when empty.
+    let mut frame_app_focus: EntityHashMap<Option<WinID>> = if focus_state
         .confirmed_focus
-        .as_mut()
-        .map(|confirmed| confirmed.0.drain().map(|(k, v)| (k, Some(v))).collect())
-        .unwrap_or_default();
+        .as_deref()
+        .is_some_and(|confirmed| !confirmed.0.is_empty())
+    {
+        focus_state
+            .confirmed_focus
+            .as_mut()
+            .map(|confirmed| confirmed.0.drain().map(|(k, v)| (k, Some(v))).collect())
+            .unwrap_or_default()
+    } else {
+        EntityHashMap::default()
+    };
 
     let initial_focused = ctx
         .windows
@@ -442,6 +453,9 @@ pub(super) fn window_focused_trigger(
             if owner.is_none() && strip.contains(entity) {
                 if strip.tabbed(entity)
                     && let Ok(index) = strip.index_of(entity)
+                    && strip
+                        .get(index)
+                        .is_ok_and(|column| column.top() != Some(entity))
                     && let Some(column) = strip.get_column_mut(index)
                 {
                     column.move_to_front(entity);
@@ -467,11 +481,10 @@ pub(super) fn window_focused_trigger(
         // sets FocusedMarker synchronously, so OS-confirmed events for the
         // same entity would otherwise skip the write.
         if let Some(workspace_id) = owning_workspace_id.or(active_workspace_id) {
-            let unmanaged = ctx.windows.get_managed(entity).and_then(|(_, _, u)| u);
             focus_state
                 .focus_history
-                .record(workspace_id, entity, unmanaged);
-            if !already_focused && matches!(unmanaged, Some(Unmanaged::Floating)) {
+                .record(workspace_id, entity, managed);
+            if !already_focused && matches!(managed, Some(Unmanaged::Floating)) {
                 ctx.commands
                     .trigger(crate::ecs::focus::PromoteFloatingLayer(Some(workspace_id)));
             }
@@ -564,8 +577,7 @@ pub(super) fn mission_control_trigger(
                     let focused = ctx.windows.focused().map(|(_, focused)| focused);
                     let moved_windows = active_strip
                         .strip
-                        .all_windows()
-                        .into_iter()
+                        .window_iter()
                         .filter_map(|entity| ctx.windows.get(entity).zip(Some(entity)))
                         .filter(|(window, _)| !present_windows.contains(&window.id()))
                         .collect::<Vec<_>>();
@@ -694,11 +706,11 @@ pub(super) fn dispatch_application_messages(
     mut messages: MessageReader<Event>,
     windows: Windows,
     applications: Query<(&Application, &Children)>,
-    unmanaged_query: Query<&Unmanaged>,
     floats_when_restored: Query<(), With<FloatsWhenRestored>>,
     mut commands: Commands,
 ) {
     let find_window = |window_id| windows.find(window_id);
+    let unmanaged_of = |entity| windows.get_managed(entity).and_then(|(_, _, u)| u);
 
     for event in messages.read() {
         match &event {
@@ -708,9 +720,9 @@ pub(super) fn dispatch_application_messages(
                 {
                     // A repeated notification keeps the marker. Any state but
                     // floating clears one left over from an earlier minimize.
-                    match unmanaged_query.get(entity) {
-                        Ok(Unmanaged::Minimized) => {}
-                        Ok(Unmanaged::Floating) => {
+                    match unmanaged_of(entity) {
+                        Some(Unmanaged::Minimized) => {}
+                        Some(Unmanaged::Floating) => {
                             entity_commands.try_insert((Unmanaged::Minimized, FloatsWhenRestored));
                         }
                         _ => {
@@ -724,7 +736,7 @@ pub(super) fn dispatch_application_messages(
 
             Event::WindowDeminimized { window_id } => {
                 if let Some((_, entity)) = find_window(*window_id)
-                    && matches!(unmanaged_query.get(entity), Ok(Unmanaged::Minimized))
+                    && matches!(unmanaged_of(entity), Some(Unmanaged::Minimized))
                     && let Ok(mut entity_commands) = commands.get_entity(entity)
                 {
                     if floats_when_restored.contains(entity) {
@@ -746,7 +758,7 @@ pub(super) fn dispatch_application_messages(
                 for entity in children {
                     // Only hide windows that are currently managed (no Unmanaged component).
                     // Preserve existing Floating, Minimized, and Hidden states.
-                    if unmanaged_query.get(*entity).is_err()
+                    if unmanaged_of(*entity).is_none()
                         && let Ok(mut entity_commands) = commands.get_entity(*entity)
                     {
                         entity_commands.try_insert(Unmanaged::Hidden);
@@ -763,7 +775,7 @@ pub(super) fn dispatch_application_messages(
                 for entity in children {
                     // Only restore windows that were hidden by the app hide/show cycle.
                     // Preserve Floating and Minimized states.
-                    if matches!(unmanaged_query.get(*entity), Ok(Unmanaged::Hidden))
+                    if matches!(unmanaged_of(*entity), Some(Unmanaged::Hidden))
                         && let Ok(mut entity_commands) = commands.get_entity(*entity)
                     {
                         entity_commands.try_remove::<Unmanaged>();
@@ -867,8 +879,8 @@ pub(super) fn window_unmanaged_trigger(
     };
     let Some((_, app)) = ctx
         .windows
-        .find_parent(window.id())
-        .and_then(|(_, _, parent)| apps.get(parent).ok())
+        .parent(entity)
+        .and_then(|parent| apps.get(parent).ok())
     else {
         return;
     };
@@ -1055,8 +1067,8 @@ pub(super) fn window_managed_trigger(
     if let Some(window) = ctx.windows.get(entity)
         && let Some((_, app)) = ctx
             .windows
-            .find_parent(window.id())
-            .and_then(|(_, _, parent)| apps.get(parent).ok())
+            .parent(entity)
+            .and_then(|parent| apps.get(parent).ok())
     {
         let properties = WindowProperties::new(app, window, &ctx.config);
 
@@ -1069,7 +1081,9 @@ pub(super) fn window_managed_trigger(
     }
 
     for (_, mut strip, _, _) in &mut workspaces {
-        strip.remove(entity);
+        if strip.contains(entity) {
+            strip.remove(entity);
+        }
     }
 
     // The strip the window ended up in, and whether that strip is the one
@@ -1600,11 +1614,10 @@ pub(super) fn apply_window_positions(
             continue;
         }
 
-        let Some((window, _, parent)) = ctx
-            .windows
-            .get(entity)
-            .and_then(|window| ctx.windows.find_parent(window.id()))
-        else {
+        let Some(window) = ctx.windows.get(entity) else {
+            continue;
+        };
+        let Some(parent) = ctx.windows.parent(entity) else {
             continue;
         };
         let Ok(app) = apps.get(parent) else {
@@ -1896,6 +1909,7 @@ type ResizedWindows<'w, 's> = Query<
         &'static mut Bounds,
         Option<&'static ResizeAnchor>,
         Has<FocusedMarker>,
+        Option<&'static Unmanaged>,
     ),
 >;
 
@@ -1949,11 +1963,13 @@ pub(super) fn record_resize_anchor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn window_resize_verifier(
     mut removed: RemovedComponents<ResizeMarker>,
     deferred: Query<Entity, (With<PendingResizeVerify>, Without<PendingPositionWrite>)>,
     resizing: Query<(), With<ResizeMarker>>,
     writing: Query<(), With<PendingPositionWrite>>,
+    drag: Res<crate::ecs::drag::WindowDrag>,
     mut windows: ResizedWindows,
     layout_strips: Query<&LayoutStrip>,
     mut commands: Commands,
@@ -1964,7 +1980,7 @@ pub(super) fn window_resize_verifier(
         if !seen.insert(entity) {
             continue;
         }
-        if resizing.contains(entity) {
+        if resizing.contains(entity) || drag.holds(entity) {
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_remove::<PendingResizeVerify>();
             }
@@ -1980,10 +1996,14 @@ pub(super) fn window_resize_verifier(
             continue;
         };
         entity_commands.try_remove::<(ResizeAnchor, PendingResizeVerify)>();
-        let Ok((mut window, position, reposition, mut bounds, anchor, _)) = windows.get_mut(entity)
+        let Ok((mut window, position, reposition, mut bounds, anchor, _, unmanaged)) =
+            windows.get_mut(entity)
         else {
             continue;
         };
+        if matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden)) {
+            continue;
+        }
         let Ok(frame) = window.update_frame() else {
             continue;
         };
@@ -2032,7 +2052,7 @@ pub(super) fn window_resize_verifier(
             let get_window_frame = |entity| {
                 windows
                     .get(entity)
-                    .map(|(_, position, _, bounds, _, _)| {
+                    .map(|(_, position, _, bounds, _, _, _)| {
                         IRect::from_corners(position.0, position.0 + bounds.0)
                     })
                     .ok()
@@ -2095,7 +2115,7 @@ pub(super) fn settle_refused_resize(
         let mut complete = true;
         let mut column_width = 0;
         for member in column.window_iter() {
-            let Ok((mut window, position, reposition, mut bounds, _, focused)) =
+            let Ok((mut window, position, reposition, mut bounds, _, focused, _)) =
                 windows.get_mut(member)
             else {
                 complete = false;
@@ -2123,7 +2143,7 @@ pub(super) fn settle_refused_resize(
         // Layout uses the master's width for every stack member. Keep the
         // widest accepted width so a refusing sibling cannot be overwritten.
         for member in column.window_iter() {
-            if let Ok((_, _, _, mut bounds, _, _)) = windows.get_mut(member)
+            if let Ok((_, _, _, mut bounds, _, _, _)) = windows.get_mut(member)
                 && bounds.0.x != column_width
             {
                 bounds.0.x = column_width;

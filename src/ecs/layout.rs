@@ -139,7 +139,7 @@ type MovedStrips<'w, 's> =
 
 /// Windows marked for strip reshuffling, paired with their layout slot.
 type ReshuffleMarkers<'w, 's> =
-    Query<'w, 's, (Entity, &'static LayoutPosition), With<ReshuffleAroundMarker>>;
+    Populated<'w, 's, (Entity, &'static LayoutPosition), With<ReshuffleAroundMarker>>;
 
 /// Clamp a window origin to the range where it still touches both viewport
 /// edges. For an oversized window this range is reversed: from right-aligned
@@ -975,6 +975,21 @@ impl LayoutStrip {
     /// # Returns
     ///
     /// `Ok(())` if the stacking is successful or not needed, otherwise `Err(Error)` if the window is not found.
+    pub fn can_stack(&self, entity: Entity) -> bool {
+        let Ok(index) = self.index_of(entity) else {
+            return false;
+        };
+        index > 0
+            && ![index, index - 1]
+                .iter()
+                .any(|&at| matches!(self.columns.get(at), Some(Column::Fullscren(_))))
+    }
+
+    pub fn can_unstack(&self, entity: Entity) -> bool {
+        self.index_of(entity)
+            .is_ok_and(|index| matches!(self.columns.get(index), Some(Column::Stack(_))))
+    }
+
     pub fn stack(&mut self, entity: Entity) -> Result<()> {
         let index = self.index_of(entity)?;
         if index == 0 {
@@ -1967,7 +1982,7 @@ pub(super) fn reshuffle_layout_strip(
 #[allow(clippy::type_complexity)]
 #[instrument(level = Level::DEBUG, skip_all)]
 fn ensure_visible_in_strip(
-    markers: Query<(Entity, &LayoutPosition, &EnsureVisibleMarker)>,
+    markers: Populated<(Entity, &LayoutPosition, &EnsureVisibleMarker)>,
     mut strip_params: ParamSet<(
         StripPlacements,
         Query<&mut Position, (With<LayoutStrip>, Without<Window>)>,

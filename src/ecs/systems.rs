@@ -1972,19 +1972,36 @@ pub(super) fn commit_window_shrink(
     drag: Res<crate::ecs::drag::WindowDrag>,
     mut shrinking_windows: ShrinkingWindows,
 ) {
-    shrinking_windows
-        .par_iter_mut()
-        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-        .for_each(|(entity, mut window, bounds)| {
-            if drag.holds(entity) {
-                return;
-            }
-            let current = window.frame().size();
-            let pre_size = current.min(bounds.0);
-            if pre_size != current && pre_size.x > 0 && pre_size.y > 0 {
+    let mut to_shrink = Vec::new();
+    for (entity, window, bounds) in &shrinking_windows {
+        if drag.holds(entity) {
+            continue;
+        }
+        let current = window.frame().size();
+        let pre_size = current.min(bounds.0);
+        if pre_size != current && pre_size.x > 0 && pre_size.y > 0 {
+            to_shrink.push((entity, pre_size));
+        }
+    }
+    match to_shrink.as_slice() {
+        [] => {}
+        &[(entity, pre_size)] => {
+            if let Ok((_, mut window, _)) = shrinking_windows.get_mut(entity) {
                 objc2::rc::autoreleasepool(|_| window.resize(pre_size));
             }
-        });
+        }
+        _ => {
+            let targets: EntityHashMap<Size> = to_shrink.into_iter().collect();
+            shrinking_windows
+                .par_iter_mut()
+                .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
+                .for_each(|(entity, mut window, _)| {
+                    if let Some(&pre_size) = targets.get(&entity) {
+                        objc2::rc::autoreleasepool(|_| window.resize(pre_size));
+                    }
+                });
+        }
+    }
 }
 
 type MovedWindows<'w, 's> = Populated<
@@ -1999,7 +2016,10 @@ type MovedWindows<'w, 's> = Populated<
         Has<CommitAfterWrite>,
         Has<ResizeMarker>,
     ),
-    Or<(Changed<Position>, With<CommitAfterWrite>)>,
+    Or<(
+        Changed<Position>,
+        (With<CommitAfterWrite>, Without<PendingPositionWrite>),
+    )>,
 >;
 
 /// Hands each move to the [`PositionWriter`], so no frame waits for an app.
@@ -2026,7 +2046,7 @@ pub(super) fn commit_window_position(
         if frame.size() != bounds.0 {
             if !writing {
                 resizing.insert(entity);
-            } else if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            } else if !deferred && let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_insert(CommitAfterWrite);
             }
             continue;
@@ -2059,6 +2079,13 @@ pub(super) fn commit_window_position(
         }
     }
     if resizing.is_empty() {
+        return;
+    }
+    if resizing.len() == 1
+        && let Some(&entity) = resizing.iter().next()
+        && let Ok((_, mut window, position, ..)) = moved_windows.get_mut(entity)
+    {
+        objc2::rc::autoreleasepool(|_| window.reposition(position.0));
         return;
     }
 
@@ -2127,9 +2154,9 @@ pub(super) fn verify_window_position(
     let mut parked_strip_windows = EntityHashSet::default();
     for (strip, scrolling, parked) in &strips {
         if scrolling {
-            scrolling_windows.extend(strip.all_windows());
+            scrolling_windows.extend(strip.window_iter());
         } else if parked {
-            parked_strip_windows.extend(strip.all_windows());
+            parked_strip_windows.extend(strip.window_iter());
         }
     }
     let outcomes = std::sync::Mutex::new(Vec::new());
@@ -2216,8 +2243,12 @@ type ResizedBounds<'w, 's> = Populated<
         &'static Bounds,
         &'static mut WidthRatio,
         Has<PendingPositionWrite>,
+        Has<CommitAfterWrite>,
     ),
-    Or<(Changed<Bounds>, With<CommitAfterWrite>)>,
+    Or<(
+        Changed<Bounds>,
+        (With<CommitAfterWrite>, Without<PendingPositionWrite>),
+    )>,
 >;
 
 /// Resizes windows whose `Bounds` changed, keeping each one's width as a
@@ -2237,15 +2268,6 @@ pub(super) fn commit_window_size(
     mut resized_windows: ResizedBounds,
     mut commands: Commands,
 ) {
-    for (entity, window, bounds, _, writing) in &resized_windows {
-        if writing
-            && !drag.holds(entity)
-            && window.frame().size() != bounds.0
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
-            entity_commands.try_insert(CommitAfterWrite);
-        }
-    }
     let fallback = displays
         .iter()
         .find_map(|(display, active)| active.then(|| display.bounds().width()))
@@ -2255,31 +2277,51 @@ pub(super) fn commit_window_size(
                 .next()
                 .map(|(display, _)| display.bounds().width())
         });
-    let widths: EntityHashMap<i32> = resized_windows
-        .iter()
-        .filter_map(|(entity, ..)| {
-            let width = strips
-                .iter()
-                .find(|(strip, _)| strip.contains(entity))
-                .and_then(|(_, parent)| displays.get(parent.parent()).ok())
-                .map(|(display, _)| display.bounds().width())
-                .or(fallback)?;
-            Some((entity, width))
-        })
-        .collect();
+    let mut to_resize = EntityHashSet::default();
+    for (entity, window, bounds, mut width_ratio, writing, deferred) in &mut resized_windows {
+        if drag.holds(entity) {
+            continue;
+        }
+        let width = strips
+            .iter()
+            .find(|(strip, _)| strip.contains(entity))
+            .and_then(|(_, parent)| displays.get(parent.parent()).ok())
+            .map(|(display, _)| display.bounds().width())
+            .or(fallback);
+        if let Some(width) = width
+            && width > 0
+        {
+            let next_ratio = f64::from(bounds.0.x) / f64::from(width);
+            if (next_ratio - width_ratio.0).abs() > f64::EPSILON {
+                width_ratio.0 = next_ratio;
+            }
+        }
+        if window.frame().size() == bounds.0 {
+            continue;
+        }
+        if writing {
+            if !deferred && let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(CommitAfterWrite);
+            }
+        } else {
+            to_resize.insert(entity);
+        }
+    }
+    if to_resize.is_empty() {
+        return;
+    }
+    if to_resize.len() == 1
+        && let Some(&entity) = to_resize.iter().next()
+        && let Ok((_, mut window, size, ..)) = resized_windows.get_mut(entity)
+    {
+        objc2::rc::autoreleasepool(|_| window.resize(size.0));
+        return;
+    }
     resized_windows
         .par_iter_mut()
         .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-        .for_each(|(entity, mut window, size, mut width_ratio, writing)| {
-            if drag.holds(entity) {
-                return;
-            }
-            if let Some(&width) = widths.get(&entity)
-                && width > 0
-            {
-                width_ratio.0 = f64::from(size.0.x) / f64::from(width);
-            }
-            if !writing {
+        .for_each(|(entity, mut window, size, ..)| {
+            if to_resize.contains(&entity) {
                 objc2::rc::autoreleasepool(|_| window.resize(size.0));
             }
         });
@@ -2403,11 +2445,6 @@ pub(crate) fn update_flash_messages(
     let Some(mut flash_manager) = flash_mgr else {
         return;
     };
-
-    if messages.is_empty() {
-        flash_manager.remove();
-        return;
-    }
 
     let (display, _) = *active_display;
     let bounds = display.bounds();
@@ -2728,6 +2765,8 @@ pub(crate) fn detect_tabbed_windows(
         return;
     };
 
+    let mut on_screen_cache: Option<Vec<WinID>> = None;
+    let mut ax_ids_cache: EntityHashMap<Vec<WinID>> = EntityHashMap::default();
     for (entity, Position(position), Bounds(bounds), child) in created {
         let Ok((app_entity, app)) = apps.get(child.parent()) else {
             continue;
@@ -2748,10 +2787,13 @@ pub(crate) fn detect_tabbed_windows(
             continue;
         }
 
-        let on_screen = window_manager.windows_on_screen().unwrap_or_default();
-        let ax_window_ids = app.ax_window_ids();
+        let on_screen = on_screen_cache
+            .get_or_insert_with(|| window_manager.windows_on_screen().unwrap_or_default());
+        let ax_window_ids = ax_ids_cache
+            .entry(app_entity)
+            .or_insert_with(|| app.ax_window_ids());
         // A leader the app has stopped showing is the tab this one replaced.
-        let hidden_leader = |leader_id| !app_shows_window(&ax_window_ids, &on_screen, leader_id);
+        let hidden_leader = |leader_id| !app_shows_window(ax_window_ids, on_screen, leader_id);
 
         // Now check whether any of these found windows have the same position?
         let tabbed = same_size
@@ -2784,7 +2826,6 @@ pub(crate) fn detect_tabbed_windows(
             && hidden_leader(leader_id)
             && let Some((mut strip, _)) =
                 workspaces.iter_mut().find(|strip| strip.0.contains(leader))
-            && strip.contains(leader)
         {
             debug!("Tabbed window detected: adding {entity} to leader {leader}");
             if strip

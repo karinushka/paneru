@@ -699,7 +699,6 @@ pub trait WindowApi: Send + Sync {
     /// Called when the app reports the title changed.
     fn invalidate_title(&self);
     fn identifier(&self) -> Result<String>;
-    fn child_role(&self) -> Result<bool>;
     /// Cached after the first successful read. Not a liveness check: use
     /// [`Self::is_alive`] for that.
     fn role(&self) -> Result<String>;
@@ -1226,14 +1225,6 @@ impl WindowApi for WindowOS {
 
     fn identifier(&self) -> Result<String> {
         self.ax_element.identifier()
-    }
-
-    /// Returns true if the window has a child role.
-    fn child_role(&self) -> Result<bool> {
-        let role = self.role()?;
-        Ok(["AXSheet", "AXDrawer"]
-            .iter()
-            .any(|axrole| axrole.eq(&role)))
     }
 
     /// Retrieves the role of the window (e.g., "`AXWindow`").

@@ -29,7 +29,7 @@ use crate::commands::visible_floating_entities;
 use crate::config::Config;
 use crate::ecs::display::FloatingLayer;
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip};
-use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
+use crate::ecs::params::{ActiveDisplay, GlobalState, Windows};
 use crate::ecs::scroll::{PageGestureState, PageInFlight};
 use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
@@ -346,15 +346,14 @@ fn clear_pending_focus_layout(
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn maintain_focus_singleton(
     trigger: On<Add<FocusedMarker>>,
-    windows: Query<(Entity, Has<FocusedMarker>), With<Window>>,
+    windows: Query<Entity, (With<Window>, With<FocusedMarker>)>,
     mut config: GlobalState,
     mut commands: Commands,
 ) {
     let focused_entity = trigger.event().entity;
 
-    for (entity, focused) in windows {
-        if focused
-            && entity != focused_entity
+    for entity in windows {
+        if entity != focused_entity
             && let Ok(mut entity_commands) = commands.get_entity(entity)
         {
             debug!("window {entity} lost focus.");
@@ -417,13 +416,8 @@ fn shares_a_tab_group(
         return true;
     }
 
-    let parent_of = |entity: Entity| {
-        windows
-            .get(entity)
-            .and_then(|window| windows.find_parent(window.id()))
-            .map(|(_, _, parent)| parent)
-    };
-    let (Some(target_app), Some(actual_app)) = (parent_of(target), parent_of(actual)) else {
+    let (Some(target_app), Some(actual_app)) = (windows.parent(target), windows.parent(actual))
+    else {
         return false;
     };
     if target_app != actual_app {
@@ -439,25 +433,42 @@ fn shares_a_tab_group(
         })
 }
 
-fn verify_window_size_from_ax(window: &mut Window, bounds: &mut Bounds, resizing: bool) {
-    if !resizing
-        && let Ok(frame) = window.update_frame()
-        && frame.size() != bounds.0
-    {
-        debug!("fixing window {} size!", window.id());
-        bounds.0 = frame.size();
+fn verify_window_size_from_ax(
+    window: &mut Window,
+    expected: crate::manager::Size,
+    resizing: bool,
+    unmanaged: Option<&Unmanaged>,
+) -> Option<crate::manager::Size> {
+    if resizing || matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden)) {
+        return None;
     }
+    let frame = window.update_frame().ok()?;
+    (frame.size() != expected).then(|| {
+        debug!("fixing window {} size!", window.id());
+        frame.size()
+    })
 }
+
+type FocusSizeCheckWindows<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Window,
+        &'static mut Bounds,
+        Has<ResizeMarker>,
+        Has<PendingPositionWrite>,
+        Option<&'static Unmanaged>,
+    ),
+>;
 
 #[instrument(level = Level::DEBUG, skip_all, fields(focused))]
 pub(super) fn fix_window_size_on_focus(
+    // Keep `Has<VerifyWindowSize>` in the item instead of `With<VerifyWindowSize>`
+    // in the filter: if `Single` skips ordinary focus ticks, Bevy leaves this
+    // system's `last_run` tick behind and an old `Added<FocusedMarker>` would
+    // retroactively match as soon as `DisplayChanged` attaches `VerifyWindowSize`.
     focused: Single<(Entity, Has<VerifyWindowSize>), Added<FocusedMarker>>,
-    mut windows: Query<(
-        &mut Window,
-        &mut Bounds,
-        Has<ResizeMarker>,
-        Has<PendingPositionWrite>,
-    )>,
+    mut windows: FocusSizeCheckWindows,
     mut commands: Commands,
 ) {
     let (entity, verify_size) = *focused;
@@ -467,10 +478,10 @@ pub(super) fn fix_window_size_on_focus(
     if let Ok(mut entity_commands) = commands.get_entity(entity) {
         entity_commands.try_remove::<VerifyWindowSize>();
     }
-    let Ok((mut window, mut bounds, resizing, writing)) = windows.get_mut(entity) else {
+    let Ok((mut window, mut bounds, resizing, writing, unmanaged)) = windows.get_mut(entity) else {
         return;
     };
-    if resizing {
+    if resizing || matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden)) {
         return;
     }
     if writing {
@@ -479,7 +490,9 @@ pub(super) fn fix_window_size_on_focus(
         }
         return;
     }
-    verify_window_size_from_ax(&mut window, &mut bounds, resizing);
+    if let Some(size) = verify_window_size_from_ax(&mut window, bounds.0, resizing, unmanaged) {
+        bounds.0 = size;
+    }
 }
 
 type DeferredSizeChecks<'w, 's> = Populated<
@@ -490,6 +503,7 @@ type DeferredSizeChecks<'w, 's> = Populated<
         &'static mut Window,
         &'static mut Bounds,
         Has<ResizeMarker>,
+        Option<&'static Unmanaged>,
     ),
     (With<PendingSizeVerify>, Without<PendingPositionWrite>),
 >;
@@ -498,11 +512,13 @@ type DeferredSizeChecks<'w, 's> = Populated<
 /// once the window's pending position write has landed.
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(super) fn finish_deferred_size_verify(mut windows: DeferredSizeChecks, mut commands: Commands) {
-    for (entity, mut window, mut bounds, resizing) in &mut windows {
+    for (entity, mut window, mut bounds, resizing, unmanaged) in &mut windows {
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_remove::<PendingSizeVerify>();
         }
-        verify_window_size_from_ax(&mut window, &mut bounds, resizing);
+        if let Some(size) = verify_window_size_from_ax(&mut window, bounds.0, resizing, unmanaged) {
+            bounds.0 = size;
+        }
     }
 }
 
@@ -625,11 +641,11 @@ fn detect_focus_rejection(
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn autocenter_window_on_focus(
     focused: Single<Entity, Added<FocusedMarker>>,
-    mouse_held: Query<&MouseHeldMarker>,
+    mouse_held: Query<(), With<MouseHeldMarker>>,
     restored: Query<&RestoreFocusMarker>,
     global_state: GlobalState,
     active_display: ActiveDisplay,
-    mut ctx: WindowCtx,
+    mut commands: Commands,
 ) {
     let entity = *focused;
 
@@ -646,7 +662,7 @@ fn autocenter_window_on_focus(
     if active_display.active_strip().tabbed(entity) {
         return;
     }
-    ctx.commands.reshuffle_around(entity);
+    commands.reshuffle_around(entity);
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
@@ -862,12 +878,12 @@ fn focus_window_trigger(
     let Some(window) = windows.get(entity) else {
         return;
     };
-    let Some(psn) = windows.psn(window.id(), &apps) else {
+    let Some(psn) = windows.psn_of(entity, &apps) else {
         return;
     };
     if !raise
-        && let Some((focused_window, _)) = windows.focused()
-        && let Some(focused_psn) = windows.psn(focused_window.id(), &apps)
+        && let Some((focused_window, focused_entity)) = windows.focused()
+        && let Some(focused_psn) = windows.psn_of(focused_entity, &apps)
     {
         window.focus_without_raise(psn, focused_window, focused_psn);
     } else {
@@ -1487,5 +1503,49 @@ mod tests {
         );
         assert!(world.get::<Timeout>(first).is_none());
         assert!(world.get::<VerifyFocus>(second).is_some());
+    }
+
+    #[test]
+    fn fix_window_size_on_focus_does_not_mark_bounds_changed_when_size_matches() {
+        let mut world = World::new();
+        let app = spawn_app(&mut world, true, 1);
+        let mut api = MockWindowApi::new();
+        api.expect_id().return_const(1);
+        api.expect_update_frame()
+            .returning(|| Ok(IRect::new(0, 0, 800, 600)));
+        let target = world
+            .spawn((
+                Window::new(Box::new(api)),
+                Position(bevy::math::IVec2::ZERO),
+                Bounds(bevy::math::IVec2::new(800, 600)),
+                ChildOf(app),
+            ))
+            .id();
+        let initial_size = world.get::<Bounds>(target).unwrap().0;
+        let system_id = world.register_system(fix_window_size_on_focus);
+
+        // Advance world change tick past spawn so `Bounds` starts unchanged.
+        world.clear_trackers();
+        world
+            .entity_mut(target)
+            .insert((FocusedMarker, VerifyWindowSize));
+        let changed_before = world
+            .query_filtered::<Entity, bevy::ecs::query::Changed<Bounds>>()
+            .iter(&world)
+            .count();
+        assert_eq!(changed_before, 0);
+
+        _ = world.run_system(system_id);
+
+        assert_eq!(world.get::<Bounds>(target).unwrap().0, initial_size);
+        assert!(world.get::<VerifyWindowSize>(target).is_none());
+        let changed_after = world
+            .query_filtered::<Entity, bevy::ecs::query::Changed<Bounds>>()
+            .iter(&world)
+            .count();
+        assert_eq!(
+            changed_after, 0,
+            "matching AX size must not mark Bounds as Changed"
+        );
     }
 }

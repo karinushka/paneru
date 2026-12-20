@@ -283,7 +283,7 @@ fn shift_strip_windows(
     step: i32,
     windows: &mut ScrolledWindows,
 ) {
-    for entity in strip.all_windows() {
+    for entity in strip.window_iter() {
         if held.contains(&entity) || strip.is_parked_tab(entity) {
             continue;
         }

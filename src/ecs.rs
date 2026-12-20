@@ -298,7 +298,9 @@ pub fn register_systems(app: &mut bevy::app::App) {
     app.add_systems(
         PreUpdate,
         (
-            systems::demux_input_events.in_set(PreUpdateSet::Demux),
+            systems::demux_input_events
+                .in_set(PreUpdateSet::Demux)
+                .run_if(on_message::<Event>),
             (
                 systems::settle_position_writes::<Without<CommitAfterWrite>>,
                 systems::recheck_settled_frames,
@@ -308,7 +310,9 @@ pub fn register_systems(app: &mut bevy::app::App) {
             // Read creation notifications in the same frame that pumps them.
             // Otherwise an idle pump can wait up to its next timeout before
             // the first resize of a newly visible window.
-            systems::window_creation_event.in_set(PreUpdateSet::Dispatch),
+            systems::window_creation_event
+                .in_set(PreUpdateSet::Dispatch)
+                .run_if(on_message::<Event>),
         ),
     );
     app.add_systems(
@@ -319,6 +323,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
                 systems::window_moved_update_frame,
             )
                 .chain()
+                .run_if(on_message::<Event>.or_eager(on_message::<RecheckFrameEvent>))
                 .run_if(not_swiping),
             workspace::verify_pending_destroys
                 .run_if(not(resource_exists::<Initializing>))
@@ -332,7 +337,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
                 .run_if(not(resource_exists::<restore::SessionRestore>))
                 .run_if(|reconcile: Res<display::DisplayReconcileState>| reconcile.is_idle())
                 .run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
-            systems::auto_discover_unmanaged_focused_windows,
+            systems::auto_discover_unmanaged_focused_windows.run_if(on_message::<Event>),
             systems::retry_front_switch,
         )
             .in_set(UpdateSet::Events),
@@ -377,7 +382,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
             systems::update_low_power_state
                 .run_if(resource_exists::<LowPowerMode>)
                 .run_if(on_timer(LOW_POWER_MODE_CHECK)),
-            restore::tick_restore_grace,
+            restore::tick_restore_grace.run_if(resource_exists::<restore::SessionRestore>),
             state::periodic_state_save
                 .run_if(resource_exists::<state::LayoutStateFile>)
                 .run_if(not(resource_exists::<Initializing>))
@@ -447,21 +452,33 @@ pub fn register_triggers(app: &mut bevy::app::App) {
             .in_set(PreUpdateSet::Dispatch)
             .run_if(on_message::<Event>),
     );
+    let resize_verify_needed = |mut removed: RemovedComponents<ResizeMarker>,
+                                deferred: Query<
+        (),
+        (With<PendingResizeVerify>, Without<PendingPositionWrite>),
+    >| { removed.read().count() > 0 || !deferred.is_empty() };
+    let focus_trigger_needed =
+        on_message::<Event>.or_eager(|confirmed: Option<Res<triggers::ConfirmedAppFocus>>| {
+            confirmed.is_some_and(|confirmed| !confirmed.is_empty())
+        });
     app.add_systems(
         Update,
         (
-            triggers::front_switched_trigger,
-            triggers::mission_control_trigger,
-            triggers::application_event_trigger,
-            triggers::dispatch_application_messages,
-            triggers::window_destroyed_trigger,
-            triggers::refresh_configuration_trigger,
+            (
+                triggers::front_switched_trigger,
+                triggers::mission_control_trigger,
+                triggers::application_event_trigger,
+                triggers::dispatch_application_messages,
+                triggers::window_destroyed_trigger,
+                triggers::refresh_configuration_trigger,
+                triggers::theme_change_trigger,
+            )
+                .run_if(on_message::<Event>),
             triggers::refresh_window_padding
                 .after(triggers::refresh_configuration_trigger)
                 .run_if(resource_changed::<Config>)
                 .run_if(not(resource_exists::<Initializing>)),
-            triggers::theme_change_trigger,
-            triggers::window_resize_verifier,
+            triggers::window_resize_verifier.run_if(resize_verify_needed),
             triggers::settle_refused_resize.after(triggers::window_resize_verifier),
         )
             .in_set(UpdateSet::Events),
@@ -470,7 +487,8 @@ pub fn register_triggers(app: &mut bevy::app::App) {
         Update,
         triggers::window_focused_trigger
             .in_set(UpdateSet::Focus)
-            .before(focus::fix_window_size_on_focus),
+            .before(focus::fix_window_size_on_focus)
+            .run_if(focus_trigger_needed),
     );
     app.add_observer(triggers::window_unmanaged_trigger)
         .add_observer(triggers::window_managed_trigger)

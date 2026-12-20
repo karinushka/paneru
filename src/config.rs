@@ -539,9 +539,8 @@ impl Config {
             .swipe
             .as_ref()
             .and_then(|swipe| swipe.gesture.as_ref())
-            .and_then(|gesture| gesture.direction.clone())
-            .clone()
-            .or(config.options.swipe_gesture_direction.clone())
+            .and_then(|gesture| gesture.direction)
+            .or(config.options.swipe_gesture_direction)
             .unwrap_or(SwipeGestureDirection::Natural)
     }
 
@@ -605,8 +604,8 @@ impl Config {
             .and_then(|g| g.fingers_count)
             .or(config.options.swipe_gesture_fingers);
         let direction = gesture
-            .and_then(|g| g.direction.clone())
-            .or_else(|| config.options.swipe_gesture_direction.clone())
+            .and_then(|g| g.direction)
+            .or(config.options.swipe_gesture_direction)
             .unwrap_or(SwipeGestureDirection::Natural);
         let distance_cm = gesture.and_then(|g| g.page_distance_cm).unwrap_or(2.0);
         let haptics = gesture.and_then(|g| g.haptics).unwrap_or(true);
@@ -617,12 +616,16 @@ impl Config {
     /// the window-swipe count.
     pub fn overview_gesture_fingers(&self) -> Option<usize> {
         let config = self.inner();
-        config
+        let gesture = config
             .swipe
             .as_ref()
-            .and_then(|swipe| swipe.gesture.as_ref())
-            .and_then(|gesture| gesture.overview_fingers)
-            .filter(|fingers| *fingers >= 3 && Some(*fingers) != self.swipe_gesture_fingers())
+            .and_then(|swipe| swipe.gesture.as_ref());
+        let swipe_fingers = gesture
+            .and_then(|g| g.fingers_count)
+            .or(config.options.swipe_gesture_fingers);
+        gesture
+            .and_then(|g| g.overview_fingers)
+            .filter(|fingers| *fingers >= 3 && Some(*fingers) != swipe_fingers)
     }
 
     /// Most windows streaming live in the overview at once.
@@ -874,7 +877,7 @@ impl Config {
             .map_or((0.4, 0.4, 0.4), parse_hex_color)
     }
 
-    pub fn swipe_sensitivity(&self) -> f64 {
+    pub fn raw_swipe_sensitivity(&self) -> f64 {
         let config = self.inner();
         config
             .swipe
@@ -883,7 +886,10 @@ impl Config {
             .or(config.options.swipe_sensitivity)
             .unwrap_or(0.35)
             .clamp(0.1, 2.0)
-            * SWIPE_SENSITIVITY_CALIBRATION
+    }
+
+    pub fn swipe_sensitivity(&self) -> f64 {
+        self.raw_swipe_sensitivity() * SWIPE_SENSITIVITY_CALIBRATION
     }
 
     pub fn continuous_swipe(&self) -> bool {
@@ -897,7 +903,7 @@ impl Config {
             .unwrap_or(true)
     }
 
-    pub fn swipe_deceleration(&self) -> f64 {
+    pub fn raw_swipe_deceleration(&self) -> f64 {
         let config = self.inner();
         config
             .swipe
@@ -906,7 +912,10 @@ impl Config {
             .or(config.options.swipe_deceleration)
             .unwrap_or(4.0)
             .clamp(1.0, 10.0)
-            * SWIPE_DECELERATION_CALIBRATION
+    }
+
+    pub fn swipe_deceleration(&self) -> f64 {
+        self.raw_swipe_deceleration() * SWIPE_DECELERATION_CALIBRATION
     }
 
     pub fn mouse_resize_modifier(&self) -> Option<Modifiers> {
@@ -1546,7 +1555,6 @@ pub struct MainOptions {
     pub swipe_gesture_fingers: Option<usize>,
     pub swipe_gesture_direction: Option<SwipeGestureDirection>,
 
-    #[allow(dead_code)]
     pub continuous_swipe: Option<bool>,
     pub swipe_sensitivity: Option<f64>,
     pub swipe_deceleration: Option<f64>,
@@ -3616,6 +3624,27 @@ mod lua_setup_tests {
     fn non_table_argument_is_rejected() {
         let lua = Lua::new();
         assert!(config_from_lua(&lua, mlua::Value::Integer(3)).is_err());
+    }
+
+    #[test]
+    fn setup_table_populates_ffm_disable_modifier_and_rubber_band() {
+        let config = config_from_source(
+            r#"return {
+                options = { ffm_disable_modifier = "fn + lalt" },
+                swipe = {
+                    sensitivity = 0.75,
+                    deceleration = 6.0,
+                    gesture = { rubber_band = false },
+                },
+            }"#,
+        );
+        assert_eq!(
+            config.ffm_disable_modifier(),
+            Some(Modifiers::FN | Modifiers::LALT)
+        );
+        assert!(!config.swipe_gesture_rubber_band());
+        assert!((config.raw_swipe_sensitivity() - 0.75).abs() < f64::EPSILON);
+        assert!((config.raw_swipe_deceleration() - 6.0).abs() < f64::EPSILON);
     }
 }
 

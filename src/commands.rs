@@ -18,7 +18,6 @@ mod query;
 
 use crate::config::Config;
 use crate::config::snippet::{RuleSubject, SnippetDialect, window_rule_snippet};
-use crate::ecs::display::FloatingLayer;
 use crate::ecs::drag::ColumnInTransit;
 use crate::ecs::focus::{FocusHistory, PageHapticRequest, PromoteFloatingLayer};
 use crate::ecs::layout::{
@@ -712,6 +711,28 @@ fn focus_from_fullscreen(
     }
 }
 
+fn select_floating_target(
+    focus_history: &FocusHistory,
+    workspace_id: WorkspaceId,
+    visible_floats: &[Entity],
+) -> Option<Entity> {
+    focus_history
+        .last_floating(workspace_id)
+        .filter(|entity| visible_floats.contains(entity))
+        .or_else(|| visible_floats.first().copied())
+}
+
+fn select_managed_target(
+    focus_history: &FocusHistory,
+    workspace_id: WorkspaceId,
+    active_strip: &LayoutStrip,
+) -> Option<Entity> {
+    focus_history
+        .last_managed(workspace_id)
+        .filter(|entity| active_strip.contains(*entity))
+        .or_else(|| active_strip.first())
+}
+
 fn command_focus_unmanaged(
     mut messages: WindowCommands,
     windows: Windows,
@@ -731,14 +752,8 @@ fn command_focus_unmanaged(
     let workspace_id = active_display.active_strip().id();
     let visible_floats =
         visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds);
-    let is_visible_float = |entity: Entity| -> bool { visible_floats.contains(&entity) };
 
-    let target = focus_history
-        .last_floating(workspace_id)
-        .filter(|entity| is_visible_float(*entity))
-        .or_else(|| visible_floats.into_iter().next());
-
-    if let Some(entity) = target {
+    if let Some(entity) = select_floating_target(&focus_history, workspace_id, &visible_floats) {
         commands.focus_entity(entity, true);
     }
 }
@@ -759,12 +774,7 @@ fn command_focus_managed(
     let active_strip = active_display.active_strip();
     let workspace_id = active_strip.id();
 
-    let target = focus_history
-        .last_managed(workspace_id)
-        .filter(|entity| active_strip.contains(*entity))
-        .or_else(|| active_strip.first());
-
-    if let Some(entity) = target {
+    if let Some(entity) = select_managed_target(&focus_history, workspace_id, active_strip) {
         commands.focus_entity(entity, true);
         commands.reshuffle_around(entity);
     }
@@ -822,10 +832,7 @@ fn command_raise_floating(
             .filter(|&entity| !active_strip.contains(entity))
             .collect();
 
-    let target = focus_history
-        .last_floating(workspace_id)
-        .filter(|entity| visible_floats.contains(entity))
-        .or_else(|| visible_floats.first().copied());
+    let target = select_floating_target(&focus_history, workspace_id, &visible_floats);
 
     if target.is_some() {
         commands.trigger(PromoteFloatingLayer(Some(workspace_id)));
@@ -840,8 +847,7 @@ fn command_raise_floating(
 fn command_toggle_floating_layer(
     mut messages: WindowCommands,
     active_display: ActiveDisplay,
-    mut floating_layers: Query<&mut FloatingLayer>,
-    focus_history: Res<FocusHistory>,
+    mut focus_history: ResMut<FocusHistory>,
     window_manager: Res<WindowManager>,
     windows: Windows,
     mut commands: Commands,
@@ -864,48 +870,20 @@ fn command_toggle_floating_layer(
             .into_iter()
             .filter(|&entity| !active_strip.contains(entity))
             .collect();
-    let floating_target = focus_history
-        .last_floating(workspace_id)
-        .filter(|entity| visible_floats.contains(entity))
-        .or_else(|| visible_floats.first().copied());
-    let managed_target = focus_history
-        .last_managed(workspace_id)
-        .filter(|entity| active_strip.contains(*entity))
-        .or_else(|| active_strip.first());
+    let floating_target = select_floating_target(&focus_history, workspace_id, &visible_floats);
+    let managed_target = select_managed_target(&focus_history, workspace_id, active_strip);
 
     // When both tiers exist on this workspace, switch directly to the opposite
     // tier of the currently focused window (one press in either direction, even
     // after manual focus via click, Cmd-Tab, or FFM). Fall back to flipping
-    // `FloatingLayer` when one tier is empty or focus lives elsewhere.
+    // the remembered layer state when one tier is empty or focus lives elsewhere.
     let desired_front = match windows.focused().map(|(_, entity)| entity) {
         Some(entity) if visible_floats.contains(&entity) && managed_target.is_some() => Some(false),
         Some(entity) if active_strip.contains(entity) && floating_target.is_some() => Some(true),
         _ => None,
     };
 
-    let floating_front = floating_layers
-        .iter_mut()
-        .find_map(|mut layer| {
-            if layer.workspace_id == workspace_id {
-                match desired_front {
-                    Some(front) => layer.front = front,
-                    None => layer.flip(),
-                }
-                Some(layer.front)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| {
-            // Started in front, so flipping puts it behind unless overridden.
-            let mut layer = FloatingLayer::new(workspace_id);
-            match desired_front {
-                Some(front) => layer.front = front,
-                None => layer.flip(),
-            }
-            commands.spawn((layer, ChildOf(active_display.entity())));
-            layer.front
-        });
+    let floating_front = focus_history.toggle_floating_front(workspace_id, desired_front);
 
     if floating_front {
         raise_floating_tier(floating_target, visible_floats, &mut commands);
@@ -1127,6 +1105,42 @@ fn command_center_window(
     }
 }
 
+/// Selects the next preset ratio in `direction` from ascending `presets`, using
+/// a `0.05` dead-band so floating-point noise never re-picks the current preset.
+fn next_preset_ratio(
+    presets: &[f64],
+    current_ratio: f64,
+    direction: ResizeDirection,
+    cycle: bool,
+) -> f64 {
+    let fallback = *presets.first().unwrap_or(&0.5);
+    match direction {
+        ResizeDirection::Grow => presets
+            .iter()
+            .copied()
+            .find(|&r| r > current_ratio + 0.05)
+            .unwrap_or_else(|| {
+                if cycle {
+                    fallback
+                } else {
+                    *presets.last().unwrap_or(&fallback)
+                }
+            }),
+        ResizeDirection::Shrink => presets
+            .iter()
+            .rev()
+            .copied()
+            .find(|&r| r < current_ratio - 0.05)
+            .unwrap_or_else(|| {
+                if cycle {
+                    *presets.last().unwrap_or(&fallback)
+                } else {
+                    fallback
+                }
+            }),
+    }
+}
+
 /// Resizes the focused window to the next or previous preset column width, or
 /// by one `window_resize_step` of the viewport width.
 ///
@@ -1173,33 +1187,12 @@ fn resize_window(
     let pending_width = windows.moving_frame(entity).unwrap_or(frame).width();
     let current_ratio = f64::from(pending_width) / f64::from(viewport.width());
     let widths = config.preset_column_widths();
-    let fallback = *widths.first().unwrap_or(&0.5);
     let cycle = config.window_resize_cycle();
     let next_ratio = match operation {
         Operation::SetWidth(ratio) if ratio.is_finite() && *ratio > 0.0 => *ratio,
-        Operation::Resize(ResizeDirection::Grow) => widths
-            .iter()
-            .copied()
-            .find(|&r| r > current_ratio + 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    fallback
-                } else {
-                    *widths.last().unwrap_or(&fallback)
-                }
-            }),
-        Operation::Resize(ResizeDirection::Shrink) => widths
-            .iter()
-            .rev()
-            .copied()
-            .find(|&r| r < current_ratio - 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    *widths.last().unwrap_or(&fallback)
-                } else {
-                    fallback
-                }
-            }),
+        Operation::Resize(direction) => {
+            next_preset_ratio(&widths, current_ratio, *direction, cycle)
+        }
         Operation::ResizeStep(direction) => {
             let step = config.window_resize_step();
             step_ratio(current_ratio, *direction, step, step)
@@ -1318,37 +1311,13 @@ fn resize_window_vertical(
     let viewport = active_display.actual_bounds(&config);
     let current_ratio = f64::from(frame.height()) / f64::from(viewport.height());
     let heights = config.preset_stack_heights();
-    let fallback = *heights.first().unwrap_or(&0.5);
     let cycle = config.window_resize_cycle();
-    // The presets are assumed sorted ascending, and the `0.05` dead-band keeps
-    // float noise from re-selecting the preset the window is already at.
-    let next_ratio = match direction {
+    let next_ratio = if stepped {
         // The vertical floor is `MIN_WINDOW_HEIGHT` enforced below, so use 0.0
         // here to avoid stranding a large `window_resize_step` above it.
-        _ if stepped => step_ratio(current_ratio, direction, config.window_resize_step(), 0.0),
-        ResizeDirection::Grow => heights
-            .iter()
-            .copied()
-            .find(|&r| r > current_ratio + 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    fallback
-                } else {
-                    *heights.last().unwrap_or(&fallback)
-                }
-            }),
-        ResizeDirection::Shrink => heights
-            .iter()
-            .rev()
-            .copied()
-            .find(|&r| r < current_ratio - 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    *heights.last().unwrap_or(&fallback)
-                } else {
-                    fallback
-                }
-            }),
+        step_ratio(current_ratio, direction, config.window_resize_step(), 0.0)
+    } else {
+        next_preset_ratio(&heights, current_ratio, direction, cycle)
     };
     let new_height = round_px(next_ratio * f64::from(viewport.height()))
         .clamp(MIN_WINDOW_HEIGHT, pair - MIN_WINDOW_HEIGHT);
@@ -1424,7 +1393,6 @@ fn manage_window(
     mut messages: WindowCommands,
     windows: Windows,
     apps: Query<&Application>,
-    mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     mut commands: Commands,
 ) {
     if filter_window_operations(&mut messages, |op| matches!(op, Operation::Manage))
@@ -1461,30 +1429,14 @@ fn manage_window(
         window.id(),
         unmanaged.is_some()
     );
-    let was_unmanaged = unmanaged.is_some();
     if let Ok(mut entity_commands) = commands.get_entity(entity) {
-        if was_unmanaged {
+        if unmanaged.is_some() {
+            // `window_managed_trigger` (`On<Remove<Unmanaged>>`) handles
+            // reinsertion into the strip and reshuffling.
             entity_commands.try_remove::<Unmanaged>();
         } else {
             entity_commands.try_insert(Unmanaged::Floating);
         }
-    }
-
-    // Going floating -> managed only flips the component. Nothing else in
-    // the pipeline reinserts the window into a strip, so if it had been
-    // stripped of membership (spawn-floating path in window_unmanaged_trigger
-    // strip.removes; orphan rescue in find_orphaned_workspaces despawns the
-    // strip) the toggle is invisible — the window stays where it floated
-    // and the user thinks the keybind is broken. Append to the active
-    // strip and reshuffle so the layout pipeline tiles it.
-    if was_unmanaged
-        && !workspaces.iter().any(|(strip, _)| strip.contains(entity))
-        && let Some(mut strip) = workspaces
-            .iter_mut()
-            .find_map(|(strip, active)| active.then_some(strip))
-    {
-        strip.append(entity);
-        commands.reshuffle_around(entity);
     }
 }
 

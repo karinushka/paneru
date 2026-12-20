@@ -149,6 +149,7 @@ pub(super) struct MockStateInner {
     pub(super) associated_windows: HashMap<WinID, Vec<WinID>>,
     pub(super) active_display_id: u32,
     pub(super) cursor_position: Origin,
+    pub(super) current_modifiers: Modifiers,
     pub(super) event_queue: VecDeque<Event>,
     /// Windows that are gone but which the app's AX window list still reports,
     /// modelling the lag real apps show right after a window closes.
@@ -199,6 +200,7 @@ impl MockState {
                 associated_windows: HashMap::new(),
                 active_display_id: 0,
                 cursor_position: Origin::ZERO,
+                current_modifiers: Modifiers::empty(),
                 event_queue: VecDeque::new(),
                 stale_window_ids: HashMap::new(),
                 unordered_windows: HashSet::new(),
@@ -1169,6 +1171,10 @@ impl MockState {
         let s = self.clone();
         wm.expect_cursor_position()
             .returning(move || Some(origin_to(s.inner.force_read().cursor_position)));
+
+        let s = self.clone();
+        wm.expect_current_modifiers()
+            .returning(move || s.inner.force_read().current_modifiers);
 
         wm.expect_dim_windows().return_const(());
 

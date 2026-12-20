@@ -2,7 +2,7 @@ use serde::{Deserialize, Deserializer, de};
 
 use crate::{commands::Direction, config::deserialize_modifier, platform::Modifiers};
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(serde::Serialize))]
 pub enum SwipeGestureDirection {
     Natural,
@@ -33,7 +33,6 @@ pub struct SwipeOptions {
 
     /// Swiping keeps sliding windows until the first or last window.
     /// Set to false to clamp so edge windows stay on-screen. Default: true.
-    #[allow(dead_code)]
     pub continuous: Option<bool>,
 
     pub gesture: Option<GestureOptions>,

@@ -6,7 +6,7 @@ use objc2_core_foundation::CGPoint;
 
 use crate::commands::{Command, Direction, MoveFocus, Operation};
 use crate::config::{Config, MainOptions, WindowParams, parse_command};
-use crate::ecs::display::FloatingLayer;
+use crate::ecs::focus::FocusHistory;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, FocusedMarker, ManualStripOffset,
     NativeFullscreenMarker, Position, Unmanaged, layout::LayoutStrip,
@@ -2342,13 +2342,10 @@ fn focus_without_raise_receives_previously_focused_window() {
 
 #[test]
 fn toggle_floating_layer_flips_state() {
-    fn current_layer(world: &mut World) -> FloatingLayer {
-        let mut query = world.query::<&FloatingLayer>();
-        *query
-            .query(world)
-            .iter()
-            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
-            .expect("active workspace has FloatingLayer")
+    fn layer_front(world: &World) -> bool {
+        world
+            .resource::<FocusHistory>()
+            .floating_front(TEST_WORKSPACE_ID)
     }
 
     let commands = vec![
@@ -2367,27 +2364,23 @@ fn toggle_floating_layer_flips_state() {
         .with_config(Config::default())
         .with_windows(3)
         .on_iteration(0, |world, _state| {
-            assert!(current_layer(world).front, "floats start in front");
+            assert!(layer_front(world), "floats start in front");
         })
         .on_iteration(1, |world, _state| {
-            assert!(!current_layer(world).front);
+            assert!(!layer_front(world));
         })
         .on_iteration(2, |world, _state| {
-            assert!(current_layer(world).front);
+            assert!(layer_front(world));
         })
         .run(commands);
 }
 
 #[test]
 fn toggle_floating_layer_focuses_and_raises_target_tier() {
-    fn layer_front(world: &mut World) -> bool {
-        let mut query = world.query::<&FloatingLayer>();
-        query
-            .query(world)
-            .iter()
-            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
-            .expect("active workspace has FloatingLayer")
-            .front
+    fn layer_front(world: &World) -> bool {
+        world
+            .resource::<FocusHistory>()
+            .floating_front(TEST_WORKSPACE_ID)
     }
 
     let config = Config::try_from(
@@ -2495,14 +2488,10 @@ fn ffm_hover_vs_click_on_buried_float_layer_state() {
     use crate::platform::Modifiers;
     use objc2_core_foundation::CGPoint;
 
-    fn layer_front(world: &mut World) -> bool {
-        let mut query = world.query::<&FloatingLayer>();
-        query
-            .query(world)
-            .iter()
-            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
-            .expect("active workspace has FloatingLayer")
-            .front
+    fn layer_front(world: &World) -> bool {
+        world
+            .resource::<FocusHistory>()
+            .floating_front(TEST_WORKSPACE_ID)
     }
 
     let config = Config::try_from(
@@ -2596,14 +2585,10 @@ floating = true
 
 #[test]
 fn raise_floating_and_focus_unmanaged_promote_buried_floating_layer() {
-    fn layer_front(world: &mut World) -> bool {
-        let mut query = world.query::<&FloatingLayer>();
-        query
-            .query(world)
-            .iter()
-            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
-            .expect("active workspace has FloatingLayer")
-            .front
+    fn layer_front(world: &World) -> bool {
+        world
+            .resource::<FocusHistory>()
+            .floating_front(TEST_WORKSPACE_ID)
     }
 
     let config = Config::try_from(
@@ -7524,7 +7509,7 @@ fn modifier_scroll_and_swipe_move_strip_in_the_same_direction() {
             let config: Config = (
                 MainOptions {
                     swipe_gesture_fingers: Some(3),
-                    swipe_gesture_direction: Some(direction.clone()),
+                    swipe_gesture_direction: Some(direction),
                     continuous_swipe: Some(true),
                     auto_center: Some(false),
                     ..Default::default()

@@ -28,7 +28,6 @@ use bevy::ecs::schedule::common_conditions::on_message;
 
 use crate::events::{Event, InputEvent};
 use crate::manager::{Window, WindowManager};
-use crate::platform::Modifiers;
 use crate::util::round_px;
 
 pub struct ScrollEventsPlugin;
@@ -311,7 +310,7 @@ fn paging_gesture(
     let current_config = config.swipe_paging_config();
     if state.config.as_ref() != Some(&current_config) {
         state.reset();
-        state.config = Some(current_config.clone());
+        state.config = Some(current_config);
     }
     if !current_config.0 {
         return;
@@ -353,7 +352,7 @@ fn paging_gesture(
                     continue;
                 }
                 commands.entity(*active_workspace).try_remove::<Scrolling>();
-                state.earn_steps(current_config.3, current_config.2.clone());
+                state.earn_steps(current_config.3, current_config.2);
             }
             Event::Swipe { .. } => state.reset(),
             _ => {}
@@ -546,7 +545,7 @@ pub(super) fn swiping_timeout(
                 if let Some(point) = window_manager.cursor_position() {
                     commands.trigger(SendMessageTrigger(Event::MouseMoved {
                         point,
-                        modifiers: Modifiers::empty(),
+                        modifiers: window_manager.current_modifiers(),
                     }));
                 }
             }

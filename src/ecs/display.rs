@@ -1121,27 +1121,6 @@ fn reparent_existing_workspaces(
     }
 }
 
-/// Tracks whether floating windows on a workspace sit above or behind tiled
-/// ones in the OS z-order. Default is `Front` (floats above tiles).
-#[derive(Clone, Component, Copy)]
-pub struct FloatingLayer {
-    pub workspace_id: WorkspaceId,
-    pub front: bool,
-}
-
-impl FloatingLayer {
-    pub fn new(workspace_id: WorkspaceId) -> Self {
-        Self {
-            workspace_id,
-            front: true,
-        }
-    }
-
-    pub fn flip(&mut self) {
-        self.front = !self.front;
-    }
-}
-
 fn read_display_properties_trigger(
     trigger: On<ReadDisplayProperties>,
     mut displays: Query<(&mut Display, Entity)>,

@@ -297,9 +297,9 @@ pub enum Operation {
     RaiseFloating,
     /// Alt-tab between the floating and tiled tiers of the active workspace.
     /// Switches to the opposite tier of the currently focused window when both
-    /// tiers exist (falling back to flipping `FloatingLayer` when one tier is
-    /// empty), raises the other windows in the new top tier, and focuses the
-    /// tier's last-focused window.
+    /// tiers exist (falling back to flipping the workspace's remembered
+    /// floating-layer order when one tier is empty), raises the other windows
+    /// in the new top tier, and focuses the tier's last-focused window.
     ToggleFloatingLayer,
     /// Copies a `[windows]` configuration rule for the focused window to the
     /// clipboard.

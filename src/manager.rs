@@ -203,6 +203,9 @@ pub trait WindowManagerApi: Send + Sync {
     /// or `None` if the position cannot be determined.
     fn cursor_position(&self) -> Option<CGPoint>;
 
+    /// Returns the currently held pointer modifier keys from the HID session state.
+    fn current_modifiers(&self) -> crate::platform::Modifiers;
+
     fn dim_windows(&self, windows: &[WinID], level: f32);
 
     fn windows_on_screen(&self) -> Option<Vec<WinID>>;
@@ -528,6 +531,10 @@ impl WindowManagerApi for WindowManagerOS {
             .to_result(function_name!())
             .ok()?;
         Some(cursor)
+    }
+
+    fn current_modifiers(&self) -> crate::platform::Modifiers {
+        crate::platform::input::current_pointer_modifiers()
     }
 
     fn setup_config_watcher(&self, path: &Path) -> Result<Box<dyn Watcher>> {

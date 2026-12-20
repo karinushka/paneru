@@ -27,7 +27,6 @@ use super::{
 };
 use crate::commands::visible_floating_entities;
 use crate::config::Config;
-use crate::ecs::display::FloatingLayer;
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip};
 use crate::ecs::params::{ActiveDisplay, GlobalState, Windows};
 use crate::ecs::scroll::{PageGestureState, PageInFlight};
@@ -59,10 +58,22 @@ type MouseFocusStrips<'w, 's> = Query<
     ),
 >;
 
-#[derive(Default)]
 pub struct TierMemory {
     pub last_managed: Option<Entity>,
     pub last_floating: Option<Entity>,
+    /// Whether floating windows on this workspace sit above tiled ones in OS
+    /// z-order. Defaults to `true` (floats above tiles).
+    pub floating_front: bool,
+}
+
+impl Default for TierMemory {
+    fn default() -> Self {
+        Self {
+            last_managed: None,
+            last_floating: None,
+            floating_front: true,
+        }
+    }
 }
 
 /// Keyed by `WorkspaceId` so toggling on one Space can't reach a window last
@@ -107,6 +118,25 @@ impl FocusHistory {
         self.by_workspace
             .get(&workspace)
             .and_then(|t| t.last_floating)
+    }
+
+    pub fn floating_front(&self, workspace: WorkspaceId) -> bool {
+        self.by_workspace
+            .get(&workspace)
+            .is_none_or(|t| t.floating_front)
+    }
+
+    pub fn set_floating_front(&mut self, workspace: WorkspaceId, front: bool) {
+        self.by_workspace
+            .entry(workspace)
+            .or_default()
+            .floating_front = front;
+    }
+
+    pub fn toggle_floating_front(&mut self, workspace: WorkspaceId, desired: Option<bool>) -> bool {
+        let slot = self.by_workspace.entry(workspace).or_default();
+        slot.floating_front = desired.unwrap_or(!slot.floating_front);
+        slot.floating_front
     }
 
     /// The window in `column` that had focus most recently, or its top window
@@ -325,7 +355,7 @@ pub(super) struct FocusWindow {
     pub raise: bool,
 }
 
-/// Marks a workspace's [`FloatingLayer`] as in front after a floating window is
+/// Marks a workspace's floating layer as in front after a floating window is
 /// deliberately raised (click, Cmd-Tab, `focus unmanaged`, `raise floating`).
 #[derive(BevyEvent)]
 pub(crate) struct PromoteFloatingLayer(pub(crate) Option<WorkspaceId>);
@@ -850,18 +880,10 @@ fn handle_tab_indicator_click(
         let Some((_, entity)) = windows.find(*window_id) else {
             continue;
         };
-        for marker in &stale_markers {
-            if let Ok(mut entity_commands) = commands.get_entity(marker) {
-                entity_commands.try_despawn();
-            }
-        }
-        if windows
+        let focused_changed = windows
             .focused()
-            .is_none_or(|(_, focused)| focused != entity)
-        {
-            let grace = Timeout::new(super::mouse::CLICK_FOCUS_GRACE, None, &mut commands);
-            commands.spawn((ClickFocusMarker(entity), grace));
-        }
+            .is_none_or(|(_, focused)| focused != entity);
+        super::mouse::replace_click_markers(&stale_markers, entity, focused_changed, &mut commands);
         commands.focus_entity(entity, true);
     }
 }
@@ -899,27 +921,18 @@ fn focus_window_trigger(
 
 fn promote_floating_layer(
     trigger: On<PromoteFloatingLayer>,
-    mut floating_layers: Query<&mut FloatingLayer>,
-    active_strip: Query<(&LayoutStrip, &ChildOf), With<ActiveWorkspaceMarker>>,
-    mut commands: Commands,
+    mut focus_history: ResMut<FocusHistory>,
+    active_strip: Query<&LayoutStrip, With<ActiveWorkspaceMarker>>,
 ) {
-    let active = active_strip.single().ok();
     let Some(workspace_id) = trigger
         .event()
         .0
-        .or_else(|| active.map(|(strip, _)| strip.id()))
+        .or_else(|| active_strip.single().ok().map(LayoutStrip::id))
     else {
         return;
     };
-    if let Some(mut layer) = floating_layers
-        .iter_mut()
-        .find(|layer| layer.workspace_id == workspace_id)
-    {
-        if !layer.front {
-            layer.front = true;
-        }
-    } else if let Some((_, child)) = active {
-        commands.spawn((FloatingLayer::new(workspace_id), ChildOf(child.parent())));
+    if !focus_history.floating_front(workspace_id) {
+        focus_history.set_floating_front(workspace_id, true);
     }
 }
 
@@ -940,7 +953,7 @@ fn raise_window_trigger(
     windows: Windows,
     active_strip: ActiveStripPlacement,
     displays: DisplayViewports,
-    floating_layers: Query<&FloatingLayer>,
+    focus_history: Res<FocusHistory>,
     window_manager: Res<WindowManager>,
     config: Res<Config>,
 ) {
@@ -980,11 +993,7 @@ fn raise_window_trigger(
             // tiles, still under the focused window, unless the workspace has
             // sent them behind on purpose.
             let workspace_id = strip.id();
-            let floats_in_front = floating_layers
-                .iter()
-                .find(|layer| layer.workspace_id == workspace_id)
-                .is_none_or(|layer| layer.front);
-            if floats_in_front {
+            if focus_history.floating_front(workspace_id) {
                 visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
                     .into_iter()
                     .filter(|&float| float != entity && !strip.contains(float))
@@ -1546,6 +1555,27 @@ mod tests {
         assert_eq!(
             changed_after, 0,
             "matching AX size must not mark Bounds as Changed"
+        );
+    }
+
+    #[test]
+    fn focus_history_floating_front_defaults_toggles_and_clears_on_forget_workspace() {
+        let mut history = FocusHistory::default();
+        let ws: WorkspaceId = 7;
+
+        assert!(history.floating_front(ws), "floats default to front");
+        assert!(!history.toggle_floating_front(ws, None));
+        assert!(!history.floating_front(ws));
+
+        history.set_floating_front(ws, true);
+        assert!(history.floating_front(ws));
+        assert!(!history.toggle_floating_front(ws, Some(false)));
+        assert!(!history.floating_front(ws));
+
+        history.forget_workspace(ws);
+        assert!(
+            history.floating_front(ws),
+            "destroyed workspace must not retain stale floating-layer state"
         );
     }
 }

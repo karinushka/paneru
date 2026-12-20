@@ -750,8 +750,8 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
         scroll: _,
     } = SwipeOptions::default();
     let swipe = lua.create_table()?;
-    swipe.set("sensitivity", config.swipe_sensitivity())?;
-    swipe.set("deceleration", config.swipe_deceleration())?;
+    swipe.set("sensitivity", config.raw_swipe_sensitivity())?;
+    swipe.set("deceleration", config.raw_swipe_deceleration())?;
     swipe.set("continuous", config.continuous_swipe())?;
 
     let GestureOptions {
@@ -992,6 +992,10 @@ mod tests {
         let root = config_to_lua_table(&lua, &config).expect("config_to_lua_table should succeed");
 
         let options_table: Table = root.get("options").unwrap();
+        assert_eq!(
+            options_table.get::<String>("ffm_disable_modifier").unwrap(),
+            "fn"
+        );
         for field in struct_field_names::<MainOptions>() {
             if LEGACY_MAIN_OPTION_KEYS.contains(&field.as_str()) {
                 continue;
@@ -1009,6 +1013,14 @@ mod tests {
 
         let swipe_table: Table = root.get("swipe").unwrap();
         assert_all_fields_present::<SwipeOptions>(&swipe_table, "paneru.config.swipe");
+        assert!(
+            (swipe_table.get::<f64>("sensitivity").unwrap() - 0.35).abs() < f64::EPSILON,
+            "paneru.config.swipe.sensitivity must expose uncalibrated user value"
+        );
+        assert!(
+            (swipe_table.get::<f64>("deceleration").unwrap() - 4.0).abs() < f64::EPSILON,
+            "paneru.config.swipe.deceleration must expose uncalibrated user value"
+        );
 
         let gesture_table: Table = swipe_table.get("gesture").unwrap();
         assert_all_fields_present::<GestureOptions>(&gesture_table, "paneru.config.swipe.gesture");

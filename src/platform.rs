@@ -494,20 +494,20 @@ impl PlatformCallbacks {
 }
 
 impl Modifiers {
+    const GROUPS: [Modifiers; 5] = [
+        Modifiers::ALT,
+        Modifiers::SHIFT,
+        Modifiers::CMD,
+        Modifiers::CTRL,
+        Modifiers::FN,
+    ];
+
     /// Returns true if `event` satisfies this binding's modifier requirements.
-    /// For each modifier group (alt, shift, cmd, ctrl):
+    /// For each modifier group (alt, shift, cmd, ctrl, fn):
     ///   - If the binding requires the group, the event must have at least one matching side bit.
     ///   - If the binding does NOT require the group, the event must not have any bits from that group.
     pub fn matches(self, event: Modifiers) -> bool {
-        const GROUPS: [Modifiers; 5] = [
-            Modifiers::ALT,
-            Modifiers::SHIFT,
-            Modifiers::CMD,
-            Modifiers::CTRL,
-            Modifiers::FN,
-        ];
-
-        for group in GROUPS {
+        for group in Self::GROUPS {
             let bind_group = self & group;
             let event_group = event & group;
 
@@ -536,19 +536,11 @@ impl Modifiers {
     /// masks (`alt`, `cmd`, ...) accept either side. An empty `self` never matches.
     #[must_use]
     pub fn is_held_in(self, event: Modifiers) -> bool {
-        const GROUPS: [Modifiers; 5] = [
-            Modifiers::ALT,
-            Modifiers::SHIFT,
-            Modifiers::CMD,
-            Modifiers::CTRL,
-            Modifiers::FN,
-        ];
-
         if self.is_empty() {
             return false;
         }
 
-        for group in GROUPS {
+        for group in Self::GROUPS {
             let required = self & group;
             if !required.is_empty() && (required & event).is_empty() {
                 return false;

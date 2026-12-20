@@ -25,7 +25,6 @@ use super::{
 
 use crate::commands::Command;
 use crate::config::{Config, decorations::BorderRadiusOption};
-use crate::ecs::display::FloatingLayer;
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, StackItem};
 use crate::ecs::params::{FrameActivity, LayoutMotion, Windows};
 use crate::ecs::{
@@ -335,7 +334,6 @@ pub fn gather_displays(window_manager: Res<WindowManager>, mut commands: Command
         for id in workspaces {
             let active = id == active_space;
             commands.spawn_layout_strip(LayoutStrip::new(id, 0), origin.0, entity, active);
-            commands.spawn((FloatingLayer::new(id), ChildOf(entity)));
         }
     }
 }

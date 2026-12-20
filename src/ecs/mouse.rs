@@ -236,6 +236,25 @@ pub(super) const CLICK_FOCUS_GRACE: Duration = Duration::from_secs(1);
 pub(super) type StaleClickMarkers<'w, 's> =
     Query<'w, 's, Entity, Or<(With<MouseHeldMarker>, With<ClickFocusMarker>)>>;
 
+/// Despawns any stale click markers and spawns a fresh [`ClickFocusMarker`]
+/// grace timer when the click targets a different window than the current focus.
+pub(super) fn replace_click_markers(
+    stale_markers: &StaleClickMarkers,
+    entity: Entity,
+    focused_changed: bool,
+    commands: &mut Commands,
+) {
+    for marker in stale_markers {
+        if let Ok(mut entity_commands) = commands.get_entity(marker) {
+            entity_commands.try_despawn();
+        }
+    }
+    if focused_changed {
+        let grace = Timeout::new(CLICK_FOCUS_GRACE, None, commands);
+        commands.spawn((ClickFocusMarker(entity), grace));
+    }
+}
+
 type ClickableWorkspaces<'w, 's> = Query<
     'w,
     's,
@@ -349,21 +368,11 @@ fn mouse_down_trigger(
             }
         }
 
-        // Clean up any stale marker from a previous click.
-        for marker in &stale_markers {
-            if let Ok(mut entity_commands) = ctx.commands.get_entity(marker) {
-                entity_commands.try_despawn();
-            }
-        }
-
         let focused_changed = ctx
             .windows
             .focused()
             .is_none_or(|(_, focused)| focused != entity);
-        if focused_changed {
-            let grace = Timeout::new(CLICK_FOCUS_GRACE, None, &mut ctx.commands);
-            ctx.commands.spawn((ClickFocusMarker(entity), grace));
-        }
+        replace_click_markers(&stale_markers, entity, focused_changed, &mut ctx.commands);
 
         if ctx.config.window_hidden_ratio() < 1.0
             && (focused_changed

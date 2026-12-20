@@ -8,13 +8,14 @@ use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
-    CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 use objc2_foundation::NSSet;
 use scopeguard::ScopeGuard;
 use std::ffi::c_void;
 use std::marker::PhantomPinned;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -248,24 +249,28 @@ fn swipe_movement<I>(
         return None;
     }
 
-    let deltas = touches
-        .iter()
-        .map(|current| {
-            previous_touches
-                .iter()
-                .find(|previous| same_identity(&previous.identity, &current.identity))
-                .map(|previous| {
-                    (
-                        previous.x - current.x,
-                        previous.y - current.y,
-                        current.device_width_points,
-                    )
-                })
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let mut stack_buf = [(0.0_f64, 0.0_f64, 0.0_f64); 16];
+    let mut heap_buf;
+    let deltas: &mut [(f64, f64, f64)] = if touches.len() <= stack_buf.len() {
+        &mut stack_buf[..touches.len()]
+    } else {
+        heap_buf = vec![(0.0, 0.0, 0.0); touches.len()];
+        &mut heap_buf
+    };
 
-    let x_sum: f64 = deltas.iter().map(|(x, _, _)| x).sum();
-    let y_sum: f64 = deltas.iter().map(|(_, y, _)| y).sum();
+    let mut x_sum = 0.0;
+    let mut y_sum = 0.0;
+    for (slot, current) in deltas.iter_mut().zip(touches) {
+        let previous = previous_touches
+            .iter()
+            .find(|previous| same_identity(&previous.identity, &current.identity))?;
+        let dx = previous.x - current.x;
+        let dy = previous.y - current.y;
+        *slot = (dx, dy, current.device_width_points);
+        x_sum += dx;
+        y_sum += dy;
+    }
+
     let horizontal = x_sum.abs() >= y_sum.abs();
     let moved_fingers = deltas
         .iter()
@@ -376,10 +381,6 @@ pub(super) struct InputHandler {
     held_swipes: Vec<Event>,
     /// Whether a configured multi-finger strip/row swipe is active.
     strip_swipe_active: bool,
-    /// Whether `Event::TouchpadUp` was already emitted when a tracked strip
-    /// swipe ended via per-finger lift or finger-count drop, so a trailing
-    /// `NS_EVENT_PHASE_ENDED` does not emit a duplicate release.
-    touchpad_up_sent: bool,
     last_window_scroll: Option<(Instant, Direction)>,
     invalid_device_size_warned: bool,
     // Prevents from being Unpin automatically
@@ -419,7 +420,6 @@ impl InputHandler {
             finger_landed_at: None,
             held_swipes: Vec::new(),
             strip_swipe_active: false,
-            touchpad_up_sent: false,
             last_window_scroll: None,
             invalid_device_size_warned: false,
             _pin: PhantomPinned,
@@ -530,6 +530,7 @@ impl InputHandler {
         CGEvent::tap_enable(&port, true);
         if CGEvent::tap_is_enabled(&port) {
             warn!("event tap was disabled, re-enabled it");
+            self.reset_transient_state();
             TapHealth::Reenabled
         } else {
             self.rebuild_tap()
@@ -537,6 +538,7 @@ impl InputHandler {
     }
 
     fn rebuild_tap(&mut self) -> TapHealth {
+        self.reset_transient_state();
         self.uninstall_tap();
         match self.install_tap() {
             Ok(()) => {
@@ -547,6 +549,26 @@ impl InputHandler {
                 error!("unable to rebuild event tap: {err}");
                 TapHealth::Failed
             }
+        }
+    }
+
+    /// Clears transient drag/gesture tracking after the event tap is disabled
+    /// or rebuilt so missed up/lift events cannot wedge swipes, overview
+    /// scrubbing, or drag-cancel state.
+    fn reset_transient_state(&mut self) {
+        self.left_button = LeftButton::Up;
+        self.finger_landed_at = None;
+        self.overview_scroll_live = false;
+        self.suppressing_momentum = false;
+        self.last_swipe_time = None;
+        self.end_strip_swipe(false);
+        if self.overview_tracking {
+            if !self.overview_released
+                && let Some(events) = &self.events
+            {
+                _ = events.send(Event::OverviewSwipeEnd);
+            }
+            self.clear_overview_tracking();
         }
     }
 
@@ -601,24 +623,46 @@ impl InputHandler {
             CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
         ) {
             warn!("Tap Disabled, re-enabling");
+            self.reset_transient_state();
             if let Some(port) = &self.tap_port {
                 CGEvent::tap_enable(port, true);
             }
             return false;
         }
 
-        let Some(events) = &self.events else {
+        if self.events.is_none() {
             return false;
-        };
+        }
+
+        // Scroll wheel and trackpad gesture events never affect drag-cancel
+        // tracking and either read modifiers lazily or don't use them at all.
+        if event_type == CGEventType::ScrollWheel {
+            return self.handle_scroll_wheel(event);
+        }
+        if !matches!(
+            event_type,
+            CGEventType::LeftMouseDown
+                | CGEventType::RightMouseDown
+                | CGEventType::LeftMouseUp
+                | CGEventType::RightMouseUp
+                | CGEventType::LeftMouseDragged
+                | CGEventType::RightMouseDragged
+                | CGEventType::MouseMoved
+                | CGEventType::KeyDown
+        ) {
+            return self.handle_swipe(event);
+        }
 
         let flags = CGEvent::flags(Some(event));
-        let modifiers = modifiers_for_event(event_type, flags);
-
-        let keycode = if event_type == CGEventType::KeyDown {
-            CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode)
+        let (keycode, modifiers) = if event_type == CGEventType::KeyDown {
+            (
+                CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode),
+                get_modifiers(flags),
+            )
         } else {
-            0
+            (0, get_pointer_modifiers(flags))
         };
+
         let dragging = self.dragging.load(Ordering::Relaxed)
             && !crate::overview::OVERVIEW_OPEN.load(Ordering::Relaxed);
         match drag_input(
@@ -632,7 +676,9 @@ impl InputHandler {
             DragInput::Swallow => return true,
             DragInput::Cancel => {
                 info!("drag called off by Escape");
-                if let Err(err) = events.send(Event::CancelDrag) {
+                if let Some(events) = &self.events
+                    && let Err(err) = events.send(Event::CancelDrag)
+                {
                     error!("error sending event: {err}");
                 }
                 return true;
@@ -653,56 +699,46 @@ impl InputHandler {
             }
         }
 
-        let result = match event_type {
-            CGEventType::LeftMouseDown | CGEventType::RightMouseDown => {
-                let point = CGEvent::location(Some(event));
-                events.send(Event::MouseDown {
-                    point,
-                    modifiers,
-                    button: mouse_button(event_type),
-                })
-            }
-            CGEventType::LeftMouseUp | CGEventType::RightMouseUp => {
-                let point = CGEvent::location(Some(event));
-                events.send(Event::MouseUp {
-                    point,
-                    modifiers,
-                    button: mouse_button(event_type),
-                })
-            }
-            CGEventType::LeftMouseDragged | CGEventType::RightMouseDragged => {
-                let point = CGEvent::location(Some(event));
-                events.send(Event::MouseDragged {
-                    point,
-                    modifiers,
-                    button: mouse_button(event_type),
-                })
-            }
-            CGEventType::MouseMoved => {
-                let point = CGEvent::location(Some(event));
-                events.send(Event::MouseMoved { point, modifiers })
-            }
-            CGEventType::KeyDown => {
-                // handle_keypress can intercept the event, so it may return true.
-                return self.handle_keypress(keycode, flags);
-            }
-            CGEventType::ScrollWheel => {
-                return self.handle_scroll_wheel(event);
-            }
-            // Returns directly: handle_swipe returns bool (intercept flag)
-            // rather than Result like the other arms.
-            _ => {
-                return self.handle_swipe(event);
-            }
+        if event_type == CGEventType::KeyDown {
+            // handle_keypress can intercept the event, so it may return true.
+            return self.handle_keypress(keycode, modifiers);
+        }
+
+        self.send_mouse_event(event_type, event, modifiers);
+        // Do not intercept mouse events; let them fall through.
+        false
+    }
+
+    fn send_mouse_event(&mut self, event_type: CGEventType, event: &CGEvent, modifiers: Modifiers) {
+        let Some(events) = &self.events else {
+            return;
         };
-        if let Err(err) = result {
+        let point = CGEvent::location(Some(event));
+        let event = match event_type {
+            CGEventType::LeftMouseDown | CGEventType::RightMouseDown => Event::MouseDown {
+                point,
+                modifiers,
+                button: mouse_button(event_type),
+            },
+            CGEventType::LeftMouseUp | CGEventType::RightMouseUp => Event::MouseUp {
+                point,
+                modifiers,
+                button: mouse_button(event_type),
+            },
+            CGEventType::LeftMouseDragged | CGEventType::RightMouseDragged => Event::MouseDragged {
+                point,
+                modifiers,
+                button: mouse_button(event_type),
+            },
+            CGEventType::MouseMoved => Event::MouseMoved { point, modifiers },
+            _ => unreachable!("handled above"),
+        };
+        if let Err(err) = events.send(event) {
             error!("error sending event: {err}");
             // The socket is dead, so no use trying to send to it.
             // Trigger cleanup destructor, unregistering the handler.
             self.events = None;
         }
-        // Do not intercept this event, let it fall through.
-        false
     }
 
     /// Use the configured modifier to scroll the strip or select an adjacent window.
@@ -764,7 +800,7 @@ impl InputHandler {
         }
 
         let flags = CGEvent::flags(Some(event));
-        let modifiers = get_scroll_modifiers(flags);
+        let modifiers = get_pointer_modifiers(flags);
 
         let target_modifier = self.config.swipe_scroll_modifier();
         let vertical_mod = self.config.swipe_scroll_vertical_modifier();
@@ -876,17 +912,18 @@ impl InputHandler {
     }
 
     /// A gesture sample while the touch sequence belongs to the overview.
-    /// Returns whether to intercept the event, or `None` when a new touch
-    /// sequence began and the event should be handled as usual.
+    /// Returns `ControlFlow::Break(intercept)` when the overview claims the
+    /// event, or `ControlFlow::Continue(fingers)` when a new touch sequence
+    /// began and the caller should handle `fingers` as usual.
     fn overview_sample(
         &mut self,
-        fingers: &[Touch<Retained<AnyObject>>],
+        fingers: Vec<Touch<Retained<AnyObject>>>,
         overview_fingers: Option<usize>,
         timestamp: f64,
-    ) -> Option<bool> {
+    ) -> ControlFlow<bool, Vec<Touch<Retained<AnyObject>>>> {
         if fingers.is_empty() {
             // AppKit interleaves empty touch sets; they don't mean a lift.
-            return Some(true);
+            return ControlFlow::Break(true);
         }
         // Every finger lifted: end the scrub if still active and release
         // tracking immediately so subsequent mouse-wheel / 2-finger scrolling
@@ -898,16 +935,16 @@ impl InputHandler {
                 _ = events.send(Event::OverviewSwipeEnd);
             }
             self.clear_overview_tracking();
-            return Some(true);
+            return ControlFlow::Break(true);
         }
         if self.overview_released {
             // Swallowed while any finger of the overview's sequence is down.
             // Only fingers that are all new start a new sequence.
-            if !shares_finger(fingers, &self.overview_touches, same_touch_identity) {
+            if !shares_finger(&fingers, &self.overview_touches, same_touch_identity) {
                 self.clear_overview_tracking();
-                return None;
+                return ControlFlow::Continue(fingers);
             }
-            return Some(true);
+            return ControlFlow::Break(true);
         }
         // Any finger ended, or count changed: end the scrub immediately while
         // still claiming remaining fingers of this sequence until they lift.
@@ -918,14 +955,14 @@ impl InputHandler {
             if let Some(events) = &self.events {
                 _ = events.send(Event::OverviewSwipeEnd);
             }
-            return Some(true);
+            return ControlFlow::Break(true);
         }
-        let movement = swipe_movement(&self.previous_touches, fingers, same_touch_identity);
+        let movement = swipe_movement(&self.previous_touches, &fingers, same_touch_identity);
         let elapsed_secs = self
             .last_swipe_sample_timestamp
             .replace(timestamp)
             .map_or(0.0, |previous| (timestamp - previous).max(0.0));
-        self.previous_touches = fingers.to_vec();
+        self.previous_touches = fingers;
         // Only the vertical component drives the overview. Touch positions
         // are Y-up and the delta is previous - current, so up is negative.
         if let (Some(SwipeMovement::Vertical(delta)), Some(events)) = (movement, &self.events) {
@@ -934,7 +971,7 @@ impl InputHandler {
                 elapsed_secs,
             });
         }
-        Some(true)
+        ControlFlow::Break(true)
     }
 
     /// Ends an active multi-finger strip/row swipe and emits `Event::TouchpadUp`
@@ -951,7 +988,6 @@ impl InputHandler {
         }
         if self.strip_swipe_active {
             self.strip_swipe_active = false;
-            self.touchpad_up_sent = true;
             if let Some(events) = &self.events {
                 _ = events.send(Event::TouchpadUp);
             }
@@ -959,27 +995,18 @@ impl InputHandler {
     }
 
     fn handle_swipe_phase_ended(&mut self) {
-        self.previous_touches.clear();
-        self.invalid_device_size_warned = false;
-        self.last_swipe_sample_timestamp = None;
-        // A quick flick shorter than the grace still counts.
-        if !self.overview_tracking {
-            self.flush_held_swipes();
-        }
-        let emit_touchpad_up = !std::mem::take(&mut self.touchpad_up_sent);
-        self.strip_swipe_active = false;
-        if let Some(events) = &self.events {
-            if emit_touchpad_up {
-                _ = events.send(Event::TouchpadUp);
-            }
-            // macOS also ends the gesture when the finger count
-            // changes (one finger lifts), with the rest still down.
-            // So this ends the overview's scrub but keeps claiming
-            // the sequence: only a finger landing again (see
-            // `overview_sample`) starts a new one, otherwise the
-            // remaining fingers would drive the strip gestures.
-            if self.overview_tracking && !self.overview_released {
-                self.overview_released = true;
+        // A quick flick shorter than the grace still counts when not owned by
+        // the overview; `end_strip_swipe` only emits `TouchpadUp` when a strip
+        // swipe was actually active.
+        self.end_strip_swipe(!self.overview_tracking);
+        // macOS also ends the gesture when the finger count changes (one finger
+        // lifts), with the rest still down. End the overview's scrub but keep
+        // claiming the sequence: only a finger landing again (see
+        // `overview_sample`) starts a new one, otherwise the remaining fingers
+        // would drive the strip gestures.
+        if self.overview_tracking && !self.overview_released {
+            self.overview_released = true;
+            if let Some(events) = &self.events {
                 _ = events.send(Event::OverviewSwipeEnd);
             }
         }
@@ -989,16 +1016,20 @@ impl InputHandler {
         &mut self,
         configured_fingers: Option<usize>,
         overview_fingers: Option<usize>,
-        fingers: Vec<Touch<Retained<AnyObject>>>,
+        mut fingers: Vec<Touch<Retained<AnyObject>>>,
         timestamp: f64,
     ) -> bool {
-        if self.overview_tracking
-            && let Some(intercept) = self.overview_sample(&fingers, overview_fingers, timestamp)
-        {
-            if intercept && !fingers.is_empty() {
-                self.last_swipe_time = Some(Instant::now());
+        if self.overview_tracking {
+            let has_fingers = !fingers.is_empty();
+            match self.overview_sample(fingers, overview_fingers, timestamp) {
+                ControlFlow::Break(intercept) => {
+                    if intercept && has_fingers {
+                        self.last_swipe_time = Some(Instant::now());
+                    }
+                    return intercept;
+                }
+                ControlFlow::Continue(rest) => fingers = rest,
             }
-            return intercept;
         }
         let overview =
             overview_fingers == Some(fingers.len()) && !fingers.iter().any(|finger| finger.ended);
@@ -1032,10 +1063,6 @@ impl InputHandler {
             }
             if should_reset_swipe_samples(fingers.len(), self.previous_touches.len()) {
                 self.end_strip_swipe(true);
-            } else if fingers.iter().any(|finger| finger.began) {
-                // A fresh touch sequence (e.g. a 2-finger scroll) began after a
-                // previous 3-finger swipe whose macOS phase-ended never arrived.
-                self.touchpad_up_sent = false;
             }
             return false;
         }
@@ -1052,7 +1079,6 @@ impl InputHandler {
             self.end_strip_swipe(true);
             return true;
         }
-        self.touchpad_up_sent = false;
         if fingers.iter().any(|finger| finger.began) {
             self.finger_landed_at = Some(timestamp);
             self.invalid_device_size_warned = false;
@@ -1163,23 +1189,21 @@ impl InputHandler {
         }
     }
 
-    /// Handles key press events. It determines the modifier mask and attempts to find a matching keybinding in the configuration.
+    /// Handles key press events. It checks active modifiers and attempts to find a matching keybinding in the configuration.
     /// If a binding is found, it sends a `Command` event and intercepts the key press.
     ///
     /// # Arguments
     ///
     /// * `keycode` - The key code of the pressed key.
-    /// * `eventflags` - The `CGEventFlags` representing active modifiers.
+    /// * `mask` - The active keybinding `Modifiers`.
     ///
     /// # Returns
     ///
     /// `true` if the key press was handled and should be intercepted, `false` otherwise.
-    fn handle_keypress(&self, keycode: i64, eventflags: CGEventFlags) -> bool {
+    fn handle_keypress(&self, keycode: i64, mask: Modifiers) -> bool {
         let Some(events) = &self.events else {
             return false;
         };
-
-        let mask = get_modifiers(eventflags);
 
         // On a native fullscreen space, keybindings are still intercepted so
         // that paneru can actively switch back to the previous workspace.
@@ -1239,9 +1263,11 @@ fn should_intercept_empty_gesture(actual_fingers: usize, previous_fingers: usize
     actual_fingers == 0 && previous_fingers > 0
 }
 
-// Remote mouse tools can send group flags without left or right flags.
-// Use the group only when the event does not specify a side.
-fn get_scroll_modifiers(eventflags: CGEventFlags) -> Modifiers {
+// Pointer and scroll events can carry non-modifier flags (such as
+// MaskNonCoalesced or CapsLock), remote mouse tools may send group flags
+// without left or right bits, and pointer/scroll events never suffer from the
+// KeyDown arrow-key MaskSecondaryFn quirk.
+pub(crate) fn get_pointer_modifiers(eventflags: CGEventFlags) -> Modifiers {
     const GROUP_FLAGS: [(Modifiers, u64); 4] = [
         (Modifiers::ALT, CGEventFlags::MaskAlternate.0),
         (Modifiers::SHIFT, CGEventFlags::MaskShift.0),
@@ -1249,34 +1275,27 @@ fn get_scroll_modifiers(eventflags: CGEventFlags) -> Modifiers {
         (Modifiers::CTRL, CGEventFlags::MaskControl.0),
     ];
 
-    GROUP_FLAGS
-        .iter()
-        .fold(get_modifiers(eventflags), |modifiers, (group, flag)| {
-            if !modifiers.intersects(*group) && eventflags.0 & flag != 0 {
-                modifiers | *group
-            } else {
-                modifiers
-            }
-        })
-}
-
-// Mouse events carry non-modifier flags (such as MaskNonCoalesced) and never
-// suffer from the KeyDown arrow-key MaskSecondaryFn quirk, so check
-// MaskSecondaryFn as a bitmask on top of the group-aware scroll modifiers.
-fn get_mouse_modifiers(eventflags: CGEventFlags) -> Modifiers {
-    let mut modifiers = get_scroll_modifiers(eventflags);
+    let mut modifiers =
+        GROUP_FLAGS
+            .iter()
+            .fold(get_modifiers(eventflags), |modifiers, (group, flag)| {
+                if !modifiers.intersects(*group) && eventflags.0 & flag != 0 {
+                    modifiers | *group
+                } else {
+                    modifiers
+                }
+            });
     if eventflags.0 & CGEventFlags::MaskSecondaryFn.0 != 0 {
         modifiers |= Modifiers::FN;
     }
     modifiers
 }
 
-fn modifiers_for_event(event_type: CGEventType, flags: CGEventFlags) -> Modifiers {
-    if event_type == CGEventType::KeyDown {
-        get_modifiers(flags)
-    } else {
-        get_mouse_modifiers(flags)
-    }
+/// Returns the currently held pointer modifier keys from the combined HID session state.
+pub(crate) fn current_pointer_modifiers() -> Modifiers {
+    get_pointer_modifiers(CGEventSource::flags_state(
+        CGEventSourceStateID::CombinedSessionState,
+    ))
 }
 
 fn get_modifiers(eventflags: CGEventFlags) -> Modifiers {
@@ -1951,7 +1970,7 @@ mod tests {
     #[test]
     fn shared_mouse_alt_scroll_matches_generic_binding() {
         // Deskflow uses the group flag for scroll events from Windows Alt.
-        let modifiers = get_scroll_modifiers(CGEventFlags(0x2008_0000));
+        let modifiers = get_pointer_modifiers(CGEventFlags(0x2008_0000));
         assert!(Modifiers::ALT.matches(modifiers));
         // The event does not identify a side. Do not select one.
         assert!(!Modifiers::LALT.matches(modifiers));
@@ -1960,14 +1979,14 @@ mod tests {
 
     #[test]
     fn shared_mouse_extra_modifier_does_not_trigger_alt_scroll() {
-        let modifiers = get_scroll_modifiers(CGEventFlags(0x200c_0000));
+        let modifiers = get_pointer_modifiers(CGEventFlags(0x200c_0000));
         assert!(!Modifiers::ALT.matches(modifiers));
         assert!((Modifiers::ALT | Modifiers::CTRL).matches(modifiers));
     }
 
     #[test]
     fn physical_scroll_keeps_the_reported_modifier_side() {
-        let modifiers = get_scroll_modifiers(CGEventFlags(0x0008_0000 | NX_DEVICERALTKEYMASK));
+        let modifiers = get_pointer_modifiers(CGEventFlags(0x0008_0000 | NX_DEVICERALTKEYMASK));
         assert!(Modifiers::ALT.matches(modifiers));
         assert!(Modifiers::RALT.matches(modifiers));
         assert!(!Modifiers::LALT.matches(modifiers));
@@ -1975,7 +1994,7 @@ mod tests {
 
     #[test]
     fn ordinary_scroll_does_not_trigger_alt_scroll() {
-        assert!(!Modifiers::ALT.matches(get_scroll_modifiers(CGEventFlags(0x2000_0000))));
+        assert!(!Modifiers::ALT.matches(get_pointer_modifiers(CGEventFlags(0x2000_0000))));
     }
 
     #[test]
@@ -1985,7 +2004,7 @@ mod tests {
             (Modifiers::CTRL, 0x0004_0000),
             (Modifiers::CMD, 0x0010_0000),
         ] {
-            assert!(group.matches(get_scroll_modifiers(CGEventFlags(flag))));
+            assert!(group.matches(get_pointer_modifiers(CGEventFlags(flag))));
         }
     }
 
@@ -1999,21 +2018,22 @@ mod tests {
     }
 
     #[test]
-    fn mouse_modifiers_detect_fn_with_non_coalesced_and_other_modifiers() {
+    fn pointer_modifiers_detect_fn_with_non_coalesced_caps_lock_and_other_modifiers() {
         let non_coalesced = CGEventFlags::MaskNonCoalesced.0;
+        let caps_lock = CGEventFlags::MaskAlphaShift.0;
         let fn_flag = CGEventFlags::MaskSecondaryFn.0;
 
         assert_eq!(
-            get_mouse_modifiers(CGEventFlags(fn_flag | non_coalesced)),
+            get_pointer_modifiers(CGEventFlags(fn_flag | non_coalesced | caps_lock)),
             Modifiers::FN
         );
         assert_eq!(
-            get_mouse_modifiers(CGEventFlags(fn_flag | NX_DEVICELALTKEYMASK | non_coalesced)),
+            get_pointer_modifiers(CGEventFlags(fn_flag | NX_DEVICELALTKEYMASK | non_coalesced)),
             Modifiers::FN | Modifiers::LALT
         );
         // Remote mouse tools may send group flags alongside fn without left/right bits.
         assert_eq!(
-            get_mouse_modifiers(CGEventFlags(
+            get_pointer_modifiers(CGEventFlags(
                 fn_flag | CGEventFlags::MaskAlternate.0 | non_coalesced
             )),
             Modifiers::FN | Modifiers::ALT
@@ -2254,8 +2274,8 @@ mod tests {
         // When closed, bare Escape (53) and Return (36) pass through untouched.
         crate::overview::OVERVIEW_OPEN.store(false, Ordering::Relaxed);
         crate::overview::OVERVIEW_ACCEPTS_KEYS.store(false, Ordering::Relaxed);
-        assert!(!handler.handle_keypress(53, CGEventFlags(0)));
-        assert!(!handler.handle_keypress(36, CGEventFlags(0)));
+        assert!(!handler.handle_keypress(53, Modifiers::empty()));
+        assert!(!handler.handle_keypress(36, Modifiers::empty()));
         assert!(receiver.try_recv().is_err());
 
         // While open (including after `cmd - h` / `cmd - l` moves key-window focus
@@ -2264,8 +2284,8 @@ mod tests {
         crate::overview::OVERVIEW_OPEN.store(true, Ordering::Relaxed);
         crate::overview::OVERVIEW_ACCEPTS_KEYS.store(true, Ordering::Relaxed);
 
-        // `cmd - h` (keycode 4, LCMD = 0x08) dispatches Focus(West).
-        assert!(handler.handle_keypress(4, CGEventFlags(0x0000_0008)));
+        // `cmd - h` (keycode 4, LCMD) dispatches Focus(West).
+        assert!(handler.handle_keypress(4, Modifiers::LCMD));
         assert!(matches!(
             receiver.try_recv(),
             Ok(Event::Command {
@@ -2274,28 +2294,28 @@ mod tests {
         ));
 
         // Bare Escape -> OverviewDismiss, bare Return / keypad Enter -> OverviewAccept.
-        assert!(handler.handle_keypress(53, CGEventFlags(0)));
+        assert!(handler.handle_keypress(53, Modifiers::empty()));
         assert!(matches!(receiver.try_recv(), Ok(Event::OverviewDismiss)));
 
-        assert!(handler.handle_keypress(36, CGEventFlags(0)));
+        assert!(handler.handle_keypress(36, Modifiers::empty()));
         assert!(matches!(receiver.try_recv(), Ok(Event::OverviewAccept)));
 
-        assert!(handler.handle_keypress(0x4C, CGEventFlags(0)));
+        assert!(handler.handle_keypress(0x4C, Modifiers::empty()));
         assert!(matches!(receiver.try_recv(), Ok(Event::OverviewAccept)));
 
         // Modified Escape / Return / keypad Enter (e.g. Cmd+Escape) must NOT trigger dismiss/accept.
-        assert!(!handler.handle_keypress(53, CGEventFlags(0x0000_0008)));
-        assert!(!handler.handle_keypress(36, CGEventFlags(0x0000_0008)));
-        assert!(!handler.handle_keypress(0x4C, CGEventFlags(0x0000_0008)));
+        assert!(!handler.handle_keypress(53, Modifiers::LCMD));
+        assert!(!handler.handle_keypress(36, Modifiers::LCMD));
+        assert!(!handler.handle_keypress(0x4C, Modifiers::LCMD));
         assert!(receiver.try_recv().is_err());
 
         // During touch-down prebuild or closing (`OVERVIEW_OPEN == true`,
         // `OVERVIEW_ACCEPTS_KEYS == false`), bare Escape / Return / keypad Enter
         // pass through to the focused app instead of being swallowed.
         crate::overview::OVERVIEW_ACCEPTS_KEYS.store(false, Ordering::Relaxed);
-        assert!(!handler.handle_keypress(53, CGEventFlags(0)));
-        assert!(!handler.handle_keypress(36, CGEventFlags(0)));
-        assert!(!handler.handle_keypress(0x4C, CGEventFlags(0)));
+        assert!(!handler.handle_keypress(53, Modifiers::empty()));
+        assert!(!handler.handle_keypress(36, Modifiers::empty()));
+        assert!(!handler.handle_keypress(0x4C, Modifiers::empty()));
         assert!(receiver.try_recv().is_err());
     }
 
@@ -2526,5 +2546,61 @@ mod tests {
             ),
             "partial then full lift must emit one OverviewSwipeEnd, got {events:?}"
         );
+    }
+
+    #[test]
+    fn phase_ended_without_active_strip_swipe_emits_no_events() {
+        let (sender, receiver) = EventSender::new();
+        let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\n").unwrap();
+        let mut handler = InputHandler::new(sender, config, Arc::new(AtomicBool::new(false)));
+
+        // Ordinary 2-finger trackpad scroll ends with a gesture phase-ended event.
+        handler.handle_swipe_phase_ended();
+        assert!(
+            drain_events(&receiver).is_empty(),
+            "phase-ended with no active strip swipe must not emit spurious TouchpadUp"
+        );
+    }
+
+    #[test]
+    fn reset_transient_state_releases_active_gestures_and_drag_button() {
+        let (sender, receiver) = EventSender::new();
+        let config =
+            Config::try_from("[swipe.gesture]\nfingers_count = 3\noverview_fingers = 4\n").unwrap();
+        let mut handler = InputHandler::new(sender, config, Arc::new(AtomicBool::new(false)));
+
+        let three_down = vec![
+            obj_touch("a", 0.50, true, false),
+            obj_touch("b", 0.55, true, false),
+            obj_touch("c", 0.60, true, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), Some(4), three_down, 1.0));
+        handler.left_button = LeftButton::Down;
+        let _ = drain_events(&receiver);
+
+        handler.reset_transient_state();
+        assert_eq!(handler.left_button, LeftButton::Up);
+        assert!(!handler.strip_swipe_active);
+        assert!(matches!(
+            drain_events(&receiver).as_slice(),
+            [Event::TouchpadUp]
+        ));
+
+        // Now start an overview gesture and ensure reset releases it cleanly.
+        let four_down = vec![
+            obj_touch("a", 0.40, true, false),
+            obj_touch("b", 0.45, true, false),
+            obj_touch("c", 0.50, true, false),
+            obj_touch("d", 0.55, true, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), Some(4), four_down, 2.0));
+        let _ = drain_events(&receiver);
+
+        handler.reset_transient_state();
+        assert!(!handler.overview_tracking);
+        assert!(matches!(
+            drain_events(&receiver).as_slice(),
+            [Event::OverviewSwipeEnd]
+        ));
     }
 }

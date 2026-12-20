@@ -193,6 +193,10 @@ pub struct StripPlacement<K> {
     /// points. `None` when not keyboard-centered; ignored when committing to
     /// the ECS unless superseded by a manual trackpad scroll.
     pub view_pan: Option<f64>,
+    /// True in Fit-All when every card already sits inside `ribbon` at zero
+    /// visual pan. Keeps the strip visually centred (`shown_pan() == 0.0`)
+    /// while preserving any committed manual `pan` from Normal zoom.
+    pub centered_in_ribbon: bool,
     pub windows: Vec<WindowPlacement<K>>,
 }
 
@@ -200,7 +204,6 @@ pub struct StripPlacement<K> {
 pub struct DisplayLayout<K> {
     pub size: (f64, f64),
     /// Display → strip scale factor.
-    #[allow(dead_code, reason = "useful to callers; kept for the zoom work")]
     pub scale: f64,
     /// User scroll of the whole stack, in points (positive = content up).
     /// Committed back to the ECS on close without a pick.
@@ -238,9 +241,29 @@ const FLOATING_SHELF_TOP: f64 = 36.0;
 /// stay clickable and legible in the shelf.
 const FLOATING_ASPECT_RANGE: (f64, f64) = (0.4, 3.0);
 
+/// Reserved top margin above the strips (clearing the menu bar / notch and,
+/// when `has_floating`, the floating shelf) without allocating placements.
+fn floating_shelf_top_margin(
+    height: f64,
+    has_floating: bool,
+    zoom: f64,
+    metrics: &Metrics,
+) -> (f64, f64, f64) {
+    let min_top = FLOATING_SHELF_TOP.min(metrics.top_padding);
+    let default_top = (metrics.top_padding * zoom).max(min_top);
+    let shelf_top = FLOATING_SHELF_TOP * zoom.max(1.0);
+    let shelf_h = (height * FLOATING_SHELF_HEIGHT_RATIO * zoom).max(48.0 * zoom);
+    let reserved_top = if has_floating {
+        (shelf_top + shelf_h + metrics.section_gap * zoom).max(default_top)
+    } else {
+        default_top
+    };
+    (reserved_top, shelf_top, shelf_h)
+}
+
 /// Lays out floating windows into a right-aligned top-right shelf, returning
 /// `(reserved_top_margin, placements)`. When `floating` is empty, `top` stays
-/// at `metrics.top_padding * zoom`.
+/// at `metrics.top_padding * zoom` (clamped to clear the menu bar / notch).
 #[allow(clippy::cast_precision_loss, reason = "window counts are small")]
 fn layout_floating_shelf<K: Clone>(
     size: (f64, f64),
@@ -248,14 +271,13 @@ fn layout_floating_shelf<K: Clone>(
     zoom: f64,
     metrics: &Metrics,
 ) -> (f64, Vec<WindowPlacement<K>>) {
-    let default_top = metrics.top_padding * zoom;
-    if floating.is_empty() {
-        return (default_top, Vec::new());
-    }
     let (width, height) = size;
+    let (reserved_top, shelf_top, shelf_h) =
+        floating_shelf_top_margin(height, !floating.is_empty(), zoom, metrics);
+    if floating.is_empty() {
+        return (reserved_top, Vec::new());
+    }
     let ribbon_pad = metrics.ribbon_padding * zoom;
-    let shelf_top = FLOATING_SHELF_TOP * zoom;
-    let shelf_h = (height * FLOATING_SHELF_HEIGHT_RATIO * zoom).max(48.0 * zoom);
     let gap = metrics.card_gap * zoom;
 
     let natural_widths: Vec<f64> = floating
@@ -292,7 +314,6 @@ fn layout_floating_shelf<K: Clone>(
             })
         })
         .collect();
-    let reserved_top = (shelf_top + shelf_h + metrics.section_gap * zoom).max(default_top);
     (reserved_top, placements)
 }
 
@@ -399,6 +420,7 @@ pub fn layout_display<K: Clone>(
                 ribbon,
                 pan: 0.0,
                 view_pan: None,
+                centered_in_ribbon: false,
                 windows,
             }
         })
@@ -463,9 +485,8 @@ fn solve_fit_geometry<K: Clone>(
     metrics: &Metrics,
 ) -> FitGeometry<K> {
     let (width, height) = size;
-    let at_zoom = |spacing_zoom: f64| {
-        let (top, floating_placements) =
-            layout_floating_shelf(size, floating, spacing_zoom, metrics);
+    let min_scale = MIN_FIT_SCALE.min(normal_scale);
+    let compute_scale = |spacing_zoom: f64, top: f64| {
         let bottom = metrics.bottom_padding * spacing_zoom;
         let label_h = metrics.label_height * spacing_zoom;
         let gap = metrics.section_gap * spacing_zoom;
@@ -475,24 +496,26 @@ fn solve_fit_geometry<K: Clone>(
             (height - top - bottom - row_count * label_h - (row_count - 1.0) * gap).max(1.0);
         let horiz_scale = avail_w / max_span_w.max(1.0);
         let vert_scale = avail_h / (row_count * height).max(1.0);
-        let scale = normal_scale
-            .min(horiz_scale)
-            .min(vert_scale)
-            .max(MIN_FIT_SCALE);
-        FitGeometry {
-            scale,
-            top,
-            bottom,
-            label_h,
-            gap,
-            ribbon_pad,
-            floating: floating_placements,
-        }
+        let scale = normal_scale.min(horiz_scale).min(vert_scale).max(min_scale);
+        (scale, bottom, label_h, gap, ribbon_pad)
     };
 
     let init_zoom = (metrics.visible_rows / row_count).min(1.0).clamp(0.45, 1.0);
-    let est = at_zoom(init_zoom);
-    at_zoom((est.scale / normal_scale).clamp(0.45, 1.0))
+    let (est_top, ..) = floating_shelf_top_margin(height, !floating.is_empty(), init_zoom, metrics);
+    let (est_scale, ..) = compute_scale(init_zoom, est_top);
+
+    let final_zoom = (est_scale / normal_scale).clamp(0.45, 1.0);
+    let (top, floating_placements) = layout_floating_shelf(size, floating, final_zoom, metrics);
+    let (scale, bottom, label_h, gap, ribbon_pad) = compute_scale(final_zoom, top);
+    FitGeometry {
+        scale,
+        top,
+        bottom,
+        label_h,
+        gap,
+        ribbon_pad,
+        floating: floating_placements,
+    }
 }
 
 /// Lays out one display's rows zoomed out enough to show every virtual
@@ -578,6 +601,11 @@ pub fn layout_display_fit<K: Clone>(
             let viewport_rest = Rect::new(0.0, row_offset, width, height);
             let windows =
                 place_strip_windows(strip, viewport_overview, scale, card_gap, row_offset);
+            let left_edge = ribbon.x - 0.5;
+            let right_edge = ribbon.x + ribbon.w + 0.5;
+            let centered_in_ribbon = windows
+                .iter()
+                .all(|w| w.overview.x >= left_edge && w.overview.x + w.overview.w <= right_edge);
 
             StripPlacement {
                 virtual_index: strip.virtual_index,
@@ -588,6 +616,7 @@ pub fn layout_display_fit<K: Clone>(
                 ribbon,
                 pan: 0.0,
                 view_pan: None,
+                centered_in_ribbon,
                 windows,
             }
         })
@@ -609,8 +638,15 @@ pub fn layout_display_fit<K: Clone>(
 
 impl<K> StripPlacement<K> {
     /// Horizontal pan currently displayed in the overview, in overview points.
+    /// Returns `0.0` for Fit-All rows whose cards already sit inside `ribbon`,
+    /// so committed manual pans from Normal zoom never shift fitted strips
+    /// off-screen.
     pub fn shown_pan(&self) -> f64 {
-        self.view_pan.unwrap_or(self.pan)
+        if self.centered_in_ribbon {
+            0.0
+        } else {
+            self.view_pan.unwrap_or(self.pan)
+        }
     }
 
     /// Horizontal pan committed back to the ECS strip. When `picked` is `true`
@@ -771,16 +807,7 @@ impl<K> DisplayLayout<K> {
         // already fits inside its ribbon so keyboard navigation moves the
         // selection ring across the grid without sliding the whole row off-centre.
         let strip = &mut self.strips[row];
-        let row_fits_in_ribbon = self.fit_all && {
-            let left = strip.ribbon.x - 0.5;
-            let right = strip.ribbon.x + strip.ribbon.w + 0.5;
-            let pan = strip.shown_pan();
-            strip
-                .windows
-                .iter()
-                .all(|w| w.overview.x + pan >= left && w.overview.x + w.overview.w + pan <= right)
-        };
-        let panned = if row_fits_in_ribbon {
+        let panned = if self.fit_all && strip.centered_in_ribbon {
             false
         } else {
             let next_pan = viewport_centre_x - card_centre_x;
@@ -799,6 +826,9 @@ impl<K> DisplayLayout<K> {
         let Some(strip) = self.strips.get(row) else {
             return (0.0, 0.0);
         };
+        if strip.centered_in_ribbon {
+            return (0.0, 0.0);
+        }
         let (left, right) = strip
             .windows
             .iter()
@@ -1187,6 +1217,9 @@ fn entry_window<K: Clone>(
 }
 
 fn middle_row_at<K>(layout: &DisplayLayout<K>, scroll: f64) -> Option<usize> {
+    if layout.fit_all && scroll.abs() < 0.5 {
+        return layout.strips.iter().position(|s| s.active);
+    }
     let (top, bottom) = layout.margins;
     let middle = top + (layout.size.1 - top - bottom) / 2.0 + scroll;
     let distance = |s: &StripPlacement<K>| (s.viewport_overview.centre().1 - middle).abs();
@@ -1482,11 +1515,8 @@ impl Spring {
 
 // ── Gesture scrubbing ───────────────────────────────────────────────────
 
-/// Soft limit past either end while scrubbing, so dragging beyond fully
-/// open/closed resists instead of stopping dead.
-pub fn rubber_band(progress: f64) -> f64 {
-    const LIMIT: f64 = 0.15;
-    let band = |excess: f64| LIMIT * excess / (LIMIT + excess);
+fn rubber_band_with_limit(progress: f64, limit: f64) -> f64 {
+    let band = |excess: f64| limit * excess / (limit + excess);
     if progress > 1.0 {
         1.0 + band(progress - 1.0)
     } else if progress < 0.0 {
@@ -1496,19 +1526,17 @@ pub fn rubber_band(progress: f64) -> f64 {
     }
 }
 
+/// Soft limit past either end while scrubbing, so dragging beyond fully
+/// open/closed resists instead of stopping dead.
+pub fn rubber_band(progress: f64) -> f64 {
+    rubber_band_with_limit(progress, 0.15)
+}
+
 /// Soft resistance past either end of the Normal (`0.0`) ↔ Fit-All (`1.0`)
 /// zoom scrub. Uses a tighter limit than [`rubber_band`] so small fit-all
 /// cards never over-shrink or invert.
 pub fn zoom_rubber_band(progress: f64) -> f64 {
-    const LIMIT: f64 = 0.06;
-    let band = |excess: f64| LIMIT * excess / (LIMIT + excess);
-    if progress > 1.0 {
-        1.0 + band(progress - 1.0)
-    } else if progress < 0.0 {
-        -band(-progress)
-    } else {
-        progress
-    }
+    rubber_band_with_limit(progress, 0.06)
 }
 
 /// Whether a released gesture should settle open (`true`) or closed.
@@ -2542,5 +2570,71 @@ mod tests {
         assert!(!fit_four.center_window(&33));
         assert_eq!(fit_four.shown_scroll(), 0.0);
         assert_eq!(fit_four.strips[3].shown_pan(), 0.0);
+    }
+
+    #[test]
+    fn middle_row_in_fit_all_keeps_active_row_instead_of_geometric_middle() {
+        let five_rows: Vec<_> = (0..5)
+            .map(|row| StripInput {
+                virtual_index: row,
+                active: row == 0,
+                windows: vec![window(row + 1, 0.0, None)],
+            })
+            .collect();
+        let metrics = Metrics::default();
+        let normal = layout_display(SIZE, &five_rows, &[], 1.0, &metrics);
+        let fit = layout_display_fit(SIZE, &five_rows, &[], &normal, &metrics)
+            .expect("5 rows need fit-all");
+        assert!(fit.fit_all);
+        assert_eq!(fit.scroll_range(), (0.0, 0.0));
+        assert_eq!(middle_row(&fit), Some(0));
+        assert_eq!(shown_middle_row(&fit), Some(0));
+    }
+
+    #[test]
+    fn fit_all_centered_strip_keeps_shown_pan_zero_while_preserving_committed_pan() {
+        let strips = vec![StripInput {
+            virtual_index: 0,
+            active: true,
+            windows: (0..6)
+                .map(|col| window(col + 1, f64::from(col) * 800.0, None))
+                .collect(),
+        }];
+        let metrics = Metrics::default();
+        let normal = layout_display(SIZE, &strips, &[], 1.0, &metrics);
+        let mut fit = layout_display_fit(SIZE, &strips, &[], &normal, &metrics)
+            .expect("6-window strip needs fit-all");
+        assert!(fit.strips[0].centered_in_ribbon);
+        // Simulate syncing a large manual pan from Normal zoom onto Fit-All.
+        fit.strips[0].pan = -200.0;
+        assert_eq!(fit.strips[0].shown_pan(), 0.0);
+        assert_eq!(fit.pan_range(0), (0.0, 0.0));
+        assert!(!fit.pan_by(0, 50.0));
+        assert!(
+            (fit.pan_points(0) - (-200.0 / fit.scale)).abs() < 1e-6,
+            "committed manual pan must stay intact for close or return to Normal"
+        );
+        // Every window remains visible and hit-testable inside the ribbon.
+        assert_eq!(visible_windows(&fit, 0.0).len(), 6);
+    }
+
+    #[test]
+    fn fit_all_top_margin_clears_menubar_notch_at_low_zoom() {
+        let many_rows: Vec<_> = (0..12)
+            .map(|row| StripInput {
+                virtual_index: row,
+                active: row == 0,
+                windows: vec![window(row + 1, 0.0, None)],
+            })
+            .collect();
+        let metrics = Metrics::default();
+        let normal = layout_display(SIZE, &many_rows, &[], 1.0, &metrics);
+        let fit = layout_display_fit(SIZE, &many_rows, &[], &normal, &metrics)
+            .expect("12 rows need fit-all");
+        assert!(
+            fit.margins.0 >= FLOATING_SHELF_TOP,
+            "fit-all top margin {} must clear menu bar / notch ({FLOATING_SHELF_TOP})",
+            fit.margins.0
+        );
     }
 }

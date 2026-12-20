@@ -383,10 +383,150 @@ struct Screen {
 }
 
 /// One display to show: its absolute CG bounds and the computed layout.
+/// When rebuilding while settled in Fit-All, `layout` carries the Normal
+/// layout (used as the sizing reference for corners, focus rings, tiles, and
+/// labels) and `fit_layout` supplies the active Fit-All open frames.
 pub struct DisplayScene<'a, K> {
     pub display_id: u32,
     pub cg_bounds: Rect,
     pub layout: &'a DisplayLayout<K>,
+    pub fit_layout: Option<&'a DisplayLayout<K>>,
+}
+
+fn zoom_start(rest: &Rect, open: &Rect, open_from: f64) -> Rect {
+    if open_from < 1.0 {
+        safe_lerp(rest, open, open_from)
+    } else {
+        *open
+    }
+}
+
+fn effective_open_progress(open_from: f64, zoom_t: f64) -> f64 {
+    (open_from + (1.0 - open_from) * zoom_t).clamp(0.0, 1.0)
+}
+
+fn apply_fit_stage<K>(panel: &mut Panel, fit: &DisplayLayout<K>) {
+    panel.container.overview = container_frames(fit).1;
+    for (row, strip) in panel.rows.iter_mut().zip(&fit.strips) {
+        row.viewport.overview = strip.viewport_overview;
+        row.pan.overview = pan_frames(fit.size, strip.shown_pan()).1;
+        let label = row_label_rect(&strip.label, row.label.base);
+        row.label.rest = label;
+        row.label.overview = label;
+    }
+    for (card, (w, _, best, rank)) in panel.cards.iter_mut().zip(cards_of(fit)) {
+        card.best = best;
+        card.rank = rank;
+        card.animated.overview = w.overview;
+    }
+}
+
+fn animate_panel_zoom<K>(
+    panel: &mut Panel,
+    normal: &DisplayLayout<K>,
+    fit: &DisplayLayout<K>,
+    spring: &Spring,
+    open_from: f64,
+    shown: f64,
+) {
+    let target_fit = spring.to >= 0.5;
+    let from_t = spring.from;
+    let from_p = effective_open_progress(open_from, from_t);
+    if from_p < 1.0 {
+        for layer in [&mut panel.backdrop, &mut panel.tint] {
+            let from = layer.frame(from_p);
+            let to = layer.overview;
+            layer.animate_between(&from, &to, to, from_p, spring, shown);
+        }
+    }
+    let (c_rest, c_a) = container_frames(normal);
+    let c_b = container_frames(fit).1;
+    let c_target = if target_fit { c_b } else { c_a };
+    panel.container.animate_between(
+        &safe_lerp(&zoom_start(&c_rest, &c_a, open_from), &c_b, from_t),
+        &c_target,
+        c_target,
+        from_p,
+        spring,
+        shown,
+    );
+    for (row, (s_a, s_b)) in panel
+        .rows
+        .iter_mut()
+        .zip(normal.strips.iter().zip(&fit.strips))
+    {
+        let v_a = s_a.viewport_overview;
+        let v_b = s_b.viewport_overview;
+        let v_target = if target_fit { v_b } else { v_a };
+        row.viewport.animate_between(
+            &safe_lerp(
+                &zoom_start(&s_a.viewport_rest, &v_a, open_from),
+                &v_b,
+                from_t,
+            ),
+            &v_target,
+            v_target,
+            from_p,
+            spring,
+            shown,
+        );
+        if from_p < 1.0
+            && let Some(bar) = &mut row.bar
+        {
+            let bar_from = bar.frame(from_p);
+            let bar_to = bar.overview;
+            bar.animate_between(&bar_from, &bar_to, bar_to, from_p, spring, shown);
+        }
+        let (p_rest, p_a) = pan_frames(normal.size, s_a.shown_pan());
+        let p_b = pan_frames(fit.size, s_b.shown_pan()).1;
+        let p_target = if target_fit { p_b } else { p_a };
+        row.pan.animate_between(
+            &safe_lerp(&zoom_start(&p_rest, &p_a, open_from), &p_b, from_t),
+            &p_target,
+            p_target,
+            from_p,
+            spring,
+            shown,
+        );
+        let l_a = row_label_rect(&s_a.label, row.label.base);
+        let l_b = row_label_rect(&s_b.label, row.label.base);
+        let l_target = if target_fit { l_b } else { l_a };
+        row.label.rest = l_target;
+        row.label.animate_between(
+            &safe_lerp(&l_a, &l_b, from_t),
+            &l_target,
+            l_target,
+            from_p,
+            spring,
+            shown,
+        );
+    }
+    for (card, ((w_a, _, best_a, rank_a), (w_b, _, best_b, rank_b))) in panel
+        .cards
+        .iter_mut()
+        .zip(cards_of(normal).zip(cards_of(fit)))
+    {
+        let (w_target, best, rank) = if target_fit {
+            (w_b.overview, best_b, rank_b)
+        } else {
+            (w_a.overview, best_a, rank_a)
+        };
+        card.best = best;
+        card.rank = rank;
+        card.animated.animate_between(
+            &safe_lerp(
+                &zoom_start(&w_a.rest, &w_a.overview, open_from),
+                &w_b.overview,
+                from_t,
+            ),
+            &w_target,
+            w_target,
+            from_p,
+            spring,
+            shown,
+        );
+    }
+    panel.root.removeAnimationForKey(fade_key());
 }
 
 /// What a card shows when windows can't be captured (no screen recording
@@ -509,8 +649,10 @@ impl OverviewManager {
     /// Controls whether the revealed overview panel should take `AppKit` key
     /// focus.
     pub fn set_wants_key(&mut self, wants_key: bool) {
-        self.wants_key = wants_key;
-        self.focus_panel_if_wanted();
+        if self.wants_key != wants_key {
+            self.wants_key = wants_key;
+            self.focus_panel_if_wanted();
+        }
     }
 
     /// Rings `window_id`'s card (`None`: the focused window's again).
@@ -650,9 +792,12 @@ impl OverviewManager {
                 menubar: Vec::new(),
                 menubar_height: menubar.map(|(_, f)| f.h),
             };
-            let Some(panel) = self.build_panel(scene, primary_h, &mut screen, labels) else {
+            let Some(mut panel) = self.build_panel(scene, primary_h, &mut screen, labels) else {
                 continue;
             };
+            if let Some(fit) = scene.fit_layout {
+                apply_fit_stage(&mut panel, fit);
+            }
             // Region captures are taken from below everything of ours on
             // this display: the previous build's panel if one is still up,
             // else this (still transparent) panel.
@@ -718,8 +863,9 @@ impl OverviewManager {
                 );
                 jobs.push((card.rank, index, shot));
             }
+            let active_layout = scene.fit_layout.unwrap_or(scene.layout);
             self.visible
-                .push(visible_set(scene.layout, self.live_margin));
+                .push(visible_set(active_layout, self.live_margin));
             if progress > 0.0 {
                 for layer in panel.layers() {
                     layer.set(progress);
@@ -829,11 +975,9 @@ impl OverviewManager {
         }
         self.live.poll();
         let mut landed = false;
+        let mut transaction_open = false;
         // Once visible, fresh images cross-fade over the cached ones.
         let visible = self.reveal_since.is_none();
-        CATransaction::begin();
-        CATransaction::setDisableActions(!visible);
-        CATransaction::setAnimationDuration(0.2);
         while let Ok((batch, index, image)) = self.rx.try_recv() {
             if batch != self.batch {
                 continue;
@@ -841,6 +985,12 @@ impl OverviewManager {
             let Some(target) = self.targets.get_mut(index).and_then(Option::take) else {
                 continue;
             };
+            if !transaction_open {
+                CATransaction::begin();
+                CATransaction::setDisableActions(!visible);
+                CATransaction::setAnimationDuration(0.2);
+                transaction_open = true;
+            }
             landed = true;
             self.outstanding = self.outstanding.saturating_sub(1);
             if target.gate {
@@ -861,7 +1011,9 @@ impl OverviewManager {
             }
             self.cache.insert(target.key, image);
         }
-        CATransaction::commit();
+        if transaction_open {
+            CATransaction::commit();
+        }
         if landed {
             CATransaction::flush();
         }
@@ -1120,6 +1272,34 @@ impl OverviewManager {
         self.panels.iter().flat_map(Panel::layers)
     }
 
+    fn run_transition(&mut self, spring: &Spring, body: impl FnOnce(&mut [Panel], f64)) -> u64 {
+        self.generation += 1;
+        let generation = self.generation;
+        let sender = self.sender.clone();
+        let done = RcBlock::new(move || {
+            _ = sender.send(Event::OverviewTransitionDone { generation });
+        });
+        let shown = spring.visible_duration();
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        unsafe { CATransaction::setCompletionBlock(Some(&done)) };
+        body(&mut self.panels, shown);
+        CATransaction::commit();
+        CATransaction::flush();
+        generation
+    }
+
+    fn sync_live_for_layouts<K>(&mut self, layouts: &[&DisplayLayout<K>]) {
+        let next: Vec<_> = layouts
+            .iter()
+            .map(|layout| visible_set(layout, self.live_margin))
+            .collect();
+        if !self.live_synced || self.visible != next {
+            self.visible = next;
+            self.sync_live();
+        }
+    }
+
     /// Jumps every layer to progress `p` (gesture scrubbing).
     pub fn set_progress(&mut self, p: f64) {
         if p > 0.0 {
@@ -1128,7 +1308,7 @@ impl OverviewManager {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         for layer in self.layers() {
-            layer.layer.removeAllAnimations();
+            layer.stop_animations();
             layer.set(p);
         }
         for panel in &self.panels {
@@ -1145,28 +1325,18 @@ impl OverviewManager {
     /// carrying the returned generation; an older generation means the
     /// transition was superseded and should be ignored.
     pub fn animate(&mut self, spring: &Spring) -> u64 {
-        self.generation += 1;
-        let generation = self.generation;
-        let sender = self.sender.clone();
-        let done = RcBlock::new(move || {
-            _ = sender.send(Event::OverviewTransitionDone { generation });
-        });
         let closing = spring.to < 0.5;
-        let shown = spring.visible_duration();
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        unsafe { CATransaction::setCompletionBlock(Some(&done)) };
-        for layer in self.layers() {
-            layer.animate(spring, shown);
-        }
-        for panel in &self.panels {
-            panel.root.removeAnimationForKey(fade_key());
-            if closing {
-                fade_out_at_end(&panel.root, shown);
+        let generation = self.run_transition(spring, |panels, shown| {
+            for panel in panels {
+                for layer in panel.layers() {
+                    layer.animate(spring, shown);
+                }
+                panel.root.removeAnimationForKey(fade_key());
+                if closing {
+                    fade_out_at_end(&panel.root, shown);
+                }
             }
-        }
-        CATransaction::commit();
-        CATransaction::flush();
+        });
         if !closing {
             self.ensure_live_synced();
         }
@@ -1339,261 +1509,180 @@ impl OverviewManager {
         true
     }
 
-    /// Scrubs every open layer directly between `normal` (`t = 0.0`) and `fit`
-    /// (`t = 1.0`) layouts without rebuilding panels or recapturing windows.
+    /// Scrubs every layer directly between `normal` (`t = 0.0`, anchored at
+    /// `open_from` along `rest -> normal` when grabbed mid-opening) and `fit`
+    /// (`t = 1.0`) without rebuilding panels or recapturing windows.
     pub fn set_zoom_progress<K>(
-        &mut self,
-        normal: &[&DisplayLayout<K>],
-        fit: &[&DisplayLayout<K>],
-        t: f64,
-    ) {
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        for (panel, (normal, fit)) in self.panels.iter().zip(normal.iter().zip(fit.iter())) {
-            let c_a = container_frames(normal).1;
-            let c_b = container_frames(fit).1;
-            panel.container.set_open_rect(&safe_lerp(&c_a, &c_b, t));
-            for (row, (s_a, s_b)) in panel.rows.iter().zip(normal.strips.iter().zip(&fit.strips)) {
-                row.viewport.set_open_rect(&safe_lerp(
-                    &s_a.viewport_overview,
-                    &s_b.viewport_overview,
-                    t,
-                ));
-                let p_a = pan_frames(normal.size, s_a.shown_pan()).1;
-                let p_b = pan_frames(fit.size, s_b.shown_pan()).1;
-                row.pan.set_open_rect(&safe_lerp(&p_a, &p_b, t));
-                let l_a = row_label_rect(&s_a.label, row.label.base);
-                let l_b = row_label_rect(&s_b.label, row.label.base);
-                row.label.set_open_rect(&safe_lerp(&l_a, &l_b, t));
-            }
-            for (card, ((w_a, ..), (w_b, ..))) in
-                panel.cards.iter().zip(cards_of(normal).zip(cards_of(fit)))
-            {
-                card.animated
-                    .set_open_rect(&safe_lerp(&w_a.overview, &w_b.overview, t));
-            }
-            panel.root.removeAnimationForKey(fade_key());
-        }
-        CATransaction::commit();
-        CATransaction::flush();
-    }
-
-    /// Springs every open layer between `normal` (`0.0`) and `fit` (`1.0`)
-    /// along `spring`, returning the transition generation delivered in
-    /// [`Event::OverviewTransitionDone`].
-    pub fn animate_zoom<K>(
-        &mut self,
-        normal: &[&DisplayLayout<K>],
-        fit: &[&DisplayLayout<K>],
-        spring: &Spring,
-    ) -> u64 {
-        self.generation += 1;
-        let generation = self.generation;
-        let sender = self.sender.clone();
-        let done = RcBlock::new(move || {
-            _ = sender.send(Event::OverviewTransitionDone { generation });
-        });
-        let target_fit = spring.to >= 0.5;
-        let shown = spring.visible_duration();
-        let from_t = spring.from;
-        let to_t = spring.to;
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        unsafe { CATransaction::setCompletionBlock(Some(&done)) };
-        for (panel, (normal, fit)) in self.panels.iter_mut().zip(normal.iter().zip(fit.iter())) {
-            let c_a = container_frames(normal).1;
-            let c_b = container_frames(fit).1;
-            panel.container.animate_between(
-                &safe_lerp(&c_a, &c_b, from_t),
-                &safe_lerp(&c_a, &c_b, to_t),
-                if target_fit { c_b } else { c_a },
-                spring,
-                shown,
-            );
-            for (row, (s_a, s_b)) in panel
-                .rows
-                .iter_mut()
-                .zip(normal.strips.iter().zip(&fit.strips))
-            {
-                let v_a = s_a.viewport_overview;
-                let v_b = s_b.viewport_overview;
-                row.viewport.animate_between(
-                    &safe_lerp(&v_a, &v_b, from_t),
-                    &safe_lerp(&v_a, &v_b, to_t),
-                    if target_fit { v_b } else { v_a },
-                    spring,
-                    shown,
-                );
-                let p_a = pan_frames(normal.size, s_a.shown_pan()).1;
-                let p_b = pan_frames(fit.size, s_b.shown_pan()).1;
-                row.pan.animate_between(
-                    &safe_lerp(&p_a, &p_b, from_t),
-                    &safe_lerp(&p_a, &p_b, to_t),
-                    if target_fit { p_b } else { p_a },
-                    spring,
-                    shown,
-                );
-                let l_a = row_label_rect(&s_a.label, row.label.base);
-                let l_b = row_label_rect(&s_b.label, row.label.base);
-                let l_target = if target_fit { l_b } else { l_a };
-                row.label.rest = l_target;
-                row.label.animate_between(
-                    &safe_lerp(&l_a, &l_b, from_t),
-                    &safe_lerp(&l_a, &l_b, to_t),
-                    l_target,
-                    spring,
-                    shown,
-                );
-            }
-            for (card, ((w_a, _, best_a, rank_a), (w_b, _, best_b, rank_b))) in panel
-                .cards
-                .iter_mut()
-                .zip(cards_of(normal).zip(cards_of(fit)))
-            {
-                let (w_target, best, rank) = if target_fit {
-                    (w_b.overview, best_b, rank_b)
-                } else {
-                    (w_a.overview, best_a, rank_a)
-                };
-                card.best = best;
-                card.rank = rank;
-                card.animated.animate_between(
-                    &safe_lerp(&w_a.overview, &w_b.overview, from_t),
-                    &safe_lerp(&w_a.overview, &w_b.overview, to_t),
-                    w_target,
-                    spring,
-                    shown,
-                );
-            }
-            panel.root.removeAnimationForKey(fade_key());
-        }
-        CATransaction::commit();
-        CATransaction::flush();
-        let target_layouts = if target_fit { fit } else { normal };
-        self.visible = target_layouts
-            .iter()
-            .map(|layout| visible_set(layout, self.live_margin))
-            .collect();
-        self.sync_live();
-        generation
-    }
-
-    /// Retargets an in-flight opening transition (currently at open progress
-    /// `open_p` along `rest -> normal`) straight into `fit` layouts along
-    /// `spring`, finishing opacity and decoration transitions without snapping.
-    pub fn animate_open_to_fit<K>(
-        &mut self,
-        fit: &[&DisplayLayout<K>],
-        open_p: f64,
-        spring: &Spring,
-    ) -> u64 {
-        self.generation += 1;
-        let generation = self.generation;
-        let sender = self.sender.clone();
-        let done = RcBlock::new(move || {
-            _ = sender.send(Event::OverviewTransitionDone { generation });
-        });
-        let shown = spring.visible_duration();
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        unsafe { CATransaction::setCompletionBlock(Some(&done)) };
-        for (panel, fit) in self.panels.iter_mut().zip(fit.iter()) {
-            let backdrop_target = panel.backdrop.overview;
-            panel
-                .backdrop
-                .animate_from_open(open_p, backdrop_target, spring, shown);
-            let tint_target = panel.tint.overview;
-            panel
-                .tint
-                .animate_from_open(open_p, tint_target, spring, shown);
-            let c_b = container_frames(fit).1;
-            panel
-                .container
-                .animate_from_open(open_p, c_b, spring, shown);
-            for (row, s_b) in panel.rows.iter_mut().zip(&fit.strips) {
-                row.viewport
-                    .animate_from_open(open_p, s_b.viewport_overview, spring, shown);
-                if let Some(bar) = &mut row.bar {
-                    let bar_target = bar.overview;
-                    bar.animate_from_open(open_p, bar_target, spring, shown);
-                }
-                let p_b = pan_frames(fit.size, s_b.shown_pan()).1;
-                row.pan.animate_from_open(open_p, p_b, spring, shown);
-                let l_b = row_label_rect(&s_b.label, row.label.base);
-                row.label.animate_from_open(open_p, l_b, spring, shown);
-                row.label.rest = l_b;
-            }
-            for (card, (w_b, _, best_b, rank_b)) in panel.cards.iter_mut().zip(cards_of(fit)) {
-                card.best = best_b;
-                card.rank = rank_b;
-                card.animated
-                    .animate_from_open(open_p, w_b.overview, spring, shown);
-            }
-            panel.root.removeAnimationForKey(fade_key());
-        }
-        CATransaction::commit();
-        CATransaction::flush();
-        self.visible = fit
-            .iter()
-            .map(|layout| visible_set(layout, self.live_margin))
-            .collect();
-        self.sync_live();
-        generation
-    }
-
-    /// Captures each layer's live interpolated frame at zoom progress `t` as
-    /// its `overview` target so an immediate close transition springs smoothly
-    /// from where the cards visibly sit mid-zoom straight to `rest`.
-    ///
-    /// When `open_from < 1.0`, the zoom began mid-opening (at `open_from` along
-    /// `normal.rest -> normal.overview`), so the starting edge is interpolated
-    /// from `normal`'s rest frame instead of its settled open frame.
-    pub fn snapshot_zoom<K>(
         &mut self,
         normal: &[&DisplayLayout<K>],
         fit: &[&DisplayLayout<K>],
         t: f64,
         open_from: f64,
     ) {
-        let start = |rest: &Rect, open: &Rect| {
+        let eff_p = effective_open_progress(open_from, t);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        for (panel, (normal, fit)) in self.panels.iter().zip(normal.iter().zip(fit.iter())) {
             if open_from < 1.0 {
-                rest.lerp(open, open_from)
-            } else {
-                *open
+                panel
+                    .backdrop
+                    .set_rect_at_progress(&panel.backdrop.frame(eff_p), eff_p);
+                panel
+                    .tint
+                    .set_rect_at_progress(&panel.tint.frame(eff_p), eff_p);
             }
-        };
-        for (panel, (normal, fit)) in self.panels.iter_mut().zip(normal.iter().zip(fit.iter())) {
             let (c_rest, c_a) = container_frames(normal);
             let c_b = container_frames(fit).1;
-            panel.container.overview = safe_lerp(&start(&c_rest, &c_a), &c_b, t);
-            for (row, (s_a, s_b)) in panel
-                .rows
-                .iter_mut()
-                .zip(normal.strips.iter().zip(&fit.strips))
-            {
-                row.viewport.overview = safe_lerp(
-                    &start(&s_a.viewport_rest, &s_a.viewport_overview),
-                    &s_b.viewport_overview,
-                    t,
+            panel.container.set_rect_at_progress(
+                &safe_lerp(&zoom_start(&c_rest, &c_a, open_from), &c_b, t),
+                eff_p,
+            );
+            for (row, (s_a, s_b)) in panel.rows.iter().zip(normal.strips.iter().zip(&fit.strips)) {
+                row.viewport.set_rect_at_progress(
+                    &safe_lerp(
+                        &zoom_start(&s_a.viewport_rest, &s_a.viewport_overview, open_from),
+                        &s_b.viewport_overview,
+                        t,
+                    ),
+                    eff_p,
                 );
+                if open_from < 1.0
+                    && let Some(bar) = &row.bar
+                {
+                    bar.set_rect_at_progress(&bar.frame(eff_p), eff_p);
+                }
                 let (p_rest, p_a) = pan_frames(normal.size, s_a.shown_pan());
                 let p_b = pan_frames(fit.size, s_b.shown_pan()).1;
-                row.pan.overview = safe_lerp(&start(&p_rest, &p_a), &p_b, t);
+                row.pan.set_rect_at_progress(
+                    &safe_lerp(&zoom_start(&p_rest, &p_a, open_from), &p_b, t),
+                    eff_p,
+                );
                 let l_a = row_label_rect(&s_a.label, row.label.base);
                 let l_b = row_label_rect(&s_b.label, row.label.base);
-                let l_mid = safe_lerp(&l_a, &l_b, t);
-                row.label.rest = l_mid;
-                row.label.overview = l_mid;
+                row.label
+                    .set_rect_at_progress(&safe_lerp(&l_a, &l_b, t), eff_p);
             }
-            for (card, ((w_a, ..), (w_b, ..))) in panel
-                .cards
-                .iter_mut()
-                .zip(cards_of(normal).zip(cards_of(fit)))
+            for (card, ((w_a, ..), (w_b, ..))) in
+                panel.cards.iter().zip(cards_of(normal).zip(cards_of(fit)))
             {
-                card.animated.overview =
-                    safe_lerp(&start(&w_a.rest, &w_a.overview), &w_b.overview, t);
+                card.animated.set_rect_at_progress(
+                    &safe_lerp(
+                        &zoom_start(&w_a.rest, &w_a.overview, open_from),
+                        &w_b.overview,
+                        t,
+                    ),
+                    eff_p,
+                );
             }
+            panel.root.removeAnimationForKey(fade_key());
         }
+        CATransaction::commit();
+        CATransaction::flush();
+    }
+
+    /// Springs every layer between `normal` (`0.0`) and `fit` (`1.0`) along
+    /// `spring`, handling both settled zooms (`open_from == 1.0`) and mid-open
+    /// retargets (`open_from < 1.0`) without snapping opacity or decorations.
+    pub fn animate_zoom<K>(
+        &mut self,
+        normal: &[&DisplayLayout<K>],
+        fit: &[&DisplayLayout<K>],
+        spring: &Spring,
+        open_from: f64,
+    ) -> u64 {
+        let target_fit = spring.to >= 0.5;
+        let generation = self.run_transition(spring, |panels, shown| {
+            for (panel, (normal, fit)) in panels.iter_mut().zip(normal.iter().zip(fit.iter())) {
+                animate_panel_zoom(panel, normal, fit, spring, open_from, shown);
+            }
+        });
+        let target_layouts = if target_fit { fit } else { normal };
+        self.sync_live_for_layouts(target_layouts);
+        generation
+    }
+
+    /// Springs every layer directly from its live mid-zoom frame at `(zoom_t,
+    /// open_from)` back to `rest` (`0.0`) without overwriting `overview`, so
+    /// reopening mid-close still springs cleanly to the true settled stage.
+    pub fn animate_close_from_zoom<K>(
+        &mut self,
+        normal: &[&DisplayLayout<K>],
+        fit: &[&DisplayLayout<K>],
+        zoom_t: f64,
+        open_from: f64,
+        spring: &Spring,
+    ) -> u64 {
+        let eff_p = effective_open_progress(open_from, zoom_t);
+        self.run_transition(spring, |panels, shown| {
+            for (panel, (normal, fit)) in panels.iter().zip(normal.iter().zip(fit.iter())) {
+                panel.backdrop.animate_close_to(
+                    &panel.backdrop.frame(eff_p),
+                    &panel.backdrop.rest,
+                    eff_p,
+                    spring,
+                    shown,
+                );
+                panel.tint.animate_close_to(
+                    &panel.tint.frame(eff_p),
+                    &panel.tint.rest,
+                    eff_p,
+                    spring,
+                    shown,
+                );
+                let (c_rest, c_a) = container_frames(normal);
+                let c_b = container_frames(fit).1;
+                let c_mid = safe_lerp(&zoom_start(&c_rest, &c_a, open_from), &c_b, zoom_t);
+                panel.container.animate_close_to(
+                    &c_mid,
+                    &panel.container.rest,
+                    eff_p,
+                    spring,
+                    shown,
+                );
+                for (row, (s_a, s_b)) in
+                    panel.rows.iter().zip(normal.strips.iter().zip(&fit.strips))
+                {
+                    let v_mid = safe_lerp(
+                        &zoom_start(&s_a.viewport_rest, &s_a.viewport_overview, open_from),
+                        &s_b.viewport_overview,
+                        zoom_t,
+                    );
+                    row.viewport
+                        .animate_close_to(&v_mid, &row.viewport.rest, eff_p, spring, shown);
+                    if let Some(bar) = &row.bar {
+                        bar.animate_close_to(&bar.frame(eff_p), &bar.rest, eff_p, spring, shown);
+                    }
+                    let (p_rest, p_a) = pan_frames(normal.size, s_a.shown_pan());
+                    let p_b = pan_frames(fit.size, s_b.shown_pan()).1;
+                    let p_mid = safe_lerp(&zoom_start(&p_rest, &p_a, open_from), &p_b, zoom_t);
+                    row.pan
+                        .animate_close_to(&p_mid, &row.pan.rest, eff_p, spring, shown);
+                    let l_a = row_label_rect(&s_a.label, row.label.base);
+                    let l_b = row_label_rect(&s_b.label, row.label.base);
+                    let l_mid = safe_lerp(&l_a, &l_b, zoom_t);
+                    row.label
+                        .animate_close_to(&l_mid, &l_mid, eff_p, spring, shown);
+                }
+                for (card, ((w_a, ..), (w_b, ..))) in
+                    panel.cards.iter().zip(cards_of(normal).zip(cards_of(fit)))
+                {
+                    let w_mid = safe_lerp(
+                        &zoom_start(&w_a.rest, &w_a.overview, open_from),
+                        &w_b.overview,
+                        zoom_t,
+                    );
+                    card.animated.animate_close_to(
+                        &w_mid,
+                        &card.animated.rest,
+                        eff_p,
+                        spring,
+                        shown,
+                    );
+                }
+                panel.root.removeAnimationForKey(fade_key());
+                fade_out_at_end(&panel.root, shown);
+            }
+        })
     }
 
     /// Re-targets the rest frames (e.g. after picking another row) without

@@ -695,10 +695,7 @@ fn every_display_joins_the_overview() {
 
 fn scrubbing(last_sample: Option<Instant>) -> Scrub {
     Scrub {
-        progress: 0.0,
-        raw: 0.0,
-        velocity: 0.0,
-        last_sample,
+        state: ScrubState::new(0.0, last_sample),
         prebuilt_down_travel: None,
     }
 }
@@ -707,10 +704,14 @@ fn scrubbing(last_sample: Option<Instant>) -> Scrub {
 fn a_quiet_scrub_times_out() {
     let now = Instant::now();
     let fresh = scrubbing(Some(now));
-    assert!(!fresh.timed_out(now + Duration::from_millis(100)));
-    assert!(fresh.timed_out(now + SCRUB_TIMEOUT + Duration::from_millis(1)));
+    assert!(!fresh.state.timed_out(now + Duration::from_millis(100)));
+    assert!(
+        fresh
+            .state
+            .timed_out(now + SCRUB_TIMEOUT + Duration::from_millis(1))
+    );
     // A scrub that never got a sample (opened by a grab) is released too.
-    assert!(scrubbing(None).timed_out(now));
+    assert!(scrubbing(None).state.timed_out(now));
 }
 
 fn prebuilt() -> Scrub {
@@ -1839,18 +1840,17 @@ fn display_entry_stage_swap_preserves_committed_pan_in_display_points() {
 #[test]
 fn zoom_scrub_timeout_matches_scrub_timeout_budget() {
     let fresh = Motion::ZoomScrub(ZoomScrub {
-        progress: 0.5,
-        raw: 0.5,
-        velocity: 0.0,
-        last_sample: Some(Instant::now()),
+        state: ScrubState::new(0.5, Some(Instant::now())),
+        open_from: 1.0,
     });
     assert!(!fresh.is_timed_out(Instant::now()));
 
     let stale = Motion::ZoomScrub(ZoomScrub {
-        progress: 0.5,
-        raw: 0.5,
-        velocity: 0.0,
-        last_sample: Instant::now().checked_sub(SCRUB_TIMEOUT + Duration::from_millis(10)),
+        state: ScrubState::new(
+            0.5,
+            Instant::now().checked_sub(SCRUB_TIMEOUT + Duration::from_millis(10)),
+        ),
+        open_from: 1.0,
     });
     assert!(stale.is_timed_out(Instant::now()));
 }
@@ -1979,14 +1979,13 @@ fn current_zoom_progress_preserves_open_from_for_mid_open_double_tap() {
         None
     );
 
-    // ZoomScrub always starts from fully open (open_from == 1.0).
+    // ZoomScrub preserves the open_from it inherited (1.0 from Settled, or
+    // < 1.0 when grabbing an in-flight mid-open ZoomSpring).
     let scrub = make_session(Motion::ZoomScrub(ZoomScrub {
-        progress: 0.35,
-        raw: 0.35,
-        velocity: 0.0,
-        last_sample: None,
+        state: ScrubState::new(0.35, None),
+        open_from: 0.6,
     }));
-    assert_eq!(scrub.current_zoom_progress(), Some((0.35, 1.0)));
+    assert_eq!(scrub.current_zoom_progress(), Some((0.35, 0.6)));
 
     // Mid-open double-tap ZoomSpring keeps its open_from so snapshot_zoom
     // captures the exact pixel frame if interrupted to close.
@@ -2080,4 +2079,50 @@ fn overview_command_zoom_routes_overflowing_vs_fitting_sessions_and_keeps_search
         ),
         OverviewCommandAction::Close
     );
+}
+
+#[test]
+fn prepare_other_stage_clears_stale_preview_offsets_and_closing_fit_all_keeps_active_row() {
+    use crate::overview::{
+        Metrics, Rect, StripInput, WindowInput, layout_display, layout_display_fit,
+    };
+
+    let strips: Vec<_> = (0..5)
+        .map(|row| StripInput {
+            virtual_index: row,
+            active: row == 0,
+            windows: vec![WindowInput {
+                key: Entity::from_raw_u32(row + 1).unwrap(),
+                window_id: (row + 1).cast_signed(),
+                layout_frame: Rect::new(0.0, 0.0, 800.0, 900.0),
+                real_frame: None,
+                focused: row == 0,
+            }],
+        })
+        .collect();
+    let metrics = Metrics::default();
+    let normal = layout_display((1600.0, 1000.0), &strips, &[], 1.0, &metrics);
+    let mut fit = layout_display_fit((1600.0, 1000.0), &strips, &[], &normal, &metrics)
+        .expect("5 rows produce fit-all");
+    // Closing Fit-All without a pick must close into the active row (0), not geometric middle (2).
+    assert_eq!(close_rows(&fit, None), (Some(0), Some(0)));
+
+    // Stale preview offsets on `other_layout` must be cleared by `prepare_other_stage`
+    // before a ZoomScrub begins, not deferred until `swap_stage`.
+    fit.view_scroll = Some(120.0);
+    fit.strips[0].view_pan = Some(-80.0);
+    let mut entry = DisplayEntry {
+        display_id: 1,
+        cg_bounds: Rect::new(0.0, 0.0, 1600.0, 1000.0),
+        layout: normal,
+        other_layout: Some(fit),
+        strips: Vec::new(),
+        origins: Vec::new(),
+        parked: bevy::math::IVec2::ZERO,
+        rejected_floating: Arc::default(),
+    };
+    entry.prepare_other_stage();
+    let other = entry.other_layout.as_ref().unwrap();
+    assert_eq!(other.view_scroll, None);
+    assert_eq!(other.strips[0].view_pan, None);
 }

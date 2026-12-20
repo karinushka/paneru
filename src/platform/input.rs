@@ -867,6 +867,14 @@ impl InputHandler {
         }
     }
 
+    fn clear_overview_tracking(&mut self) {
+        self.overview_tracking = false;
+        self.overview_released = false;
+        self.overview_touches.clear();
+        self.previous_touches.clear();
+        self.last_swipe_sample_timestamp = None;
+    }
+
     /// A gesture sample while the touch sequence belongs to the overview.
     /// Returns whether to intercept the event, or `None` when a new touch
     /// sequence began and the event should be handled as usual.
@@ -880,22 +888,30 @@ impl InputHandler {
             // AppKit interleaves empty touch sets; they don't mean a lift.
             return Some(true);
         }
+        // Every finger lifted: end the scrub if still active and release
+        // tracking immediately so subsequent mouse-wheel / 2-finger scrolling
+        // in the open overview is never swallowed.
+        if fingers.iter().all(|finger| finger.ended) {
+            if !self.overview_released
+                && let Some(events) = &self.events
+            {
+                _ = events.send(Event::OverviewSwipeEnd);
+            }
+            self.clear_overview_tracking();
+            return Some(true);
+        }
         if self.overview_released {
             // Swallowed while any finger of the overview's sequence is down.
             // Only fingers that are all new start a new sequence.
             if !shares_finger(fingers, &self.overview_touches, same_touch_identity) {
-                self.overview_tracking = false;
-                self.overview_released = false;
-                self.overview_touches.clear();
-                self.previous_touches.clear();
-                self.last_swipe_sample_timestamp = None;
+                self.clear_overview_tracking();
                 return None;
             }
             return Some(true);
         }
-        // Every finger ended, or one lifted first: the scrub is over. The
-        // phase-ended event doesn't always arrive, so don't wait for it.
-        if fingers.iter().all(|finger| finger.ended) || overview_fingers != Some(fingers.len()) {
+        // Any finger ended, or count changed: end the scrub immediately while
+        // still claiming remaining fingers of this sequence until they lift.
+        if fingers.iter().any(|finger| finger.ended) || overview_fingers != Some(fingers.len()) {
             self.overview_released = true;
             self.previous_touches.clear();
             self.last_swipe_sample_timestamp = None;
@@ -985,7 +1001,7 @@ impl InputHandler {
             return intercept;
         }
         let overview =
-            overview_fingers == Some(fingers.len()) && !fingers.iter().all(|finger| finger.ended);
+            overview_fingers == Some(fingers.len()) && !fingers.iter().any(|finger| finger.ended);
         if overview {
             // Swipes from the first fingers to land were the overview's:
             // drop held swipes and pair any premature `TouchpadDown` with a
@@ -2460,6 +2476,55 @@ mod tests {
                 ]
             ),
             "overview takeover must drop held swipes and release TouchpadDown, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn lifting_all_overview_fingers_clears_tracking_so_scroll_works() {
+        let (sender, receiver) = EventSender::new();
+        let config =
+            Config::try_from("[swipe.gesture]\nfingers_count = 3\noverview_fingers = 4\n").unwrap();
+        let mut handler = InputHandler::new(sender, config, Arc::new(AtomicBool::new(false)));
+
+        let four_down = vec![
+            obj_touch("a", 0.40, true, false),
+            obj_touch("b", 0.45, true, false),
+            obj_touch("c", 0.50, true, false),
+            obj_touch("d", 0.55, true, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), Some(4), four_down, 4.00));
+        assert!(handler.overview_tracking);
+
+        // Lifting 1 of 4 fingers ends the scrub immediately while continuing
+        // to claim the remaining 3 fingers of the same gesture.
+        let one_ended = vec![
+            obj_touch("a", 0.40, false, true),
+            obj_touch("b", 0.45, false, false),
+            obj_touch("c", 0.50, false, false),
+            obj_touch("d", 0.55, false, false),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), Some(4), one_ended, 4.02));
+        assert!(handler.overview_tracking);
+        assert!(handler.overview_released);
+
+        // Lifting the remaining 3 fingers clears `overview_tracking` immediately
+        // without emitting a duplicate `OverviewSwipeEnd`.
+        let rest_ended = vec![
+            obj_touch("b", 0.45, false, true),
+            obj_touch("c", 0.50, false, true),
+            obj_touch("d", 0.55, false, true),
+        ];
+        assert!(handler.handle_swipe_touches(Some(3), Some(4), rest_ended, 4.04));
+        assert!(!handler.overview_tracking);
+        assert!(!handler.overview_released);
+
+        let events = drain_events(&receiver);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::OverviewTouchDown, Event::OverviewSwipeEnd]
+            ),
+            "partial then full lift must emit one OverviewSwipeEnd, got {events:?}"
         );
     }
 }

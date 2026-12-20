@@ -1382,8 +1382,8 @@ pub(super) fn spawn_window_trigger(
             warn!("Error observing window {window_id}.");
         }
 
-        // update_frame expands the OS rect by the per-window padding, so calling it *after*
-        // set_padding produces the correct logical frame for the ECS components below.
+        // Initial AX frame before per-window padding rules run in
+        // `apply_window_defaults`, where `set_padding` adjusts the cached frame.
         let Ok(frame) = window.update_frame().inspect_err(|err| error!("{err}")) else {
             continue;
         };
@@ -1478,11 +1478,10 @@ pub(super) fn apply_window_defaults(
         window.set_padding(WindowPadding::Vertical(vpadding));
         window.set_padding(WindowPadding::Horizontal(hpadding));
         let display_width = f64::from(active_display.bounds().width());
-        if let Ok(frame) = window.update_frame() {
-            position.0 = frame.min;
-            bounds.bypass_change_detection().0 = frame.size();
-            width_ratio.0 = f64::from(frame.width()) / display_width;
-        }
+        let frame = window.frame();
+        position.0 = frame.min;
+        bounds.bypass_change_detection().0 = frame.size();
+        width_ratio.0 = f64::from(frame.width()) / display_width;
 
         // Apply configured width AFTER update_frame so it isn't overwritten.
         // WidthRatio and commit_window_size use the display's raw bounds.

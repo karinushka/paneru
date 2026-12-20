@@ -1174,12 +1174,16 @@ pub(crate) fn pump_events(
     };
 
     // Paced passes wait for the display. Idle passes retain the event-driven
-    // timeout so input or IPC can wake them immediately.
+    // timeout so input or IPC can wake them immediately, clamped to any
+    // pending deferred restore or desktop poll deadline before sleeping.
     let paced_display = activity
         .has_layout_motion()
         .then(|| active_display.single().ok().map(Display::id))
         .flatten();
-    platform.pump_cocoa_event_loop(f64::from(*timeout) / 1000.0, paced_display);
+    let wait_ms = (*timeout)
+        .min(crate::manager::next_enhanced_ui_restore_timeout_ms().unwrap_or(u32::MAX))
+        .min(activity.desktop_poll_timeout_ms().unwrap_or(u32::MAX));
+    platform.pump_cocoa_event_loop(f64::from(wait_ms) / 1000.0, paced_display);
 
     let deadline = Instant::now() + PUMP_BUDGET;
     let mut received_events = Vec::new();
@@ -1235,12 +1239,6 @@ pub(crate) fn pump_events(
             LOOP_MAX_TIMEOUT_MS
         };
         *timeout = next_pump_timeout(*timeout, timeout_limit);
-        if let Some(restore_ms) = crate::manager::next_enhanced_ui_restore_timeout_ms() {
-            *timeout = (*timeout).min(restore_ms);
-        }
-        if let Some(desktop_poll_ms) = activity.desktop_poll_timeout_ms() {
-            *timeout = (*timeout).min(desktop_poll_ms);
-        }
     } else {
         // Still backed up: come straight back rather than sleeping on it.
         *timeout = LOOP_TIMEOUT_STEP;

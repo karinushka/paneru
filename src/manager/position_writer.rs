@@ -155,9 +155,7 @@ impl ThreadedWriter {
     /// finish, so the main loop can sleep instead of polling while slow apps
     /// drain their queues.
     pub fn with_waker(waker: Arc<EventLoopWaker>) -> Self {
-        Self::with_wake(WORKER_LINGER, move || {
-            objc2::rc::autoreleasepool(|_| waker.wake());
-        })
+        Self::with_wake(WORKER_LINGER, move || waker.wake())
     }
 
     fn with_wake(linger: Duration, wake: impl Fn() + Send + Sync + 'static) -> Self {
@@ -172,6 +170,12 @@ impl ThreadedWriter {
     }
 }
 
+impl Drop for ThreadedWriter {
+    fn drop(&mut self) {
+        self.close(Duration::ZERO);
+    }
+}
+
 impl PositionWriterApi for ThreadedWriter {
     fn queue(&self, pid: Pid, window_id: WinID, write: PositionWrite) {
         let mut state = self.shared.lock();
@@ -183,6 +187,14 @@ impl PositionWriterApi for ThreadedWriter {
             return;
         }
 
+        // Register the app queue before releasing the lock so concurrent
+        // `queue`/`is_pending`/`close` calls see it while the OS spawns the
+        // worker thread without holding the global mutex across pthread creation.
+        let mut queue = AppQueue::default();
+        queue.push(window_id, write);
+        state.apps.insert(pid, queue);
+        drop(state);
+
         let shared = Arc::clone(&self.shared);
         let linger = self.linger;
         let spawned = thread::Builder::new()
@@ -193,11 +205,17 @@ impl PositionWriterApi for ThreadedWriter {
                 pid,
                 "no thread for the app's moves, writing in place: {err}"
             );
-            drop(state);
-            write.run();
-            return;
+            let pending = self
+                .shared
+                .lock()
+                .apps
+                .remove(&pid)
+                .map(|app| app.waiting)
+                .unwrap_or_default();
+            for queued in pending {
+                queued.write.run();
+            }
         }
-        state.apps.entry(pid).or_default().push(window_id, write);
     }
 
     fn is_pending(&self, pid: Pid, window_id: WinID) -> bool {
@@ -546,5 +564,26 @@ mod tests {
             .expect("waker fires once window settles");
         writer.wait_for_rest(BUSY);
         assert!(woke_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dropping_writer_closes_idle_worker_threads() {
+        let app = App::new();
+        let writer = ThreadedWriter::default();
+        let shared = Arc::clone(&writer.shared);
+        app.answer(WriteOutcome::Answered);
+        writer.queue(BUSY, 10, app.write(1));
+        assert_eq!(app.started(), 1);
+        writer.wait_for_rest(BUSY);
+
+        drop(writer);
+        let deadline = std::time::Instant::now() + TOO_LONG;
+        while !shared.lock().apps.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker thread lingered after drop"
+            );
+            thread::yield_now();
+        }
     }
 }

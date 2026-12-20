@@ -7,6 +7,7 @@ use accessibility_sys::{
 };
 use bevy::ecs::component::Component;
 use bevy::math::IRect;
+use bevy::tasks::{AsyncComputeTaskPool, TaskPool};
 use core::ptr::NonNull;
 use derive_more::{DerefMut, with_trait::Deref};
 use mockall::automock;
@@ -17,7 +18,7 @@ use objc2_core_foundation::{
 use std::collections::{HashMap, VecDeque};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, TryLockError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 use stdext::function_name;
@@ -221,6 +222,9 @@ struct EnhancedUiState {
     off_until: Option<Instant>,
     /// Retained after a failed restoration so our own false value isn't cached.
     restore_pending: bool,
+    /// Set while a non-forced deferred restoration task is queued or running on
+    /// `AsyncComputeTaskPool`, so the main loop neither spins nor spawns duplicates.
+    restore_in_flight: bool,
     /// The restoration owed once no operation has run for
     /// [`ENHANCED_UI_RESTORE_DELAY`], and when it becomes due.
     deferred_restore: Option<(Instant, RestoreFn)>,
@@ -233,6 +237,7 @@ impl std::fmt::Debug for EnhancedUiState {
             .field("unsupported", &self.unsupported)
             .field("off_until", &self.off_until)
             .field("restore_pending", &self.restore_pending)
+            .field("restore_in_flight", &self.restore_in_flight)
             .field(
                 "deferred_restore",
                 &self.deferred_restore.as_ref().map(|(due, _)| due),
@@ -294,24 +299,53 @@ impl EnhancedUiState {
     }
 
     /// Runs the deferred restoration once it is due (or at once when `force`).
-    /// Returns `true` while one is still waiting.
-    fn flush(&mut self, now: Instant, force: bool) -> (bool, Result<()>) {
+    fn flush(&mut self, now: Instant, force: bool) -> Result<()> {
         let due = self
             .deferred_restore
             .as_ref()
             .is_some_and(|(due, _)| force || now >= *due);
         if !due {
-            return (self.deferred_restore.is_some(), Ok(()));
+            return Ok(());
         }
         let Some((_, restore)) = self.deferred_restore.take() else {
-            return (false, Ok(()));
+            return Ok(());
         };
         let result = restore();
         if result.is_ok() {
             self.restore_pending = false;
         }
-        (false, result)
+        result
     }
+}
+
+fn try_lock_recover<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+struct ClearRestoreInFlight<'a>(&'a mut EnhancedUiState);
+
+impl Drop for ClearRestoreInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.restore_in_flight = false;
+    }
+}
+
+fn flush_enhanced_ui_state(pid: Pid, state: &mut EnhancedUiState, now: Instant, force: bool) {
+    let had_restore = state.deferred_restore.is_some();
+    let result = state.flush(now, force);
+    if had_restore && state.deferred_restore.is_none() {
+        trace!(
+            target: "paneru::ax_diagnostics",
+            pid,
+            restore_pending = state.restore_pending,
+            "ran deferred enhanced UI restoration"
+        );
+    }
+    let _ = result.inspect_err(|err| warn!(pid, "error restoring enhanced UI: {err}"));
 }
 
 /// Owns one acquisition, without keeping the PID lock across window operations.
@@ -366,11 +400,12 @@ pub(crate) fn enhanced_ui_restore_pending() -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
         .any(|state| {
-            state.try_lock().is_ok_and(|state| {
-                state
-                    .deferred_restore
-                    .as_ref()
-                    .is_some_and(|(due, _)| now >= *due)
+            try_lock_recover(state).is_some_and(|state| {
+                !state.restore_in_flight
+                    && state
+                        .deferred_restore
+                        .as_ref()
+                        .is_some_and(|(due, _)| now >= *due)
             })
         })
 }
@@ -384,7 +419,11 @@ pub(crate) fn next_enhanced_ui_restore_timeout_ms() -> Option<u32> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
         .filter_map(|state| {
-            let due = state.try_lock().ok()?.deferred_restore.as_ref()?.0;
+            let state = try_lock_recover(state)?;
+            if state.restore_in_flight {
+                return None;
+            }
+            let due = state.deferred_restore.as_ref()?.0;
             let remaining = due.saturating_duration_since(now).as_millis();
             Some(u32::try_from(remaining).unwrap_or(u32::MAX).max(1))
         })
@@ -395,9 +434,10 @@ pub(crate) fn next_enhanced_ui_restore_timeout_ms() -> Option<u32> {
 /// finished more than [`ENHANCED_UI_RESTORE_DELAY`] ago, or on all of them when
 /// `force` (on exit, so no app is left with the flag disabled).
 ///
-/// Unless forced, skips an app whose state another thread holds: it can hold
-/// it across accessibility calls the app is slow to answer, and is about to
-/// use the flag, so nothing is due yet.
+/// Non-forced restorations are dispatched off the main thread onto
+/// `AsyncComputeTaskPool` so a hung app's AX timeout cannot stall `CGEventTap`.
+/// Unless forced, skips apps whose lock another thread holds or that already
+/// have a restoration in flight.
 pub(crate) fn restore_deferred_enhanced_ui(force: bool) {
     let now = Instant::now();
     let states = ENHANCED_UI_STATES
@@ -406,37 +446,48 @@ pub(crate) fn restore_deferred_enhanced_ui(force: bool) {
         .iter()
         .filter(|(_, state)| {
             force
-                || state.try_lock().is_ok_and(|s| {
-                    s.deferred_restore
-                        .as_ref()
-                        .is_some_and(|(due, _)| now >= *due)
+                || try_lock_recover(state).is_some_and(|s| {
+                    !s.restore_in_flight
+                        && s.deferred_restore
+                            .as_ref()
+                            .is_some_and(|(due, _)| now >= *due)
                 })
         })
         .map(|(pid, state)| (*pid, state.clone()))
         .collect::<Vec<_>>();
     for (pid, state) in states {
-        let mut state = if force {
-            state
+        if force {
+            let mut state = state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        } else {
-            match state.try_lock() {
-                Ok(state) => state,
-                Err(TryLockError::Poisoned(err)) => err.into_inner(),
-                Err(TryLockError::WouldBlock) => continue,
-            }
-        };
-        let had_restore = state.deferred_restore.is_some();
-        let (_, result) = state.flush(now, force);
-        if had_restore && state.deferred_restore.is_none() {
-            trace!(
-                target: "paneru::ax_diagnostics",
-                pid,
-                restore_pending = state.restore_pending,
-                "ran deferred enhanced UI restoration"
-            );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            flush_enhanced_ui_state(pid, &mut state, now, true);
+            continue;
         }
-        let _ = result.inspect_err(|err| warn!(pid, "error restoring enhanced UI: {err}"));
+        let Some(mut guard) = try_lock_recover(&state) else {
+            continue;
+        };
+        if guard.restore_in_flight
+            || guard
+                .deferred_restore
+                .as_ref()
+                .is_none_or(|(due, _)| now < *due)
+        {
+            continue;
+        }
+        guard.restore_in_flight = true;
+        drop(guard);
+
+        let pool = AsyncComputeTaskPool::get_or_init(TaskPool::new);
+        pool.spawn(async move {
+            objc2::rc::autoreleasepool(|_| {
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let clear = ClearRestoreInFlight(&mut guard);
+                flush_enhanced_ui_state(pid, clear.0, Instant::now(), false);
+            });
+        })
+        .detach();
     }
 }
 
@@ -792,6 +843,20 @@ impl WindowMover {
                     .ok()
             })
             .clone()
+    }
+
+    /// Binds this window's per-PID `EnhancedUiState` slot on the main thread
+    /// before an async move is queued, so a worker thread running after
+    /// `ApplicationTerminated` cannot resurrect a dead PID in `ENHANCED_UI_STATES`.
+    fn prime_enhanced_ui_state(&self) {
+        if self.enhanced_ui_absent.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(pid) = self.pid() {
+            let _ = self
+                .enhanced_ui_state
+                .get_or_init(|| enhanced_ui_state(pid));
+        }
     }
 
     /// Suppresses app-driven move/resize animations. The flag is restored
@@ -1267,6 +1332,7 @@ impl WindowApi for WindowOS {
         }
         self.frame = IRect::from_corners(origin, origin + self.frame.size());
         self.position_request += 1;
+        self.mover.prime_enhanced_ui_state();
 
         let request = self.position_request;
         let mover = Arc::clone(&self.mover);
@@ -1468,10 +1534,12 @@ impl WindowApi for WindowOS {
     }
 
     fn set_padding(&mut self, padding: WindowPadding) {
-        match padding {
-            WindowPadding::Vertical(padding) => self.vertical_padding = padding,
-            WindowPadding::Horizontal(padding) => self.horizontal_padding = padding,
-        }
+        apply_window_padding(
+            &mut self.frame,
+            &mut self.horizontal_padding,
+            &mut self.vertical_padding,
+            padding,
+        );
     }
 
     fn horizontal_padding(&self) -> i32 {
@@ -1512,6 +1580,32 @@ impl WindowApi for WindowOS {
             // Get first corner radius (usually all corners are the same)
             radii.get(0)?.as_i64().map(|v| v as f64)
         })
+    }
+}
+
+/// Updates a window's stored padding and shifts its cached logical frame by the
+/// delta so `frame` stays aligned with the unmoved OS window (expanded by
+/// padding, matching [`WindowOS::update_frame`]) and no-op guards in
+/// `reposition`/`resize` see the mismatch immediately.
+fn apply_window_padding(
+    frame: &mut IRect,
+    horizontal: &mut i32,
+    vertical: &mut i32,
+    padding: WindowPadding,
+) {
+    match padding {
+        WindowPadding::Horizontal(next) => {
+            let delta = next - *horizontal;
+            *horizontal = next;
+            frame.min.x -= delta;
+            frame.max.x += delta;
+        }
+        WindowPadding::Vertical(next) => {
+            let delta = next - *vertical;
+            *vertical = next;
+            frame.min.y -= delta;
+            frame.max.y += delta;
+        }
     }
 }
 
@@ -1567,7 +1661,7 @@ mod tests {
 
     /// Runs the owed restoration as if its delay had passed.
     fn flush(state: &Arc<Mutex<EnhancedUiState>>) -> Result<()> {
-        state.lock().unwrap().flush(Instant::now(), true).1
+        state.lock().unwrap().flush(Instant::now(), true)
     }
 
     #[test]
@@ -1589,15 +1683,18 @@ mod tests {
         assert!(!enabled.load(Ordering::Relaxed));
 
         let mut locked = state.lock().unwrap();
-        let (pending, result) = locked.flush(Instant::now(), false);
+        let result = locked.flush(Instant::now(), false);
         assert!(result.is_ok());
-        assert!(pending, "the restoration is not due yet");
+        assert!(
+            locked.deferred_restore.is_some(),
+            "the restoration is not due yet"
+        );
         assert_eq!(restorations.load(Ordering::Relaxed), 0);
 
         let later = Instant::now() + ENHANCED_UI_RESTORE_DELAY;
-        let (pending, result) = locked.flush(later, false);
+        let result = locked.flush(later, false);
         assert!(result.is_ok());
-        assert!(!pending);
+        assert!(locked.deferred_restore.is_none());
         assert!(enabled.load(Ordering::Relaxed));
         assert_eq!(restorations.load(Ordering::Relaxed), 1);
         assert!(!locked.restore_pending);
@@ -2241,5 +2338,87 @@ mod tests {
         assert_eq!(drained[0], 999);
         assert_eq!(drained[1], 5);
         assert_eq!(*drained.last().unwrap(), MAX_ORDERED_RAISES + 4);
+    }
+
+    #[test]
+    fn set_padding_shifts_cached_frame_by_padding_delta() {
+        let os_rect = IRect::new(100, 50, 900, 650);
+        let mut frame = os_rect;
+        let (mut h, mut v) = (0, 0);
+
+        apply_window_padding(&mut frame, &mut h, &mut v, WindowPadding::Horizontal(10));
+        apply_window_padding(&mut frame, &mut h, &mut v, WindowPadding::Vertical(6));
+        assert_eq!(frame, IRect::new(90, 44, 910, 656));
+        assert_eq!((h, v), (10, 6));
+
+        // Changing padding again preserves the underlying OS rect invariant.
+        apply_window_padding(&mut frame, &mut h, &mut v, WindowPadding::Horizontal(4));
+        apply_window_padding(&mut frame, &mut h, &mut v, WindowPadding::Vertical(0));
+        assert_eq!(frame, IRect::new(96, 50, 904, 650));
+
+        // Removing padding restores the exact OS rect.
+        apply_window_padding(&mut frame, &mut h, &mut v, WindowPadding::Horizontal(0));
+        assert_eq!(frame, os_rect);
+    }
+
+    #[test]
+    fn enhanced_ui_periodic_restore_dispatches_off_caller_thread() {
+        let pid: Pid = 175_012;
+        let state = enhanced_ui_state(pid);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let caller_thread = thread::current().id();
+        let ran_on_different_thread = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran_on_different_thread);
+        {
+            let mut locked = state.lock().unwrap();
+            locked.restore_pending = true;
+            locked.deferred_restore = Some((
+                Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+                Box::new(move || {
+                    flag.store(thread::current().id() != caller_thread, Ordering::Relaxed);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                }),
+            ));
+        }
+
+        // Must return immediately without blocking on the slow restore callback.
+        restore_deferred_enhanced_ui(false);
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background task started restore");
+        assert!(
+            try_lock_recover(&state).is_none(),
+            "background task must hold the PID lock across restoration"
+        );
+        // Calling again while in-flight must not spawn a duplicate or block.
+        restore_deferred_enhanced_ui(false);
+
+        let _ = release_tx.send(());
+        // Wait for the background task to finish and clear `restore_in_flight`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(locked) = state.try_lock()
+                && !locked.restore_in_flight
+                && locked.deferred_restore.is_none()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let locked = state.lock().unwrap();
+            assert!(!locked.restore_in_flight);
+            assert!(!locked.restore_pending);
+            assert!(locked.deferred_restore.is_none());
+        }
+        assert!(ran_on_different_thread.load(Ordering::Relaxed));
+        forget_enhanced_ui_state(pid);
     }
 }

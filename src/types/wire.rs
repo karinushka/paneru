@@ -145,6 +145,14 @@ pub enum Request {
     ScriptState(ScriptStateRequest),
     /// Ask for state events to be pushed as they happen.
     Subscribe,
+    /// Let key presses that match a binding through to the frontmost app, for
+    /// this many milliseconds from now; 0 ends it. For a client that takes the
+    /// keys itself while it is up, as a switcher does: renewed while it lasts,
+    /// it runs out by itself should the client die, and after ten seconds
+    /// however long was asked for. There is one hold for all clients, and the
+    /// last request sets it: it is meant for one overlay at a time.
+    /// Fire-and-forget.
+    HoldKeys(u32),
 }
 
 /// What a client wants of the script-state store.
@@ -275,6 +283,7 @@ mod tests {
             },
         ]));
         round_trip(&Request::Subscribe);
+        round_trip(&Request::HoldKeys(600));
         round_trip(&Request::ScriptState(ScriptStateRequest::Get {
             key: "pads.term".to_string(),
         }));

@@ -5,12 +5,18 @@
 //! connect to that name and send it a [`Request`]. Each one is turned into an
 //! [`Event`] for the world, and the ones that expect an answer carry a reply
 //! channel the answering system fills in.
+//!
+//! [`Request::HoldKeys`] is the exception: it goes straight to
+//! [`platform::input`](crate::platform::input) from this thread, so that the
+//! event tap lets the very next key through, and a client renewing its hold
+//! doesn't wake the world each time.
 
 use crate::types::wire::{self, Delivery, Reply as MachReply, Request, service_name};
 use bevy::tasks::{IoTaskPool, TaskPool};
 use futures_lite::StreamExt;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use tracing::{error, warn};
 
 use crate::errors::Result;
@@ -122,6 +128,10 @@ impl CommandReader {
                 });
             }
 
+            Request::HoldKeys(millis) => {
+                crate::platform::input::hold_keys(hold_span(millis));
+            }
+
             Request::Subscribe => {
                 if let Some(subscriber) = subscriber {
                     send(
@@ -138,6 +148,14 @@ impl CommandReader {
             }
         }
     }
+}
+
+/// The longest a client's hold lasts unless renewed, so that a client which
+/// asks for a long one and dies doesn't leave it in place.
+const MAX_HOLD: Duration = Duration::from_secs(10);
+
+fn hold_span(millis: u32) -> Duration {
+    Duration::from_millis(millis.into()).min(MAX_HOLD)
 }
 
 /// Sends an event that expects no answer.
@@ -190,4 +208,16 @@ fn answer(
             }
         })
         .detach();
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn a_hold_is_capped() {
+        assert_eq!(hold_span(0), Duration::ZERO);
+        assert_eq!(hold_span(600), Duration::from_millis(600));
+        assert_eq!(hold_span(u32::MAX), MAX_HOLD);
+    }
 }

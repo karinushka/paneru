@@ -58,6 +58,7 @@ pub use windows::MockWindowApi;
 
 pub(crate) mod app;
 mod display;
+mod focus_switch;
 pub mod position_writer;
 mod process;
 mod skylight;

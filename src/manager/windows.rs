@@ -25,16 +25,16 @@ use stdext::function_name;
 use stdext::sync::rw_lock::RwLockExt;
 use tracing::{Level, debug, instrument, trace, warn};
 
+use super::focus_switch;
 use super::skylight::{
-    _AXUIElementGetWindow, _SLPSSetFrontProcessWithOptions, AXUIElementCopyAttributeValue,
-    AXUIElementIsAttributeSettable, AXUIElementPerformAction, AXUIElementSetAttributeValue,
-    SLPSPostEventRecordTo, SLSWindowIteratorAdvance,
+    _AXUIElementGetWindow, AXUIElementCopyAttributeValue, AXUIElementIsAttributeSettable,
+    AXUIElementPerformAction, AXUIElementSetAttributeValue, SLSWindowIteratorAdvance,
 };
 use crate::config::Config;
 use crate::errors::{Error, Result};
 use crate::manager::position_writer::{PositionWrite, WriteOutcome};
 use crate::manager::{Origin, Size, irect_from, origin_to};
-use crate::platform::{OSStatus, Pid, ProcessSerialNumber, WinID, macos_major_version};
+use crate::platform::{OSStatus, Pid, ProcessSerialNumber, WinID};
 use crate::util::{AXUIAttributes, AXUIWrapper, MacResult};
 
 /// The registry lock only looks up per-app locks; AX calls never hold it.
@@ -780,10 +780,6 @@ pub fn try_ax_window_id(element_ref: AXUIElementRef) -> Option<WinID> {
     Some(window_id)
 }
 
-// const CPS_ALL_WINDOWS: u32 = 0x100;
-const CPS_USER_GENERATED: u32 = 0x200;
-// const CPS_NO_WINDOWS: u32 = 0x400;
-
 /// What it takes to move one window over accessibility. Holds no frame, so it
 /// can be shared with another thread while the [`WindowOS`] stays in the world.
 #[derive(Debug)]
@@ -1148,33 +1144,6 @@ impl WindowOS {
             self.frame.max = self.frame.min + size;
         }
     }
-
-    /// Makes the window the key window for its application by sending synthesized events.
-    ///
-    /// # Arguments
-    ///
-    /// * `psn` - The process serial number of the application.
-    fn make_key_window(&self, psn: &ProcessSerialNumber) {
-        // Reason: On macOS 14 (Sonoma), CGSEncodeEventRecord serializes the raw event
-        // buffer via NSKeyedArchiver, misinterpreting 0xFF fill as an ObjC class pointer,
-        // causing SIGABRT. See https://github.com/karinushka/paneru/issues/123
-        if macos_major_version() == 14 {
-            debug!("make_key_window: skipped on macOS 14 (Sonoma) to prevent crash");
-            return;
-        }
-        let window_id = self.id();
-        let mut event_bytes = [0u8; 0xf8];
-        event_bytes[0x04] = 0xf8;
-        event_bytes[0x3a] = 0x10;
-        event_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
-        event_bytes[0x20..0x30].fill(0xff);
-
-        event_bytes[0x08] = 0x01;
-        unsafe { SLPSPostEventRecordTo(psn, event_bytes.as_ptr().cast()) };
-
-        event_bytes[0x08] = 0x02;
-        unsafe { SLPSPostEventRecordTo(psn, event_bytes.as_ptr().cast()) };
-    }
 }
 
 impl WindowApi for WindowOS {
@@ -1472,31 +1441,10 @@ impl WindowApi for WindowOS {
         let window_id = self.id();
         debug!("{window_id}");
         if focused_psn == psn && currently_focused.id() != window_id {
-            let mut event_bytes = [0u8; 0xf8];
-            event_bytes[0x04] = 0xf8;
-            event_bytes[0x08] = 0x0d;
-
-            event_bytes[0x8a] = 0x02;
-            event_bytes[0x3c..0x40].copy_from_slice(&currently_focused.id().to_ne_bytes());
-            unsafe {
-                SLPSPostEventRecordTo(&focused_psn, event_bytes.as_ptr().cast());
-            }
-
-            // Artificially delay the activation. This is necessary because some
-            // applications appear to be confused if both of the events appear instantaneously.
-            thread::sleep(Duration::from_millis(20));
-
-            event_bytes[0x8a] = 0x01;
-            event_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
-            unsafe {
-                SLPSPostEventRecordTo(&psn, event_bytes.as_ptr().cast());
-            }
+            focus_switch::focus_within_app(psn, currently_focused.id(), window_id);
+        } else {
+            focus_switch::focus(psn, window_id);
         }
-
-        unsafe {
-            _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
-        }
-        self.make_key_window(&psn);
     }
 
     /// Focuses the window and raises it to the front.
@@ -1507,11 +1455,7 @@ impl WindowApi for WindowOS {
     /// apps cannot stall the main loop or `CGEventTap`.
     #[instrument(level = Level::DEBUG)]
     fn focus_with_raise(&self, psn: ProcessSerialNumber) {
-        let window_id = self.id();
-        unsafe {
-            _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
-        }
-        self.make_key_window(&psn);
+        focus_switch::focus(psn, self.id());
         AX_RAISE_WORKER.enqueue_focus(self.ax_element.clone());
     }
 

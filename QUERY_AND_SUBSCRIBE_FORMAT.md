@@ -362,3 +362,20 @@ work can continue after it arrives. Subscribe for changes to the shared layout.
 Send `"AwaitLayout"` to wait until layout motion is idle (up to two seconds).
 Paneru replies with `"LayoutWaitComplete"` both when motion settles and when the
 two-second timeout expires.
+
+## Client input
+
+A client that draws its own switcher or overview can take the keys from Paneru
+while it is up. The request is fire-and-forget, and gives a hold in milliseconds:
+
+```json
+{"HoldKeys":1000}
+```
+
+- `HoldKeys` lets key presses that match a binding, and scrolls with the
+  `[swipe.scroll]` modifier held, through to the frontmost app.
+
+A hold lasts ten seconds at most, so a client renews it while it is up and it
+runs out by itself if the client dies. Sending `0` ends it. There is one hold
+for all clients and the last request sets it, so one client's `0` also ends
+another's: it is meant for one overlay at a time.

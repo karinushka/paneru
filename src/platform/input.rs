@@ -18,7 +18,7 @@ use std::marker::PhantomPinned;
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use stdext::function_name;
@@ -56,6 +56,42 @@ pub fn set_focused_passthrough(keys: Vec<(u8, Modifiers)>) {
         return;
     }
     FOCUSED_PASSTHROUGH.store(Arc::new(keys));
+}
+
+/// When the keys a client holds are let through till, as milliseconds since
+/// [`HOLD_EPOCH`]; 0 when none are held.
+static KEYS_HELD_UNTIL: AtomicU64 = AtomicU64::new(0);
+static HOLD_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Let bound key presses and modifier scrolls through for `span` from now, or
+/// no longer with zero:
+/// [`wire::Request::HoldKeys`](crate::types::wire::Request::HoldKeys).
+pub fn hold_keys(span: Duration) {
+    let now = HOLD_EPOCH.elapsed().as_millis();
+    let until = if span.is_zero() {
+        0
+    } else {
+        u64::try_from(now + span.as_millis()).unwrap_or(u64::MAX)
+    };
+    let was = KEYS_HELD_UNTIL.swap(until, Ordering::Relaxed);
+    let was_held = was != 0 && u128::from(was) > now;
+    let is_held = until != 0 && u128::from(until) > now;
+    if was_held != is_held {
+        info!("keys {}", if is_held { "held" } else { "released" });
+    }
+}
+
+/// Whether a client holds the keys now.
+fn keys_held() -> bool {
+    let until = KEYS_HELD_UNTIL.load(Ordering::Relaxed);
+    if until == 0 {
+        return false;
+    }
+    if u128::from(until) > HOLD_EPOCH.elapsed().as_millis() {
+        return true;
+    }
+    let _ = KEYS_HELD_UNTIL.compare_exchange(until, 0, Ordering::Relaxed, Ordering::Relaxed);
+    false
 }
 
 /// Escape's key code.
@@ -802,6 +838,10 @@ impl InputHandler {
             return true;
         }
 
+        // A client holding the keys also owns the modifier's wheel.
+        if keys_held() {
+            return false;
+        }
         let flags = CGEvent::flags(Some(event));
         let modifiers = get_pointer_modifiers(flags);
 
@@ -1230,6 +1270,10 @@ impl InputHandler {
                 .send(event)
                 .inspect_err(|err| error!("Error sending overview key event: {err}"))
                 .is_ok();
+        }
+
+        if keys_held() {
+            return false;
         }
 
         keycode
@@ -2266,10 +2310,15 @@ mod tests {
         assert!(!should_intercept_empty_gesture(2, 3));
     }
 
+    static KEYS_HELD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn overview_intercepts_escape_and_return_even_without_key_window_focus() {
         use std::sync::atomic::Ordering;
 
+        let _keys_guard = KEYS_HELD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = crate::overview::OVERVIEW_OPEN_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2614,5 +2663,74 @@ mod tests {
             drain_events(&receiver).as_slice(),
             [Event::OverviewSwipeEnd]
         ));
+    }
+
+    fn option_notch() -> CFRetained<CGEvent> {
+        let notch = CGEvent::new_scroll_wheel_event2(
+            None,
+            objc2_core_graphics::CGScrollEventUnit::Line,
+            1,
+            1,
+            0,
+            0,
+        )
+        .expect("a scroll event");
+        CGEvent::set_flags(Some(&notch), CGEventFlags::MaskAlternate);
+        notch
+    }
+
+    #[test]
+    fn held_keys_are_let_through_till_released_or_run_out() {
+        let _keys_guard = KEYS_HELD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An open overview takes the wheel before a hold is looked at.
+        let _overview_guard = crate::overview::OVERVIEW_OPEN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = scopeguard::guard((), |()| hold_keys(Duration::ZERO));
+        let (sender, events) = EventSender::new();
+        let config = Config::try_from(
+            "[swipe.scroll]\nmodifier = 'alt'\n[bindings]\nwindow_focus_west = \"cmd - h\"\n",
+        )
+        .expect("valid test config");
+        let mut input = InputHandler::new(sender, config, Arc::new(AtomicBool::new(false)));
+        let notch = option_notch();
+        assert!(!keys_held());
+        assert!(
+            input.handle_scroll_wheel(&notch),
+            "the strip's, with nothing held"
+        );
+        assert!(matches!(events.try_recv(), Ok(Event::Scroll { .. })));
+        assert!(
+            input.handle_keypress(4, Modifiers::LCMD),
+            "bound key intercepted with nothing held"
+        );
+        assert!(matches!(events.try_recv(), Ok(Event::Command { .. })));
+        hold_keys(Duration::from_secs(60));
+        assert!(keys_held());
+        assert!(
+            !input.handle_scroll_wheel(&notch),
+            "the client's view's, while it holds the keys"
+        );
+        assert!(
+            !input.handle_keypress(4, Modifiers::LCMD),
+            "bound key passed through while held"
+        );
+        assert!(events.try_recv().is_err(), "and the strip doesn't move");
+        hold_keys(Duration::ZERO);
+        assert!(!keys_held(), "released");
+        assert!(input.handle_scroll_wheel(&notch), "the strip's again");
+        assert!(
+            input.handle_keypress(4, Modifiers::LCMD),
+            "bound key intercepted again after release"
+        );
+        hold_keys(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !keys_held(),
+            "run out, as when the client that held them died"
+        );
+        assert_eq!(KEYS_HELD_UNTIL.load(Ordering::Relaxed), 0);
     }
 }

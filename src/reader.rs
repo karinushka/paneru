@@ -132,6 +132,10 @@ impl CommandReader {
                 crate::platform::input::hold_keys(hold_span(millis));
             }
 
+            Request::InstantMoves(millis) => {
+                send(&events, Event::InstantMoves(hold_span(millis)));
+            }
+
             Request::Subscribe => {
                 if let Some(subscriber) = subscriber {
                     send(

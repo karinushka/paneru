@@ -4,6 +4,7 @@ use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::query::{Added, Changed, Has, Or, QueryFilter, With, Without};
+use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{
     Commands, Local, NonSend, NonSendMut, Populated, Query, Res, ResMut, Single,
 };
@@ -1021,6 +1022,53 @@ fn ease_out_factor(rate: f64, delta: f64) -> f32 {
     (1.0 - (-rate * delta).exp()).clamp(0.0, 1.0) as f32
 }
 
+/// Till when windows move and resize at once instead of animating there, while
+/// a client shows the layout itself over them, as an overview does: what they
+/// would slide through is hidden, and every frame of a resize waits for the
+/// app to take it. Moves don't: they go through the [`PositionWriter`].
+/// [`Request::InstantMoves`](crate::types::wire::Request::InstantMoves).
+/// Counted in [`Time::elapsed`].
+#[derive(Default, Resource)]
+pub(crate) struct InstantMoves(Option<Duration>);
+
+impl InstantMoves {
+    fn live(&self, now: Duration) -> bool {
+        self.0.is_some_and(|until| now < until)
+    }
+
+    /// The fraction of the way a frame takes: all of it while live.
+    fn factor(&self, rate: f64, time: &Time) -> f32 {
+        if self.live(time.elapsed()) {
+            1.0
+        } else {
+            ease_out_factor(rate, time.delta_secs_f64())
+        }
+    }
+}
+
+pub(super) fn has_instant_moves_event(mut events: MessageReader<Event>) -> bool {
+    crate::ecs::drain_any_message(&mut events, |event| matches!(event, Event::InstantMoves(_)))
+}
+
+/// Takes a client's [`Event::InstantMoves`].
+pub(super) fn take_instant_moves(
+    mut messages: MessageReader<Event>,
+    mut instant: ResMut<InstantMoves>,
+    time: Res<Time>,
+) {
+    let now = time.elapsed();
+    for message in messages.read() {
+        let Event::InstantMoves(span) = message else {
+            continue;
+        };
+        let was = instant.live(now);
+        instant.0 = (!span.is_zero()).then(|| now.saturating_add(*span));
+        if was != instant.live(now) {
+            info!("moves {}", if was { "animated" } else { "instant" });
+        }
+    }
+}
+
 fn step_animated_property<Marker: bevy::ecs::component::Component>(
     entity: Entity,
     current: &mut IVec2,
@@ -1056,13 +1104,14 @@ pub(super) fn animate_entities(
     )>,
     time: Res<Time>,
     config: Res<Config>,
+    instant: Res<InstantMoves>,
     mut commands: Commands,
     mut progress: Local<EntityHashMap<AnimationProgress>>,
 ) {
     progress.retain(|entity, _| animate.contains(*entity));
     // Frame-rate-independent exponential smoothing (ease-out).
     // `animation_speed` is the decay rate (per second); higher = snappier.
-    let t = ease_out_factor(config.animation_speed(), time.delta_secs_f64());
+    let t = instant.factor(config.animation_speed(), &time);
 
     for (mut position, entity, marker) in animate {
         step_animated_property::<RepositionMarker>(
@@ -1087,11 +1136,12 @@ pub(super) fn animate_resize_entities(
     )>,
     time: Res<Time>,
     config: Res<Config>,
+    instant: Res<InstantMoves>,
     mut commands: Commands,
     mut progress: Local<EntityHashMap<AnimationProgress>>,
 ) {
     progress.retain(|entity, _| animate.contains(*entity));
-    let t = ease_out_factor(config.animation_speed(), time.delta_secs_f64());
+    let t = instant.factor(config.animation_speed(), &time);
 
     for (mut bounds, entity, marker) in animate {
         step_animated_property::<ResizeMarker>(
@@ -3343,5 +3393,111 @@ mod parked_escape_tests {
         assert!(!parked_window_escaped(false, target, up));
         assert!(parked_window_escaped(true, target, down));
         assert!(!parked_window_escaped(false, target, down));
+    }
+
+    #[test]
+    fn instant_moves_returns_full_step_while_live_then_resets_and_expires() {
+        use super::{InstantMoves, ease_out_factor};
+        use bevy::time::Time;
+        use std::time::Duration;
+
+        let mut time = Time::<()>::default();
+        time.advance_by(Duration::from_millis(16));
+        let eased = ease_out_factor(12.0, 0.016);
+        let is = |instant: &InstantMoves, time: &Time, expected: f32| {
+            (instant.factor(12.0, time) - expected).abs() < f32::EPSILON
+        };
+
+        let mut instant = InstantMoves::default();
+        assert!(is(&instant, &time, eased));
+
+        instant.0 = Some(time.elapsed() + Duration::from_millis(20));
+        assert!(is(&instant, &time, 1.0));
+        time.advance_by(Duration::from_millis(16));
+        assert!(is(&instant, &time, 1.0));
+        time.advance_by(Duration::from_millis(16));
+        assert!(is(&instant, &time, eased));
+
+        instant.0 = Some(time.elapsed() + Duration::from_secs(60));
+        assert!(is(&instant, &time, 1.0));
+        instant.0 = None;
+        assert!(is(&instant, &time, eased));
+    }
+
+    #[test]
+    fn take_instant_moves_snaps_reposition_and_resize_in_one_frame() {
+        use super::{
+            Bounds, Config, Event, InstantMoves, Position, RepositionMarker, ResizeMarker,
+            animate_entities, animate_resize_entities, has_instant_moves_event, take_instant_moves,
+        };
+        use crate::manager::Size;
+        use bevy::app::{App, PreUpdate, Update};
+        use bevy::ecs::message::Messages;
+        use bevy::ecs::schedule::IntoScheduleConfigs;
+        use bevy::time::Time;
+        use std::time::Duration;
+
+        let mut app = App::new();
+        app.insert_resource(Config::try_from("[options]\nanimation_speed = 12.0\n").unwrap());
+        app.insert_resource(Time::<()>::default());
+        app.init_resource::<InstantMoves>();
+        app.init_resource::<Messages<Event>>();
+        app.add_systems(
+            PreUpdate,
+            take_instant_moves.run_if(has_instant_moves_event),
+        );
+        app.add_systems(Update, (animate_entities, animate_resize_entities));
+
+        // While instant moves are live, reposition and resize finish in one frame.
+        app.world_mut()
+            .resource_mut::<Messages<Event>>()
+            .write(Event::InstantMoves(Duration::from_secs(60)));
+        let snapped = app
+            .world_mut()
+            .spawn((
+                Position(Origin::new(0, 0)),
+                Bounds(Size::new(100, 100)),
+                RepositionMarker(Origin::new(400, 200)),
+                ResizeMarker(Size::new(800, 600)),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(16));
+        app.update();
+
+        assert_eq!(
+            app.world().get::<Position>(snapped).unwrap().0,
+            Origin::new(400, 200)
+        );
+        assert_eq!(
+            app.world().get::<Bounds>(snapped).unwrap().0,
+            Size::new(800, 600)
+        );
+        assert!(app.world().get::<RepositionMarker>(snapped).is_none());
+        assert!(app.world().get::<ResizeMarker>(snapped).is_none());
+
+        // Sending Duration::ZERO restores easing.
+        app.world_mut()
+            .resource_mut::<Messages<Event>>()
+            .write(Event::InstantMoves(Duration::ZERO));
+        let eased = app
+            .world_mut()
+            .spawn((
+                Position(Origin::new(0, 0)),
+                Bounds(Size::new(100, 100)),
+                RepositionMarker(Origin::new(400, 200)),
+                ResizeMarker(Size::new(800, 600)),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(16));
+        app.update();
+
+        assert!(app.world().get::<RepositionMarker>(eased).is_some());
+        assert!(app.world().get::<ResizeMarker>(eased).is_some());
+        assert!(app.world().get::<Position>(eased).unwrap().0.x < 400);
+        assert!(app.world().get::<Bounds>(eased).unwrap().0.x < 800);
     }
 }

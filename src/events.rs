@@ -323,6 +323,10 @@ pub enum Event {
         request: ScriptStateRequest,
         respond_to: Reply,
     },
+
+    /// A client wants windows moved at once for this long from now, or
+    /// animated again with zero: [`InstantMoves`](crate::ecs::systems::InstantMoves).
+    InstantMoves(std::time::Duration),
 }
 
 /// `EventSender` is a thin wrapper around a `std::sync::mpsc::Sender` for `Event`s.

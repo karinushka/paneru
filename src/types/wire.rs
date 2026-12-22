@@ -153,6 +153,13 @@ pub enum Request {
     /// last request sets it: it is meant for one overlay at a time.
     /// Fire-and-forget.
     HoldKeys(u32),
+    /// Move and resize windows at once rather than animating them, for this
+    /// many milliseconds from now; 0 ends it. For a client that shows the
+    /// layout itself over the windows, as an overview does: renewed while it
+    /// lasts, it runs out by itself should the client die, and after ten
+    /// seconds however long was asked for. As with [`Request::HoldKeys`], there
+    /// is one for all clients, and the last request sets it. Fire-and-forget.
+    InstantMoves(u32),
 }
 
 /// What a client wants of the script-state store.
@@ -284,6 +291,7 @@ mod tests {
         ]));
         round_trip(&Request::Subscribe);
         round_trip(&Request::HoldKeys(600));
+        round_trip(&Request::InstantMoves(600));
         round_trip(&Request::ScriptState(ScriptStateRequest::Get {
             key: "pads.term".to_string(),
         }));

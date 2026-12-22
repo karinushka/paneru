@@ -330,8 +330,12 @@ pub fn register_systems(app: &mut bevy::app::App) {
             systems::window_creation_event
                 .in_set(PreUpdateSet::Dispatch)
                 .run_if(on_message::<Event>),
+            systems::take_instant_moves
+                .in_set(PreUpdateSet::Dispatch)
+                .run_if(systems::has_instant_moves_event),
         ),
     );
+    app.init_resource::<systems::InstantMoves>();
     app.add_systems(
         Update,
         (

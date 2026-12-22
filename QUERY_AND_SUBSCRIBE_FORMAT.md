@@ -366,16 +366,19 @@ two-second timeout expires.
 ## Client input
 
 A client that draws its own switcher or overview can take the keys from Paneru
-while it is up. The request is fire-and-forget, and gives a hold in milliseconds:
+and skip its animations while it is up. Both requests are fire-and-forget, and
+give a hold in milliseconds:
 
 ```json
 {"HoldKeys":1000}
+{"InstantMoves":1000}
 ```
 
 - `HoldKeys` lets key presses that match a binding, and scrolls with the
   `[swipe.scroll]` modifier held, through to the frontmost app.
+- `InstantMoves` moves and resizes windows at once instead of animating them.
 
 A hold lasts ten seconds at most, so a client renews it while it is up and it
-runs out by itself if the client dies. Sending `0` ends it. There is one hold
-for all clients and the last request sets it, so one client's `0` also ends
-another's: it is meant for one overlay at a time.
+runs out by itself if the client dies. Sending `0` ends it. There is one hold of
+each kind for all clients and the last request sets it, so one client's `0` also
+ends another's: they are meant for one overlay at a time.

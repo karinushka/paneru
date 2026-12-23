@@ -239,7 +239,7 @@ pub(super) fn register(app: &mut App) {
                 .run_if(|drag: Res<WindowDrag>| drag.press.is_some()),
             report_landing
                 .in_set(UpdateSet::Housekeeping)
-                .run_if(|drag: Res<WindowDrag>| drag.press.is_some() || drag.landing.is_some()),
+                .run_if(|drag: Res<WindowDrag>| drag.dragging() || drag.landing.is_some()),
         ),
     );
 }
@@ -943,10 +943,9 @@ fn report_landing(
             let origin = layout_position.0 + reposition.map_or(position.0, |target| target.0);
             let size = resize.map_or(bounds.0, |resize| resize.0);
             let padding = IVec2::new(window.horizontal_padding(), window.vertical_padding());
-            Some((
-                window.id(),
-                IRect::from_corners(origin + padding, origin + size - padding),
-            ))
+            let min = origin + padding;
+            let max = (origin + size - padding).max(min);
+            Some((window.id(), IRect::from_corners(min, max)))
         });
     if drag.landing != landing {
         drag.landing = landing;

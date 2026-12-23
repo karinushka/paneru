@@ -365,11 +365,15 @@ fn state_query_handler(mut messages: MessageReader<Event>, state: QueryStatePara
 fn state_subscribe_handler(
     mut messages: MessageReader<Event>,
     mut subscribers: ResMut<StateSubscribers>,
+    mut cache: ResMut<StateBroadcastCache>,
 ) {
     for event in messages.read() {
         let Event::StateSubscribe { subscriber } = event else {
             continue;
         };
+        if subscribers.streams.is_empty() {
+            cache.dragging = None;
+        }
         subscribers.streams.push(Subscriber {
             channel: SubscriberChannel::Wire(subscriber.clone()),
             alive: Arc::new(AtomicBool::new(true)),
@@ -525,23 +529,35 @@ fn state_event_broadcast_handler(
     let landing = drag.landing();
     let previous = std::mem::replace(&mut cache.dragging, landing);
     if previous != landing {
-        let ended = previous
-            .filter(|(old, _)| landing.is_none_or(|(new, _)| new != *old))
-            .map(|(window_id, _)| StateEvent::WindowDragged {
-                window_id,
-                landing: None,
-            });
-        let moved = landing.map(|(window_id, frame)| StateEvent::WindowDragged {
-            window_id,
-            landing: Some(Frame {
-                x: frame.min.x,
-                y: frame.min.y,
-                width: frame.width(),
-                height: frame.height(),
-            }),
-        });
-        let drag_events = ended.into_iter().chain(moved).collect::<Vec<_>>();
-        send(&mut subscribers, &drag_events);
+        if let Some((window_id, _)) =
+            previous.filter(|(old, _)| landing.is_none_or(|(new, _)| new != *old))
+        {
+            send(
+                &mut subscribers,
+                std::slice::from_ref(&StateEvent::WindowDragged {
+                    window_id,
+                    landing: None,
+                }),
+            );
+        }
+        if let Some((window_id, frame)) = landing {
+            send(
+                &mut subscribers,
+                std::slice::from_ref(&StateEvent::WindowDragged {
+                    window_id,
+                    landing: Some(Frame {
+                        x: frame.min.x,
+                        y: frame.min.y,
+                        width: frame.width(),
+                        height: frame.height(),
+                    }),
+                }),
+            );
+        }
+        if subscribers.streams.is_empty() {
+            cache.dragging = None;
+            return;
+        }
     }
 
     let census_changed = state.desktop_census_changed();
@@ -600,26 +616,31 @@ fn state_event_broadcast_handler(
     }
 
     send(&mut subscribers, &outgoing);
+    if subscribers.streams.is_empty() {
+        cache.dragging = None;
+    }
 }
 
 /// Pushes `events` to every live subscriber.
 fn send(subscribers: &mut StateSubscribers, events: &[StateEvent]) {
     // Each send is non-blocking and bounded, so a stalled reader just drops the
-    // event instead of blocking the main thread; an exited subscriber is
-    // marked below and reaped here on the next broadcast.
+    // event instead of blocking the main thread; exited subscribers are reaped
+    // immediately so the broadcast system can go idle once all peers leave.
     subscribers
         .streams
         .retain(|subscriber| subscriber.alive.load(Ordering::Relaxed));
 
+    let mut any_dead = false;
     for subscriber in &subscribers.streams {
         for event in events {
             match subscriber.channel.try_send(event) {
                 Ok(()) => {}
-                // The subscriber's process is gone; reaped on the next
-                // broadcast. This is a real signal from the kernel rather than
-                // a write error a merely slow reader would also produce.
+                // The subscriber's process is gone; reaped right after this
+                // pass. This is a real signal from the kernel rather than a
+                // write error a merely slow reader would also produce.
                 Err(wire::Error::PeerGone) => {
                     subscriber.alive.store(false, Ordering::Relaxed);
+                    any_dead = true;
                     break;
                 }
                 // Alive but not keeping up. The event is lost; the subscriber
@@ -627,6 +648,11 @@ fn send(subscribers: &mut StateSubscribers, events: &[StateEvent]) {
                 Err(err) => warn!("pushing broadcast event: {err}"),
             }
         }
+    }
+    if any_dead {
+        subscribers
+            .streams
+            .retain(|subscriber| subscriber.alive.load(Ordering::Relaxed));
     }
 }
 
@@ -1370,6 +1396,146 @@ mod tests {
         });
         harness.advance(Duration::from_millis(500));
         assert_eq!(landings(), [(0, None)]);
+    }
+
+    #[test]
+    fn canceling_a_title_bar_drag_emits_null_landing() {
+        use std::time::Duration;
+
+        use objc2_core_foundation::CGPoint;
+
+        use crate::events::MouseButton;
+        use crate::manager::Origin;
+        use crate::platform::Modifiers;
+        use crate::tests::TestHarness;
+
+        let mut harness = TestHarness::new().with_windows(3);
+        harness.advance(Duration::from_millis(500));
+        let (_, rx) = attach_primed_subscriber(&mut harness);
+        let landings = || {
+            drain_subscriber(&rx)
+                .into_iter()
+                .filter_map(|event| match event {
+                    StateEvent::WindowDragged { window_id, landing } => {
+                        Some((window_id, landing.map(|frame| frame.x)))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let button = MouseButton::Left;
+        let modifiers = Modifiers::empty();
+        let point = |x: i32| CGPoint::new(x.into(), 30.0);
+
+        harness.world().write_message(Event::MouseDown {
+            point: point(200),
+            modifiers,
+            button,
+        });
+        harness.advance(Duration::from_millis(20));
+        for moved in (50..=500).step_by(50) {
+            harness.world().write_message(Event::MouseDragged {
+                button,
+                point: point(200 + moved),
+                modifiers,
+            });
+            harness.mock_state.os_move_window(0, Origin::new(moved, 20));
+            harness.advance(Duration::from_millis(20));
+        }
+        harness.advance(Duration::from_millis(200));
+        assert_eq!(landings(), [(0, Some(0)), (0, Some(400))]);
+
+        harness.world().write_message(Event::CancelDrag);
+        harness.advance(Duration::from_millis(200));
+        assert_eq!(landings(), [(0, None)]);
+    }
+
+    #[test]
+    fn disconnecting_mid_drag_does_not_leak_stale_end_event_to_next_subscriber() {
+        use std::time::Duration;
+
+        use objc2_core_foundation::CGPoint;
+
+        use crate::events::MouseButton;
+        use crate::manager::Origin;
+        use crate::platform::Modifiers;
+        use crate::tests::TestHarness;
+
+        let mut harness = TestHarness::new().with_windows(3);
+        harness.advance(Duration::from_millis(500));
+        let (_, rx_first) = attach_primed_subscriber(&mut harness);
+
+        let button = MouseButton::Left;
+        let modifiers = Modifiers::empty();
+        let point = |x: i32| CGPoint::new(x.into(), 30.0);
+
+        // Start a drag so the first subscriber receives an active landing.
+        harness.world().write_message(Event::MouseDown {
+            point: point(200),
+            modifiers,
+            button,
+        });
+        harness.advance(Duration::from_millis(20));
+        harness.world().write_message(Event::MouseDragged {
+            button,
+            point: point(250),
+            modifiers,
+        });
+        harness.mock_state.os_move_window(0, Origin::new(50, 20));
+        harness.advance(Duration::from_millis(50));
+        assert!(
+            drain_subscriber(&rx_first)
+                .into_iter()
+                .any(|event| matches!(
+                    event,
+                    StateEvent::WindowDragged {
+                        landing: Some(_),
+                        ..
+                    }
+                )),
+            "setup: first subscriber received initial drag landing"
+        );
+
+        // First subscriber disconnects mid-drag; another drag update reaps it.
+        drop(rx_first);
+        for moved in (100..=500).step_by(50) {
+            harness.world().write_message(Event::MouseDragged {
+                button,
+                point: point(200 + moved),
+                modifiers,
+            });
+            harness.mock_state.os_move_window(0, Origin::new(moved, 20));
+            harness.advance(Duration::from_millis(20));
+        }
+        assert!(
+            harness
+                .world()
+                .resource::<StateSubscribers>()
+                .streams
+                .is_empty(),
+            "dead subscriber must be reaped immediately"
+        );
+
+        // Finish the drag with no subscribers attached.
+        harness.world().write_message(Event::MouseUp {
+            point: point(700),
+            modifiers,
+            button,
+        });
+        harness.advance(Duration::from_millis(500));
+
+        // A later subscriber must not receive a stale `landing: null` for the finished drag.
+        let (_, rx_second) = attach_primed_subscriber(&mut harness);
+        harness.advance(Duration::from_millis(100));
+        let stale: Vec<_> = drain_subscriber(&rx_second)
+            .into_iter()
+            .filter(|event| matches!(event, StateEvent::WindowDragged { .. }))
+            .collect();
+        assert_eq!(
+            stale,
+            vec![],
+            "new subscriber must not receive a stale drag-end event from an earlier drag"
+        );
     }
 
     #[test]

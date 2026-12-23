@@ -13,6 +13,7 @@ use bevy::ecs::system::{
     Commands, Local, NonSend, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
 };
 use bevy::ecs::world::World;
+use bevy::math::IRect;
 use bevy::time::common_conditions::on_timer;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -28,7 +29,7 @@ use crate::ecs::drag::{ColumnInTransit, WindowDrag};
 use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{
     LayoutStrip, PARKED_STRIP_SLIVER, compensate_left_removal, origin_exposing,
-    remove_left_column_width,
+    remove_left_column_width, shift_origin_after_left_removal, strip_origin_for_window,
 };
 use crate::ecs::overview::OverviewInput;
 use crate::ecs::params::{ActiveDisplay, WindowCtx, Windows};
@@ -1461,19 +1462,18 @@ fn handle_virtual_window_moves(
             }
         };
 
-        // Preserve the source strip's scroll position for when the user returns.
-        if !stay
-            && let Ok(mut entity_commands) = commands.get_entity(source_entity)
-            && let Ok((_, _, position, ..)) = workspaces.get(source_entity)
-        {
-            entity_commands.try_insert(PreviousStripPosition {
-                origin: position.0,
-                focus: source_neighbour,
-            });
-        }
-
         // Move the window before moving markers to avoid being detected as a moved window.
         let focused = windows.focused().map(|(_, focused)| focused);
+        let return_focus = focused
+            .filter(|f| !moving_entities.contains(f))
+            .filter(|f| {
+                workspaces
+                    .get(source_entity)
+                    .is_ok_and(|(_, strip, ..)| strip.contains(*f))
+            })
+            .or(source_neighbour);
+        let mut source_saved_origin: Option<Origin> = None;
+
         for (
             entity,
             mut strip,
@@ -1492,9 +1492,15 @@ fn handle_virtual_window_moves(
                     None => strip.append_relocation_group(window_entity, group.as_ref()),
                 }
             } else {
-                let compensate_focus = (stay && active && previous.is_none())
-                    .then_some(focused)
-                    .flatten();
+                let compensate_focus = if stay {
+                    (active && previous.is_none()).then_some(focused).flatten()
+                } else if entity == source_entity {
+                    return_focus
+                } else {
+                    None
+                };
+                let mut saved_origin = (entity == source_entity && !stay)
+                    .then(|| reposition.as_deref().map_or(position.0, |r| r.0));
                 for &moving_entity in &moving_entities {
                     if !strip.contains(moving_entity) {
                         continue;
@@ -1505,19 +1511,58 @@ fn handle_virtual_window_moves(
                         compensate_focus,
                         &windows,
                     ) {
-                        let mut scrolling = scrollings.get_mut(entity).ok();
-                        compensate_left_removal(
-                            removed_width,
-                            &mut position,
-                            reposition.as_deref_mut(),
-                            scrolling.as_deref_mut(),
-                            has_manual_offset,
-                            viewport.min.x,
-                            &config,
-                        );
+                        if let Some(origin) = saved_origin.as_mut() {
+                            let clamp_left = !config.auto_center() && !has_manual_offset;
+                            origin.x = shift_origin_after_left_removal(
+                                origin.x,
+                                removed_width,
+                                viewport.min.x,
+                                clamp_left,
+                            );
+                        } else {
+                            let mut scrolling = scrollings.get_mut(entity).ok();
+                            compensate_left_removal(
+                                removed_width,
+                                &mut position,
+                                reposition.as_deref_mut(),
+                                scrolling.as_deref_mut(),
+                                has_manual_offset,
+                                viewport.min.x,
+                                &config,
+                            );
+                        }
                     }
                 }
+                if let Some(origin) = saved_origin {
+                    let adjusted = return_focus
+                        .and_then(|focus| {
+                            post_removal_strip_origin(
+                                &strip,
+                                focus,
+                                origin,
+                                viewport,
+                                active_display.bounds(),
+                                &windows,
+                                &config,
+                            )
+                        })
+                        .unwrap_or(viewport.min);
+                    source_saved_origin = Some(adjusted);
+                }
             }
+        }
+
+        // Preserve the source strip's adjusted scroll position for when the
+        // user returns: the offset from before the move belonged to the moved
+        // column and can otherwise strand `return_focus` off-screen.
+        if !stay
+            && let Some(origin) = source_saved_origin
+            && let Ok(mut entity_commands) = commands.get_entity(source_entity)
+        {
+            entity_commands.try_insert(PreviousStripPosition {
+                origin,
+                focus: return_focus,
+            });
         }
 
         // Scroll the destination so the inserted window keeps its exact x. Done
@@ -1574,6 +1619,44 @@ fn handle_virtual_window_moves(
             window_entity, target_idx
         );
     }
+}
+
+/// Recomputes a source strip's saved origin for `focus` right after removing
+/// a moved column, matching `reshuffle_layout_strip` so returning to the
+/// workspace (or opening the overview) never leaves `focus` scrolled off-screen.
+fn post_removal_strip_origin(
+    strip: &LayoutStrip,
+    focus: Entity,
+    current_origin: Origin,
+    viewport: IRect,
+    raw_display_bounds: IRect,
+    windows: &Windows,
+    config: &Config,
+) -> Option<Origin> {
+    let get_frame = |entity| windows.moving_frame(entity);
+    let mut focus_layout_x = None;
+    let mut total_strip_width = 0;
+    for (column, left_edge) in strip.column_positions(&get_frame) {
+        let width = column.width(&get_frame).unwrap_or(0);
+        if column.position_of(focus).is_some() {
+            focus_layout_x = Some(left_edge);
+        }
+        total_strip_width = left_edge + width;
+    }
+    let layout = Origin::new(focus_layout_x?, 0);
+    let size = windows.moving_frame(focus)?.size();
+    let center_x = config.auto_center().then(|| raw_display_bounds.center().x);
+    let edge_clamp_width =
+        (!config.auto_center() && !config.continuous_swipe() && total_strip_width > 0)
+            .then_some(total_strip_width);
+    Some(strip_origin_for_window(
+        layout,
+        size,
+        current_origin,
+        viewport,
+        center_x,
+        edge_clamp_width,
+    ))
 }
 
 /// Picks where in `strip` a window currently at on-screen x `moved_left` should

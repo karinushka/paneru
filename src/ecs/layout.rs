@@ -199,6 +199,38 @@ pub(crate) fn origin_exposing(
     clamp_origin_to_viewport(layout + origin, size, viewport) - layout
 }
 
+/// Computes the strip origin for a window of `size` at `layout` within
+/// `viewport`, optionally centering it on `center_x` and enforcing the edge
+/// invariant against `edge_clamp_width` when set.
+#[must_use]
+pub(crate) fn strip_origin_for_window(
+    layout: Origin,
+    size: Size,
+    current_origin: Origin,
+    viewport: IRect,
+    center_x: Option<i32>,
+    edge_clamp_width: Option<i32>,
+) -> Origin {
+    let mut desired_min = layout + current_origin;
+    if let Some(center_x) = center_x {
+        desired_min.x = center_x - size.x / 2;
+    }
+    let clamped_min = clamp_origin_to_viewport(desired_min, size, viewport);
+    let mut strip_origin = (clamped_min - layout).with_y(viewport.min.y);
+
+    if let Some(total_strip_width) = edge_clamp_width {
+        strip_origin.x = if viewport.width() < total_strip_width {
+            strip_origin
+                .x
+                .clamp(viewport.max.x - total_strip_width, viewport.min.x)
+        } else {
+            // Strip fits entirely: pin the leftmost window to the left edge.
+            viewport.min.x
+        };
+    }
+    strip_origin
+}
+
 /// Computes the adjusted strip `x` after removing a column of `removed_width`
 /// strictly left of the focused column.
 ///
@@ -1906,44 +1938,37 @@ pub(super) fn reshuffle_layout_strip(
         // Derive the window's target origin: centered horizontally when
         // auto_center is enabled, centered around its current frame when
         // resizing in place, or clamped into the viewport from its logical slot
-        // in the strip.
-        let mut desired_min = projected_min;
-        if config.auto_center() {
-            desired_min.x = ctx.raw_display_bounds.center().x - size.x / 2;
-        } else if resizing && let Some(center) = resize_center {
-            desired_min.x = center - size.x / 2;
-        }
-        let clamped_min = clamp_origin_to_viewport(desired_min, size, display_bounds);
-
-        let mut strip_position = (clamped_min - layout_position.0).with_y(display_bounds.min.y);
-
-        // Enforce the edge invariant when auto-center is off: the leftmost
-        // window must touch the left edge and the rightmost the right edge
-        // if more than 1 windows in workspace.
-        let column_right_edge = |entity| {
-            windows
-                .layout_position(entity)
-                .zip(windows.moving_frame(entity))
-                .map(|(position, frame)| position.0.x + frame.width())
+        // in the strip, enforcing the edge invariant when auto_center and
+        // continuous_swipe are both off.
+        let center_x = if config.auto_center() {
+            Some(ctx.raw_display_bounds.center().x)
+        } else if resizing {
+            resize_center
+        } else {
+            None
         };
-        if !config.auto_center()
-            && !config.continuous_swipe()
-            && let Some(total_strip_width) = ctx
-                .strip
-                .columns()
-                .rev()
-                .find_map(|column| ctx.strip.resolve_column(column, column_right_edge))
-        {
-            strip_position.x = if display_bounds.width() < total_strip_width {
-                strip_position.x.clamp(
-                    display_bounds.max.x - total_strip_width,
-                    display_bounds.min.x,
-                )
-            } else {
-                // Strip fits entirely: pin the leftmost window to the left edge.
-                display_bounds.min.x
-            };
-        }
+        let edge_clamp_width = (!config.auto_center() && !config.continuous_swipe())
+            .then(|| {
+                let column_right_edge = |entity| {
+                    windows
+                        .layout_position(entity)
+                        .zip(windows.moving_frame(entity))
+                        .map(|(position, frame)| position.0.x + frame.width())
+                };
+                ctx.strip
+                    .columns()
+                    .rev()
+                    .find_map(|column| ctx.strip.resolve_column(column, column_right_edge))
+            })
+            .flatten();
+        let strip_position = strip_origin_for_window(
+            layout_position.0,
+            size,
+            ctx.strip_target,
+            display_bounds,
+            center_x,
+            edge_clamp_width,
+        );
 
         // Check how much of the window is hidden. If the hidden fraction is
         // within the allowed ratio (and we are not resizing it), skip.
@@ -2464,6 +2489,63 @@ mod tests {
         assert_eq!(
             origin_exposing(Origin::new(100, 0), size, Origin::new(50, 0), viewport),
             Origin::new(50, 0)
+        );
+    }
+
+    #[test]
+    fn strip_origin_for_window_centers_exposes_and_clamps_edges() {
+        let raw = IRect::new(0, 0, 3008, 1692);
+        let viewport = IRect::new(6, 0, 3002, 1692);
+
+        // Full-width A left off-screen at -1892 snaps cleanly to x = 6.
+        assert_eq!(
+            strip_origin_for_window(
+                Origin::ZERO,
+                Size::new(2996, 1692),
+                Origin::new(-1892, 0),
+                viewport,
+                Some(raw.center().x),
+                None,
+            ),
+            Origin::new(6, 0)
+        );
+
+        // Narrow A with auto_center centers on raw_display_bounds.
+        assert_eq!(
+            strip_origin_for_window(
+                Origin::ZERO,
+                Size::new(1500, 1692),
+                Origin::new(-746, 0),
+                viewport,
+                Some(raw.center().x),
+                None,
+            ),
+            Origin::new(754, 0)
+        );
+
+        // Edge invariant when !auto_center && !continuous_swipe eliminates right void.
+        let vp2000 = IRect::new(0, 0, 2000, 1000);
+        assert_eq!(
+            strip_origin_for_window(
+                Origin::new(1000, 0),
+                Size::new(1000, 1000),
+                Origin::new(-1000, 0),
+                vp2000,
+                None,
+                Some(2000),
+            ),
+            Origin::ZERO
+        );
+        assert_eq!(
+            strip_origin_for_window(
+                Origin::new(2000, 0),
+                Size::new(1000, 1000),
+                Origin::new(-2000, 0),
+                vp2000,
+                None,
+                Some(3000),
+            ),
+            Origin::new(-1000, 0)
         );
     }
 

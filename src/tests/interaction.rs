@@ -7924,3 +7924,142 @@ fn modifier_scroll_and_swipe_move_strip_in_the_same_direction() {
         );
     }
 }
+
+#[test]
+fn virtual_move_follow_returns_full_width_neighbour_into_view() {
+    let config: Config = (
+        MainOptions {
+            auto_center: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::FullWidth),
+        }, // 1: A (window 0) becomes full width
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        }, // 2: focus B (window 1), scrolling A off the left edge
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+        }, // 3: move B to virtual workspace 1 and follow
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(0)),
+        }, // 4: return to virtual workspace 0
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(2)
+        .on_iteration(2, |world, _state| {
+            assert_focused!(world, 1);
+            assert!(
+                window_x(world, 0) < 0,
+                "setup: focusing B should scroll full-width A off the left edge, got {}",
+                window_x(world, 0)
+            );
+        })
+        .on_iteration(4, |world, _state| {
+            assert_focused!(world, 0);
+            assert_eq!(
+                window_x(world, 0),
+                0,
+                "returning after moving B away must bring full-width A back into view"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn virtual_move_follow_centers_narrow_neighbour_and_clamps_right_edge_void() {
+    // 1. auto_center = true: returning to a narrow remaining neighbour centers it,
+    // matching MoveFocus::Stay and window close.
+    let centered_config: Config = (
+        MainOptions {
+            auto_center: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let centered_commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        }, // 1: center window 1 (400px -> x=312, pushing window 0 to x=-88)
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+        }, // 2: move window 1 to VW 1
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(0)),
+        }, // 3: return to VW 0
+    ];
+    TestHarness::new()
+        .with_config(centered_config)
+        .with_windows(2)
+        .on_iteration(1, |world, _state| {
+            assert_focused!(world, 1);
+            assert!(window_x(world, 0) < 0);
+        })
+        .on_iteration(3, |world, _state| {
+            assert_focused!(world, 0);
+            assert_eq!(
+                window_x(world, 0),
+                (TEST_DISPLAY_WIDTH - TEST_WINDOW_WIDTH) / 2,
+                "auto_center = true must center the remaining neighbour on return"
+            );
+        })
+        .run(centered_commands);
+
+    // 2. auto_center = false, continuous_swipe = false: moving the rightmost
+    // column away must slide the remaining columns back to eliminate dead space
+    // past the right edge.
+    let edge_config = Config::try_from(
+        r#"
+[options]
+auto_center = false
+continuous_swipe = false
+
+[windows.all]
+title = ".*"
+width = 0.5
+"#,
+    )
+    .expect("config parses");
+    let edge_commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        }, // 1: focus window 2 (strip at -512, window 0 off-screen left)
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+        }, // 2: move window 2 to VW 1
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(0)),
+        }, // 3: return to VW 0
+    ];
+    TestHarness::new()
+        .with_config(edge_config)
+        .with_windows(3)
+        .on_iteration(1, |world, _state| {
+            assert_focused!(world, 2);
+            let mut strips = world.query_filtered::<&Position, With<ActiveWorkspaceMarker>>();
+            let strip_x = strips.single(world).expect("active strip").0.x;
+            assert_eq!(strip_x, -(TEST_DISPLAY_WIDTH / 2));
+            assert!(window_x(world, 0) < 0);
+        })
+        .on_iteration(3, |world, _state| {
+            assert_focused!(world, 1);
+            assert_eq!(
+                window_x(world, 0),
+                0,
+                "remaining windows must fill the viewport with no right-edge gap"
+            );
+            assert_eq!(window_x(world, 1), TEST_DISPLAY_WIDTH / 2);
+        })
+        .run(edge_commands);
+}

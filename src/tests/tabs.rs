@@ -36,9 +36,10 @@ fn test_native_tab_detection() {
     TestHarness::new()
         .with_windows(1)
         .on_iteration(0, move |world, state| {
+            let _ = state.take_focus_ops();
             spawn_matching_native_tab(world, &state, 0);
         })
-        .on_iteration(1, move |world, _state| {
+        .on_iteration(1, move |world, state| {
             let follower = find_window_entity(0, world);
             let leader = find_window_entity(1, world);
             let strip = world
@@ -47,6 +48,12 @@ fn test_native_tab_detection() {
                 .expect("getting layout strip");
             assert!(strip.tabbed(follower));
             assert!(strip.tabbed(leader));
+            crate::assert_focused!(world, 1);
+            assert_eq!(
+                state.take_focus_ops(),
+                vec![],
+                "new native tab must mirror focus in ECS without sending SkyLight deactivate to the hidden sibling tab"
+            );
         })
         .run(commands);
 }

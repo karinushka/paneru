@@ -263,6 +263,8 @@ pub struct FrameActivity<'w, 's> {
     flash_messages: Query<'w, 's, (), With<FlashMessage>>,
     overview: Option<bevy::ecs::system::NonSend<'w, crate::overview::view::OverviewManager>>,
     pending_desktop_ops: Option<Res<'w, crate::ecs::desktop::PendingDesktopOps>>,
+    pending_same_app_focus: Option<Res<'w, crate::ecs::focus::PendingSameAppFocus>>,
+    time: Option<Res<'w, bevy::time::Time>>,
 }
 
 impl FrameActivity<'_, '_> {
@@ -298,6 +300,17 @@ impl FrameActivity<'_, '_> {
             .then_some(
                 u32::try_from(crate::ecs::desktop::DESKTOP_POLL_INTERVAL.as_millis()).unwrap_or(50),
             )
+    }
+
+    /// Maximum event-pump sleep (in ms) while waiting for the delayed second
+    /// half of a same-app `focus_without_raise` switch.
+    pub fn pending_focus_timeout_ms(&self) -> Option<u32> {
+        let pending = self.pending_same_app_focus.as_ref()?;
+        let now = self
+            .time
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |time| time.elapsed());
+        Some(pending.remaining_ms(now))
     }
 }
 

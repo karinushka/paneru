@@ -2327,17 +2327,370 @@ fn focus_without_raise_receives_previously_focused_window() {
         .with_windows(3)
         .on_iteration(1, |world, state| {
             assert_focused!(world, 0);
-            let _ = state.take_focused_without_raise();
+            let _ = state.take_focus_ops();
         })
         .on_iteration(2, |world, state| {
             assert_focused!(world, 1);
             assert_eq!(
-                state.take_focused_without_raise(),
-                vec![(1, 0)],
-                "focus_without_raise must receive the previously focused window, not self"
+                state.take_focus_ops(),
+                vec![
+                    MockFocusOp::Deactivate(0),
+                    MockFocusOp::FocusWithoutRaise {
+                        id: 1,
+                        activate: true,
+                    },
+                ],
+                "same-app focus_without_raise must deactivate previously focused window 0 before activating window 1"
             );
         })
         .run(commands);
+}
+
+#[test]
+fn same_app_focus_without_raise_delays_activation_and_clamps_pump_timeout() {
+    use crate::ecs::focus::PendingSameAppFocus;
+    use crate::ecs::params::FrameActivity;
+    use crate::events::Event;
+    use crate::platform::Modifiers;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::time::TimeUpdateStrategy;
+    use objc2_core_foundation::CGPoint;
+
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.advance(Duration::from_millis(200));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::West)),
+    });
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 0);
+    let _ = harness.mock_state.take_focus_ops();
+
+    // Use a 10 ms frame step so we can observe the mid-delay state (< 20 ms)
+    // and completion (>= 20 ms) without real wall-clock sleeps.
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            10,
+        )));
+
+    // FFM hover onto window 1 (same app): deactivate happens immediately,
+    // activation is deferred in ECS state.
+    harness.world().write_message(Event::MouseMoved {
+        point: CGPoint { x: 500.0, y: 400.0 },
+        modifiers: Modifiers::empty(),
+    });
+    harness.app.update();
+
+    assert_focused!(harness.world(), 1);
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::Deactivate(0)],
+        "only Deactivate(0) should be sent on the initial frame"
+    );
+    assert!(harness.world().contains_resource::<PendingSameAppFocus>());
+    let timeout = harness
+        .world()
+        .run_system_once(|activity: FrameActivity| activity.pending_focus_timeout_ms())
+        .unwrap();
+    assert_eq!(timeout, Some(20));
+
+    // After 10 ms (< 20 ms): still waiting, remaining clamp is 10 ms.
+    harness.app.update();
+    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
+    let timeout = harness
+        .world()
+        .run_system_once(|activity: FrameActivity| activity.pending_focus_timeout_ms())
+        .unwrap();
+    assert_eq!(timeout, Some(10));
+
+    // After 20 ms: activation fires and PendingSameAppFocus is cleared.
+    harness.app.update();
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::FocusWithoutRaise {
+            id: 1,
+            activate: true,
+        }]
+    );
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    let timeout = harness
+        .world()
+        .run_system_once(|activity: FrameActivity| activity.pending_focus_timeout_ms())
+        .unwrap();
+    assert_eq!(timeout, None);
+}
+
+#[test]
+fn rapid_same_app_focus_replaces_pending_without_duplicate_deactivate() {
+    use crate::ecs::SpawnCommandsExt;
+    use crate::events::Event;
+    use crate::platform::Modifiers;
+    use bevy::time::TimeUpdateStrategy;
+    use objc2_core_foundation::CGPoint;
+
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.advance(Duration::from_millis(200));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::West)),
+    });
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 0);
+    let entity_2 = harness
+        .world()
+        .query::<(Entity, &Window)>()
+        .iter(harness.world())
+        .find_map(|(entity, window)| (window.id() == 2).then_some(entity))
+        .expect("window 2 exists");
+    let _ = harness.mock_state.take_focus_ops();
+
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            10,
+        )));
+
+    // Non-raising focus onto window 1 at t = 0 -> sends Deactivate(0).
+    harness.world().write_message(Event::MouseMoved {
+        point: CGPoint { x: 500.0, y: 400.0 },
+        modifiers: Modifiers::empty(),
+    });
+    harness.app.update();
+    assert_focused!(harness.world(), 1);
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::Deactivate(0)]
+    );
+
+    // 10 ms later (before window 1 activated), another non-raising focus
+    // targets window 2 of the same app (e.g. workspace switch or layer toggle)
+    // -> must redirect the pending activation without posting Deactivate(1).
+    harness.world().commands().focus_entity(entity_2, false);
+    harness.app.update();
+    assert_focused!(harness.world(), 2);
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![],
+        "switching again within the delay must not post a deactivate for the unactivated window"
+    );
+
+    // At t = 20 ms: only window 2 is activated.
+    harness.app.update();
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::FocusWithoutRaise {
+            id: 2,
+            activate: true,
+        }]
+    );
+}
+
+#[test]
+fn external_and_newer_events_cancel_pending_same_app_focus() {
+    use crate::ecs::focus::PendingSameAppFocus;
+    use crate::events::{DestroySource, Event, MouseButton};
+    use crate::platform::{Modifiers, ProcessSerialNumber};
+    use bevy::time::TimeUpdateStrategy;
+    use objc2_core_foundation::CGPoint;
+
+    let setup_pending = || {
+        let mut harness = TestHarness::new().with_windows(3);
+        harness.advance(Duration::from_millis(200));
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Focus(Direction::West)),
+        });
+        harness.advance(Duration::from_millis(200));
+        assert_focused!(harness.world(), 0);
+        let _ = harness.mock_state.take_focus_ops();
+        harness
+            .app
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                10,
+            )));
+        harness.world().write_message(Event::MouseMoved {
+            point: CGPoint { x: 500.0, y: 400.0 },
+            modifiers: Modifiers::empty(),
+        });
+        harness.app.update();
+        assert_eq!(
+            harness.mock_state.take_focus_ops(),
+            vec![MockFocusOp::Deactivate(0)]
+        );
+        assert!(harness.world().contains_resource::<PendingSameAppFocus>());
+        harness
+    };
+
+    // 1. User click cancels pending activation.
+    let mut harness = setup_pending();
+    harness.world().write_message(Event::MouseDown {
+        point: CGPoint { x: 100.0, y: 400.0 },
+        button: MouseButton::Left,
+        modifiers: Modifiers::empty(),
+    });
+    harness.app.update();
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
+
+    // 2. Cmd-Tab to another app cancels pending activation.
+    let mut harness = setup_pending();
+    harness
+        .world()
+        .write_message(Event::ApplicationFrontSwitched {
+            psn: ProcessSerialNumber { high: 0, low: 99 },
+        });
+    harness.app.update();
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
+
+    // 3. Newer Paneru focus_with_raise cancels pending activation.
+    let mut harness = setup_pending();
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::East)),
+    });
+    harness.app.update();
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::FocusWithRaise(2)]
+    );
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
+
+    // 4. Destroying the pending target cancels pending activation.
+    let mut harness = setup_pending();
+    harness.world().write_message(Event::WindowDestroyed {
+        window_id: 1,
+        source: DestroySource::Accessibility,
+    });
+    harness.app.update();
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    harness.app.update();
+    harness.app.update();
+    assert!(
+        !harness
+            .mock_state
+            .take_focus_ops()
+            .contains(&MockFocusOp::FocusWithoutRaise {
+                id: 1,
+                activate: true,
+            })
+    );
+}
+
+#[test]
+fn window_focused_for_pending_target_preserves_activation_while_other_window_cancels() {
+    use crate::ecs::focus::PendingSameAppFocus;
+    use crate::events::Event;
+    use crate::platform::Modifiers;
+    use bevy::time::TimeUpdateStrategy;
+    use objc2_core_foundation::CGPoint;
+
+    let setup_pending = || {
+        let mut harness = TestHarness::new().with_windows(3);
+        harness.advance(Duration::from_millis(200));
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Focus(Direction::West)),
+        });
+        harness.advance(Duration::from_millis(200));
+        assert_focused!(harness.world(), 0);
+        let _ = harness.mock_state.take_focus_ops();
+        harness
+            .app
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                10,
+            )));
+        harness.world().write_message(Event::MouseMoved {
+            point: CGPoint { x: 500.0, y: 400.0 },
+            modifiers: Modifiers::empty(),
+        });
+        harness.app.update();
+        assert_eq!(
+            harness.mock_state.take_focus_ops(),
+            vec![MockFocusOp::Deactivate(0)]
+        );
+        assert!(harness.world().contains_resource::<PendingSameAppFocus>());
+        harness
+    };
+
+    // WindowFocused for the pending target itself must NOT cancel the matching
+    // activate (otherwise Deactivate(0) is left unpaired).
+    let mut harness = setup_pending();
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 1 });
+    harness.app.update();
+    assert!(harness.world().contains_resource::<PendingSameAppFocus>());
+    harness.app.update();
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::FocusWithoutRaise {
+            id: 1,
+            activate: true,
+        }]
+    );
+
+    // WindowFocused for a third window of the same app (e.g. Cmd-`) DOES
+    // cancel the pending activation for window 1.
+    let mut harness = setup_pending();
+    harness.mock_state.set_focused_window(2);
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 2 });
+    harness.app.update();
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
+}
+
+#[test]
+fn cross_app_focus_without_raise_activates_immediately() {
+    use crate::ecs::focus::PendingSameAppFocus;
+    use crate::events::Event;
+    use crate::platform::Modifiers;
+    use bevy::time::TimeUpdateStrategy;
+    use objc2_core_foundation::CGPoint;
+
+    let mut harness = TestHarness::new()
+        .with_windows(1)
+        .with_app(2, "com.test.other", "Other", |_| {})
+        .with_window(10, |w| {
+            w.pid = 2;
+        });
+    harness.advance(Duration::from_millis(200));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::West)),
+    });
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 0);
+    let _ = harness.mock_state.take_focus_ops();
+
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            10,
+        )));
+
+    // FFM hover onto window 10 (different app): activates synchronously with no delay.
+    harness.world().write_message(Event::MouseMoved {
+        point: CGPoint { x: 500.0, y: 400.0 },
+        modifiers: Modifiers::empty(),
+    });
+    harness.app.update();
+
+    assert_focused!(harness.world(), 10);
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::FocusWithoutRaise {
+            id: 10,
+            activate: false,
+        }]
+    );
 }
 
 #[test]

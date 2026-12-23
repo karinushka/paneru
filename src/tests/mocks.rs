@@ -139,6 +139,14 @@ pub(crate) enum MockWmBridgeMode {
     RejectMutationsOnly,
 }
 
+/// Chronological trace entry of OS focus calls made on mocked windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MockFocusOp {
+    Deactivate(WinID),
+    FocusWithoutRaise { id: WinID, activate: bool },
+    FocusWithRaise(WinID),
+}
+
 /// The internal state of our "Virtual macOS".
 pub(super) struct MockStateInner {
     pub(super) apps: HashMap<Pid, MockAppData>,
@@ -161,9 +169,9 @@ pub(super) struct MockStateInner {
     /// Windows raised without focus, in order, so a test can check what ends
     /// up in front of what.
     pub(super) raised: Vec<WinID>,
-    /// `(target, currently_focused)` pairs passed to `focus_without_raise`,
-    /// in order.
-    pub(super) focused_without_raise: Vec<(WinID, WinID)>,
+    /// Chronological trace of OS focus calls (`deactivate_window`,
+    /// `focus_without_raise`, `focus_with_raise`).
+    pub(super) focus_ops: Vec<MockFocusOp>,
     /// Chronological `(window_id, op, resulting_frame)` trace of OS `resize`
     /// and `reposition` calls.
     pub(super) geometry_ops: Vec<(WinID, &'static str, IRect)>,
@@ -206,7 +214,7 @@ impl MockState {
                 unordered_windows: HashSet::new(),
                 background_tabs: HashSet::new(),
                 raised: Vec::new(),
-                focused_without_raise: Vec::new(),
+                focus_ops: Vec::new(),
                 geometry_ops: Vec::new(),
                 app_reads: HashMap::new(),
                 app_probes: HashMap::new(),
@@ -227,10 +235,9 @@ impl MockState {
         std::mem::take(&mut self.inner.force_write().raised)
     }
 
-    /// `(target, currently_focused)` pairs passed to `focus_without_raise`
-    /// since this was last called, in order.
-    pub fn take_focused_without_raise(&self) -> Vec<(WinID, WinID)> {
-        std::mem::take(&mut self.inner.force_write().focused_without_raise)
+    /// Chronological trace of OS focus calls since this was last called.
+    pub fn take_focus_ops(&self) -> Vec<MockFocusOp> {
+        std::mem::take(&mut self.inner.force_write().focus_ops)
     }
 
     /// Chronological `(window_id, op, resulting_frame)` trace of OS `resize`
@@ -712,6 +719,10 @@ impl MockState {
 
         let s = self.clone();
         mw.expect_focus_with_raise().returning(move |_psn| {
+            s.inner
+                .force_write()
+                .focus_ops
+                .push(MockFocusOp::FocusWithRaise(id));
             s.focus_window(id);
         });
 
@@ -869,12 +880,20 @@ impl MockState {
         // window, which made `window_focused_trigger` discard events for the
         // window that had actually been focused.
         let s = self.clone();
+        mw.expect_deactivate_window().returning(move |_psn| {
+            s.inner
+                .force_write()
+                .focus_ops
+                .push(MockFocusOp::Deactivate(id));
+        });
+
+        let s = self.clone();
         mw.expect_focus_without_raise()
-            .returning(move |_psn, focused, _focused_psn| {
+            .returning(move |_psn, activate| {
                 s.inner
                     .force_write()
-                    .focused_without_raise
-                    .push((id, focused.id()));
+                    .focus_ops
+                    .push(MockFocusOp::FocusWithoutRaise { id, activate });
                 s.set_focused_window(id);
             });
         let s = self.clone();

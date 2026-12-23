@@ -721,12 +721,12 @@ pub trait WindowApi: Send + Sync {
     /// Reads the frame from the app. While a queued write is pending this
     /// returns the frame the window is leaving, so callers must wait it out.
     fn update_frame(&mut self) -> Result<IRect>;
-    fn focus_without_raise(
-        &self,
-        psn: ProcessSerialNumber,
-        currently_focused: &Window,
-        focused_psn: ProcessSerialNumber,
-    );
+    /// Tells the owning application that this window lost focus, as the first
+    /// half of a same-app non-raising focus switch.
+    fn deactivate_window(&self, psn: ProcessSerialNumber);
+    /// Focuses the window without raising it. When `send_activate` is `true`,
+    /// also posts the matching same-app window-gained-focus event first.
+    fn focus_without_raise(&self, psn: ProcessSerialNumber, send_activate: bool);
     fn focus_with_raise(&self, psn: ProcessSerialNumber);
     /// Raises the window in the OS z-order without changing focus. Used to
     /// shuffle the floating-vs-tiled tier order. Best-effort: AX raise can't
@@ -780,9 +780,22 @@ pub fn try_ax_window_id(element_ref: AXUIElementRef) -> Option<WinID> {
     Some(window_id)
 }
 
-// const CPS_ALL_WINDOWS: u32 = 0x100;
 const CPS_USER_GENERATED: u32 = 0x200;
-// const CPS_NO_WINDOWS: u32 = 0x400;
+const WINDOW_FOCUS_ACTIVATE: u8 = 0x01;
+const WINDOW_FOCUS_DEACTIVATE: u8 = 0x02;
+
+/// Sends a synthesized `SkyLight` window-focus event (`ACTIVATE` or
+/// `DEACTIVATE`) to `psn` for `window_id`.
+fn post_window_focus_event(psn: ProcessSerialNumber, window_id: WinID, action: u8) {
+    let mut event_bytes = [0u8; 0xf8];
+    event_bytes[0x04] = 0xf8;
+    event_bytes[0x08] = 0x0d;
+    event_bytes[0x8a] = action;
+    event_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
+    unsafe {
+        SLPSPostEventRecordTo(&psn, event_bytes.as_ptr().cast());
+    }
+}
 
 /// What it takes to move one window over accessibility. Holds no frame, so it
 /// can be shared with another thread while the [`WindowOS`] stays in the world.
@@ -1175,6 +1188,13 @@ impl WindowOS {
         event_bytes[0x08] = 0x02;
         unsafe { SLPSPostEventRecordTo(psn, event_bytes.as_ptr().cast()) };
     }
+
+    fn front_and_key(&self, psn: ProcessSerialNumber) {
+        unsafe {
+            _SLPSSetFrontProcessWithOptions(&psn, self.id(), CPS_USER_GENERATED);
+        }
+        self.make_key_window(&psn);
+    }
 }
 
 impl WindowApi for WindowOS {
@@ -1457,46 +1477,27 @@ impl WindowApi for WindowOS {
         Ok(self.frame)
     }
 
-    /// Focuses the window without raising it. This involves sending specific events to the process.
-    ///
-    /// # Arguments
-    ///
-    /// * `currently_focused` - A reference to the currently focused window.
-    #[instrument(level = Level::DEBUG, skip(currently_focused))]
-    fn focus_without_raise(
-        &self,
-        psn: ProcessSerialNumber,
-        currently_focused: &Window,
-        focused_psn: ProcessSerialNumber,
-    ) {
+    /// Tells the owning application that this window lost focus, as the first
+    /// half of a same-app non-raising focus switch. The ECS schedules the
+    /// matching [`Self::focus_without_raise`] after a short gap so the main
+    /// thread and `CGEventTap` never sleep waiting on it.
+    #[instrument(level = Level::DEBUG)]
+    fn deactivate_window(&self, psn: ProcessSerialNumber) {
         let window_id = self.id();
         debug!("{window_id}");
-        if focused_psn == psn && currently_focused.id() != window_id {
-            let mut event_bytes = [0u8; 0xf8];
-            event_bytes[0x04] = 0xf8;
-            event_bytes[0x08] = 0x0d;
+        post_window_focus_event(psn, window_id, WINDOW_FOCUS_DEACTIVATE);
+    }
 
-            event_bytes[0x8a] = 0x02;
-            event_bytes[0x3c..0x40].copy_from_slice(&currently_focused.id().to_ne_bytes());
-            unsafe {
-                SLPSPostEventRecordTo(&focused_psn, event_bytes.as_ptr().cast());
-            }
-
-            // Artificially delay the activation. This is necessary because some
-            // applications appear to be confused if both of the events appear instantaneously.
-            thread::sleep(Duration::from_millis(20));
-
-            event_bytes[0x8a] = 0x01;
-            event_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
-            unsafe {
-                SLPSPostEventRecordTo(&psn, event_bytes.as_ptr().cast());
-            }
+    /// Focuses the window without raising it, optionally sending the matching
+    /// same-app window-gained-focus event first.
+    #[instrument(level = Level::DEBUG)]
+    fn focus_without_raise(&self, psn: ProcessSerialNumber, send_activate: bool) {
+        let window_id = self.id();
+        debug!("{window_id}");
+        if send_activate {
+            post_window_focus_event(psn, window_id, WINDOW_FOCUS_ACTIVATE);
         }
-
-        unsafe {
-            _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
-        }
-        self.make_key_window(&psn);
+        self.front_and_key(psn);
     }
 
     /// Focuses the window and raises it to the front.
@@ -1507,11 +1508,7 @@ impl WindowApi for WindowOS {
     /// apps cannot stall the main loop or `CGEventTap`.
     #[instrument(level = Level::DEBUG)]
     fn focus_with_raise(&self, psn: ProcessSerialNumber) {
-        let window_id = self.id();
-        unsafe {
-            _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
-        }
-        self.make_key_window(&psn);
+        self.front_and_key(psn);
         AX_RAISE_WORKER.enqueue_focus(self.ax_element.clone());
     }
 

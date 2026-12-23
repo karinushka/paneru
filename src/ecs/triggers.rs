@@ -94,7 +94,12 @@ type WindowDefaultsQueries<'w, 's> = ParamSet<
     's,
     (
         AddedWindowDefaults<'static, 'static>,
-        Query<'static, 'static, &'static WidthRatio, With<FocusedMarker>>,
+        Query<
+            'static,
+            'static,
+            (&'static Bounds, Option<&'static ResizeMarker>),
+            With<FocusedMarker>,
+        >,
     ),
 >;
 
@@ -1462,19 +1467,19 @@ pub(super) fn apply_window_defaults(
     config: Res<Config>,
     initializing: Option<Res<Initializing>>,
 ) {
-    // A window's WidthRatio is of the display's raw width; a rule's width, and
-    // what the focused window leaves of it, is of the padded viewport.
-    let (raw, padded) = (
-        f64::from(active_display.bounds().width()),
-        f64::from(active_display.actual_bounds(&config).width()),
-    );
-    let focused_ratio = windows.p1().single().ok().map(|ratio| {
-        if padded > 0.0 {
-            ratio.0 * raw / padded
-        } else {
-            ratio.0
-        }
-    });
+    // A rule's width, and what the focused window leaves of it, is a share of
+    // the padded viewport. Prefer any in-flight `ResizeMarker` so a spawn
+    // mid-animation complements the target width rather than an intermediate frame.
+    let display_width = f64::from(active_display.bounds().width());
+    let viewport_width = f64::from(active_display.actual_bounds(&config).width());
+    let focused_ratio = (viewport_width > 0.0)
+        .then(|| {
+            windows.p1().single().ok().map(|(bounds, resize)| {
+                let width = resize.map_or(bounds.0.x, |resize| resize.0.x);
+                f64::from(width) / viewport_width
+            })
+        })
+        .flatten();
     for (ref mut window, mut position, mut bounds, mut width_ratio, child) in windows.p0() {
         let Ok((_, app)) = apps.get(child.parent()) else {
             continue;
@@ -1502,7 +1507,6 @@ pub(super) fn apply_window_defaults(
         let (hpadding, vpadding) = clamped_window_padding(&properties);
         window.set_padding(WindowPadding::Vertical(vpadding));
         window.set_padding(WindowPadding::Horizontal(hpadding));
-        let display_width = f64::from(active_display.bounds().width());
         let frame = window.frame();
         position.0 = frame.min;
         bounds.bypass_change_detection().0 = frame.size();
@@ -1513,16 +1517,18 @@ pub(super) fn apply_window_defaults(
         // Safe during init: this only resizes, it doesn't reposition, so a
         // window on an inactive display stays put.
         if let Some(width) = properties.width_ratio(focused_ratio) {
-            let new_width = round_px(padded * width);
-            let height = window.frame().height();
-            window.resize(Size::new(new_width, height));
-            // `WindowOS::resize` already reads back the post-clamp AX frame
-            // (including any app-enforced minimum width), so reuse `window.frame()`
-            // instead of issuing a redundant AX IPC round-trip.
-            let frame = window.frame();
-            position.0 = frame.min;
-            bounds.bypass_change_detection().0 = frame.size();
-            width_ratio.0 = f64::from(frame.width()) / display_width;
+            let new_width = round_px(viewport_width * width);
+            if new_width > 0 {
+                let height = window.frame().height();
+                window.resize(Size::new(new_width, height));
+                // `WindowOS::resize` already reads back the post-clamp AX frame
+                // (including any app-enforced minimum width), so reuse `window.frame()`
+                // instead of issuing a redundant AX IPC round-trip.
+                let frame = window.frame();
+                position.0 = frame.min;
+                bounds.bypass_change_detection().0 = frame.size();
+                width_ratio.0 = f64::from(frame.width()) / display_width;
+            }
         }
     }
 }

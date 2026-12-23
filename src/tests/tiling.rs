@@ -7,6 +7,7 @@ use crate::config::{
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{ActiveWorkspaceMarker, SpawnWindowTrigger};
 use crate::events::{DestroySource, Event};
+use crate::manager::Size;
 use crate::{assert_focused, assert_window_at, assert_window_size};
 use bevy::math::IRect;
 use bevy::prelude::*;
@@ -150,7 +151,7 @@ fn new_window_starts_full_width_after_full_width_focus_with_padding() {
 }
 
 /// A window made tiled again takes its rule's width of the padded viewport,
-/// as it did when it opened.
+/// even if resized while floating.
 #[test]
 fn configured_width_applies_again_when_a_floating_window_is_tiled() {
     let options = MainOptions {
@@ -169,13 +170,63 @@ fn configured_width_applies_again_when_a_floating_window_is_tiled() {
         .with_config(config)
         .with_windows(1)
         .with_focused_window(0)
+        .on_iteration(1, |_world, state| {
+            // Change the window's width while floating so re-tiling must
+            // actively re-apply the rule rather than keeping the old width.
+            state.os_resize_window(0, Size::new(300, 500));
+        })
         .on_iteration(2, |world, _state| {
+            assert_window_size!(world, 0, 300, 500);
+        })
+        .on_iteration(3, |world, _state| {
             assert_window_size!(world, 0, (TEST_DISPLAY_WIDTH - 20 - 30) / 2, 748);
         })
         .run(vec![
             Event::MenuOpened { window_id: 0 },
             manage(),
+            Event::Command {
+                command: Command::PrintState,
+            },
             manage(),
+        ]);
+}
+
+/// Spawning with `complement_focused` while the focused window has an in-flight
+/// `ResizeMarker` complements its target width rather than its mid-animation frame.
+#[test]
+fn complement_focused_uses_in_flight_resize_target() {
+    use crate::ecs::ResizeMarker;
+
+    let mut params = WindowParams::new(".*", None);
+    params.width = Some(InitialWindowWidth::Mode(
+        InitialWindowWidthMode::ComplementFocused,
+    ));
+    let options = MainOptions {
+        padding_left: Some(25),
+        padding_right: Some(25),
+        ..MainOptions::default()
+    };
+    let config: Config = (options, vec![params]).into();
+    let target_width = 600;
+
+    TestHarness::new()
+        .with_windows(1)
+        .with_focused_window(0)
+        .on_iteration(0, move |world, state| {
+            world.insert_resource(config.clone());
+            let focused = find_window_entity(0, world);
+            world
+                .entity_mut(focused)
+                .insert(ResizeMarker(Size::new(target_width, 748)));
+            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(1, move |world, _state| {
+            assert_window_size!(world, 1, TEST_DISPLAY_WIDTH - 50 - target_width, 748);
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
             Event::Command {
                 command: Command::PrintState,
             },

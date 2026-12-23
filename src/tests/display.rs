@@ -4982,3 +4982,320 @@ fn test_virtual_add_and_space_created_spawn_inside_padded_viewport() {
             },
         ]);
 }
+
+type DynamicDisplayProps =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, (DockPosition, Option<i32>)>>>;
+
+fn attach_dynamic_display_properties(
+    harness: &mut TestHarness,
+    initial: impl IntoIterator<Item = (u32, DockPosition)>,
+) -> DynamicDisplayProps {
+    use crate::ecs::ReadDisplayProperties;
+
+    let props: DynamicDisplayProps = std::sync::Arc::new(std::sync::Mutex::new(
+        initial
+            .into_iter()
+            .map(|(id, dock)| (id, (dock, None)))
+            .collect(),
+    ));
+    let reader = props.clone();
+    harness.world().add_observer(
+        move |trigger: On<ReadDisplayProperties>,
+              mut displays: Query<(&mut Display, Option<&DockPosition>)>,
+              mut commands: Commands| {
+            let entity = trigger.event().0;
+            let Ok((mut display, current_dock)) = displays.get_mut(entity) else {
+                return;
+            };
+            let Some(&(dock, menubar_height)) = reader.lock().unwrap().get(&display.id()) else {
+                return;
+            };
+            if let Some(height) = menubar_height
+                && display.raw_menubar_height() != height
+            {
+                display.set_menubar_height(height);
+            }
+            if current_dock != Some(&dock) {
+                commands.entity(entity).insert(dock);
+            }
+        },
+    );
+    props
+}
+
+/// Turning Dock auto-hide on frees bottom space and must grow tiled windows
+/// even when `com.apple.dock.prefchanged` arrives before `NSScreen.visibleFrame`
+/// has updated; turning it back off via `DockDidRestart` shrinks them again.
+#[test]
+fn dock_autohide_grows_and_shrinks_tiled_windows() {
+    use crate::ecs::display::PendingViewportRefresh;
+
+    const DOCK_HEIGHT: i32 = 90;
+    let docked_height = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT - DOCK_HEIGHT;
+    let full_height = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    let props = attach_dynamic_display_properties(
+        &mut harness,
+        [(TEST_DISPLAY_ID, DockPosition::Bottom(DOCK_HEIGHT))],
+    );
+
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(500));
+
+    assert_eq!(
+        harness.mock_state.create_window(0).frame().height(),
+        docked_height,
+        "setup: windows start sized above the visible bottom Dock"
+    );
+
+    // 1. `DockDidChangePref` arrives while `NSScreen.visibleFrame` still shows
+    // the Dock -> retry timer arms and height stays unchanged.
+    harness.world().write_message(Event::DockDidChangePref {
+        msg: "autohide enabled".into(),
+    });
+    harness.advance(Duration::from_millis(50));
+    assert!(
+        harness
+            .world()
+            .get_resource::<PendingViewportRefresh>()
+            .is_some(),
+        "lagging DockDidChangePref must arm PendingViewportRefresh"
+    );
+    assert_eq!(
+        harness.mock_state.create_window(0).frame().height(),
+        docked_height
+    );
+
+    // 2. macOS finishes updating `visibleFrame`; once the 350ms settle timer
+    // ticks, both tiled windows grow into the freed space and the retry clears.
+    props
+        .lock()
+        .unwrap()
+        .insert(TEST_DISPLAY_ID, (DockPosition::Hidden, None));
+    harness.advance(Duration::from_millis(450));
+    assert!(
+        harness
+            .world()
+            .get_resource::<PendingViewportRefresh>()
+            .is_none(),
+        "PendingViewportRefresh must clear once the viewport change lands"
+    );
+    for id in [0, 1] {
+        assert_eq!(
+            harness.mock_state.create_window(id).frame().height(),
+            full_height,
+            "window {id} must grow to fill space freed by hidden Dock"
+        );
+    }
+
+    // 3. Dock comes back on `DockDidRestart` with `visibleFrame` already updated
+    // -> windows shrink immediately without arming a retry.
+    props
+        .lock()
+        .unwrap()
+        .insert(TEST_DISPLAY_ID, (DockPosition::Bottom(DOCK_HEIGHT), None));
+    harness.world().write_message(Event::DockDidRestart {
+        msg: "dock restarted".into(),
+    });
+    harness.advance(Duration::from_millis(100));
+    assert!(
+        harness
+            .world()
+            .get_resource::<PendingViewportRefresh>()
+            .is_none()
+    );
+    for id in [0, 1] {
+        assert_eq!(
+            harness.mock_state.create_window(id).frame().height(),
+            docked_height,
+            "window {id} must shrink above the restored Dock"
+        );
+    }
+}
+
+/// On a multi-display setup, moving the persistent bottom Dock from one display
+/// to another fires `ScreenParametersChanged`: the source display's windows must
+/// grow while the target display's windows shrink, without arming a retry timer.
+#[test]
+fn screen_parameters_changed_handles_multidisplay_dock_hop() {
+    use crate::ecs::display::PendingViewportRefresh;
+
+    const DOCK_HEIGHT: i32 = 90;
+
+    let mut harness = TestHarness::new().with_windows(1).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![EXT_WORKSPACE_ID],
+    );
+    let props = attach_dynamic_display_properties(
+        &mut harness,
+        [
+            (TEST_DISPLAY_ID, DockPosition::Bottom(DOCK_HEIGHT)),
+            (EXT_DISPLAY_ID, DockPosition::Hidden),
+        ],
+    );
+
+    harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        EXT_WORKSPACE_ID,
+        200,
+        IRect::new(
+            0,
+            -EXT_DISPLAY_HEIGHT,
+            TEST_WINDOW_WIDTH,
+            -EXT_DISPLAY_HEIGHT + 500,
+        ),
+    );
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(500));
+
+    let primary_full = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+    let ext_full = EXT_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+    assert_eq!(
+        harness.mock_state.create_window(0).frame().height(),
+        primary_full - DOCK_HEIGHT
+    );
+    assert_eq!(
+        harness.mock_state.create_window(200).frame().height(),
+        ext_full
+    );
+
+    // Dock hops from primary display to external display.
+    {
+        let mut map = props.lock().unwrap();
+        map.insert(TEST_DISPLAY_ID, (DockPosition::Hidden, None));
+        map.insert(EXT_DISPLAY_ID, (DockPosition::Bottom(DOCK_HEIGHT), None));
+    }
+    harness
+        .world()
+        .write_message(Event::ScreenParametersChanged);
+    harness.advance(Duration::from_millis(100));
+
+    assert!(
+        harness
+            .world()
+            .get_resource::<PendingViewportRefresh>()
+            .is_none()
+    );
+    assert_eq!(
+        harness.mock_state.create_window(0).frame().height(),
+        primary_full,
+        "primary window must expand when Dock moves away"
+    );
+    assert_eq!(
+        harness.mock_state.create_window(200).frame().height(),
+        ext_full - DOCK_HEIGHT,
+        "external window must shrink when Dock arrives"
+    );
+}
+
+/// Toggling a left Dock must shift the strip origin and keep `FullWidthMarker`
+/// windows filling the updated usable viewport width.
+#[test]
+fn left_dock_toggle_shifts_strip_and_resizes_full_width_window() {
+    const LEFT_DOCK: i32 = 80;
+
+    let mut harness = TestHarness::new().with_windows(1);
+    let props = attach_dynamic_display_properties(
+        &mut harness,
+        [(TEST_DISPLAY_ID, DockPosition::Left(LEFT_DOCK))],
+    );
+
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::FullWidth),
+        },
+    ]);
+    harness.advance(Duration::from_millis(500));
+
+    let initial = harness.mock_state.create_window(0).frame();
+    assert_eq!(initial.min.x, LEFT_DOCK);
+    assert_eq!(initial.width(), TEST_DISPLAY_WIDTH - LEFT_DOCK);
+
+    // Hide left Dock -> strip shifts to x = 0 and full-width window widens.
+    props
+        .lock()
+        .unwrap()
+        .insert(TEST_DISPLAY_ID, (DockPosition::Hidden, None));
+    harness
+        .world()
+        .write_message(Event::ScreenParametersChanged);
+    harness.advance(Duration::from_millis(200));
+
+    let expanded = harness.mock_state.create_window(0).frame();
+    assert_eq!(expanded.min.x, 0);
+    assert_eq!(expanded.width(), TEST_DISPLAY_WIDTH);
+    let entity = find_window_entity(0, harness.world());
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::FullWidthMarker>(entity)
+            .is_some(),
+        "viewport resize must preserve FullWidthMarker"
+    );
+
+    // Restore left Dock -> window shrinks and shifts clear of the Dock.
+    props
+        .lock()
+        .unwrap()
+        .insert(TEST_DISPLAY_ID, (DockPosition::Left(LEFT_DOCK), None));
+    harness
+        .world()
+        .write_message(Event::ScreenParametersChanged);
+    harness.advance(Duration::from_millis(200));
+
+    let restored = harness.mock_state.create_window(0).frame();
+    assert_eq!(restored.min.x, LEFT_DOCK);
+    assert_eq!(restored.width(), TEST_DISPLAY_WIDTH - LEFT_DOCK);
+}
+
+/// A Dock preference change that does not alter display bounds must expire its
+/// `PendingViewportRefresh` retry budget, and a menu bar hiding change must
+/// reflow windows into the freed top inset.
+#[test]
+fn noop_dock_pref_expires_bounded_retry_and_menubar_hidden_reflows() {
+    use crate::ecs::display::PendingViewportRefresh;
+
+    let mut harness = TestHarness::new().with_windows(1);
+    let props =
+        attach_dynamic_display_properties(&mut harness, [(TEST_DISPLAY_ID, DockPosition::Hidden)]);
+
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(300));
+
+    // Unrelated Dock pref change (e.g. magnification): retry budget must expire.
+    harness.world().write_message(Event::DockDidChangePref {
+        msg: "unrelated pref".into(),
+    });
+    harness.advance(Duration::from_millis(50));
+    assert!(
+        harness
+            .world()
+            .get_resource::<PendingViewportRefresh>()
+            .is_some()
+    );
+    harness.advance(Duration::from_secs(2));
+    assert!(
+        harness
+            .world()
+            .get_resource::<PendingViewportRefresh>()
+            .is_none(),
+        "PendingViewportRefresh must expire after its bounded settle + verify budget"
+    );
+
+    // Menu bar auto-hide enabled: menubar height drops from TEST_MENUBAR_HEIGHT to 0.
+    props
+        .lock()
+        .unwrap()
+        .insert(TEST_DISPLAY_ID, (DockPosition::Hidden, Some(0)));
+    harness.world().write_message(Event::MenuBarHiddenChanged {
+        msg: "menubar hidden".into(),
+    });
+    harness.advance(Duration::from_millis(200));
+
+    let frame = harness.mock_state.create_window(0).frame();
+    assert_eq!(frame.min.y, 0);
+    assert_eq!(frame.height(), TEST_DISPLAY_HEIGHT);
+}

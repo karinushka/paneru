@@ -39,11 +39,11 @@ pub use skylight::AXUIElementCopyAttributeValue;
 use skylight::{
     _AXUIElementCreateWithRemoteToken, SLSConnectionGetPID, SLSCopyActiveMenuBarDisplayIdentifier,
     SLSCopyWindowsWithOptionsAndTags, SLSFindWindowAndOwner, SLSGetConnectionIDForPSN,
-    SLSGetCurrentCursorLocation, SLSGetDisplayMenubarHeight, SLSGetSpaceManagementMode,
-    SLSGetWindowOwner, SLSMainConnectionID, SLSManagedDisplayGetCurrentSpace, SLSSpaceGetType,
-    SLSWindowIsOrderedIn, SLSWindowIteratorAdvance, SLSWindowIteratorGetAttributes,
-    SLSWindowIteratorGetParentID, SLSWindowIteratorGetTags, SLSWindowIteratorGetWindowID,
-    SLSWindowQueryResultCopyWindows, SLSWindowQueryWindows,
+    SLSGetCurrentCursorLocation, SLSGetSpaceManagementMode, SLSGetWindowOwner, SLSMainConnectionID,
+    SLSManagedDisplayGetCurrentSpace, SLSSpaceGetType, SLSWindowIsOrderedIn,
+    SLSWindowIteratorAdvance, SLSWindowIteratorGetAttributes, SLSWindowIteratorGetParentID,
+    SLSWindowIteratorGetTags, SLSWindowIteratorGetWindowID, SLSWindowQueryResultCopyWindows,
+    SLSWindowQueryWindows,
 };
 pub use windows::{Window, WindowApi, WindowOS, WindowPadding, ax_window_id, try_ax_window_id};
 pub(crate) use windows::{
@@ -342,12 +342,11 @@ impl WindowManagerApi for WindowManagerOS {
                     .display(id)
                     .map(|d| d.spaces.iter().map(|s| s.id.get()).collect())?;
                 let bounds = CGDisplayBounds(id);
-                let mut menubar_height: u32 = 0;
-                unsafe { SLSGetDisplayMenubarHeight(id, &raw mut menubar_height) };
+                let menubar_height = Display::system_menubar_height(id);
                 debug!("menubar height: {menubar_height}");
 
                 Some((
-                    Display::new(id, irect_from(bounds), menubar_height.cast_signed()),
+                    Display::new(id, irect_from(bounds), menubar_height),
                     workspaces,
                 ))
             })

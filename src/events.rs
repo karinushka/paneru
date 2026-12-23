@@ -266,6 +266,9 @@ pub enum Event {
     DockDidChangePref { msg: String },
     /// The Dock has restarted.
     DockDidRestart { msg: String },
+    /// `AppKit` reported that screen parameters (such as `NSScreen.visibleFrame`
+    /// after a Dock or menu bar change) have updated.
+    ScreenParametersChanged,
 
     /// A menu has been opened.
     MenuOpened { window_id: WinID },

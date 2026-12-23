@@ -1181,7 +1181,12 @@ pub(crate) fn pump_events(
     let wait_ms = (*timeout)
         .min(crate::manager::next_enhanced_ui_restore_timeout_ms().unwrap_or(u32::MAX))
         .min(activity.desktop_poll_timeout_ms().unwrap_or(u32::MAX))
-        .min(activity.pending_focus_timeout_ms().unwrap_or(u32::MAX));
+        .min(activity.pending_focus_timeout_ms().unwrap_or(u32::MAX))
+        .min(
+            activity
+                .pending_viewport_refresh_timeout_ms()
+                .unwrap_or(u32::MAX),
+        );
     platform.pump_cocoa_event_loop(f64::from(wait_ms) / 1000.0, paced_display);
 
     let deadline = Instant::now() + PUMP_BUDGET;

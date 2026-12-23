@@ -8,6 +8,7 @@ use bevy::ecs::message::MessageReader;
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With};
 use bevy::ecs::schedule::IntoScheduleConfigs;
+use bevy::ecs::schedule::common_conditions::{not, on_message, resource_exists};
 use bevy::ecs::system::{Commands, NonSend, Query, Res, ResMut, SystemParam};
 use bevy::ecs::world::World;
 use bevy::math::IRect;
@@ -25,10 +26,10 @@ use crate::ecs::layout::{LayoutStrip, PARKED_STRIP_SLIVER};
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker,
-    FocusedMarker, LayoutPosition, ManualStripOffset, NativeFullscreenMarker, Position,
-    ReadDisplayProperties, ReparkSuppressed, RepositionMarker, ResizeMarker, Scrolling,
-    SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged,
-    VerifyWindowPosition, VerifyWindowSize,
+    FocusedMarker, FullWidthMarker, Initializing, LayoutPosition, ManualStripOffset,
+    NativeFullscreenMarker, Position, ReadDisplayProperties, ReparkSuppressed, RepositionMarker,
+    ResizeMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Timeout,
+    Unmanaged, VerifyWindowPosition, VerifyWindowSize,
 };
 use crate::events::Event;
 use crate::manager::{Display, Window, WindowManager, irect_from};
@@ -205,6 +206,30 @@ impl DisplayReconcileState {
     }
 }
 
+/// Bounded retry state for refreshing display viewport properties (`DockPosition`,
+/// system menu bar height) after Dock or menu bar notifications that can race
+/// ahead of `NSScreen.visibleFrame`. Exists only while a retry is pending.
+#[derive(Resource)]
+pub(crate) struct PendingViewportRefresh {
+    timer: Timer,
+    verify_again: bool,
+}
+
+impl PendingViewportRefresh {
+    fn new() -> Self {
+        Self {
+            timer: Timer::new(DISPLAY_SETTLE_DELAY, TimerMode::Once),
+            verify_again: true,
+        }
+    }
+
+    pub(crate) fn remaining_ms(&self) -> u32 {
+        u32::try_from(self.timer.remaining().as_millis())
+            .unwrap_or(u32::MAX)
+            .max(1)
+    }
+}
+
 pub struct DisplayEventsPlugin;
 
 impl Plugin for DisplayEventsPlugin {
@@ -212,7 +237,16 @@ impl Plugin for DisplayEventsPlugin {
         app.init_resource::<DisplayReconcileState>()
             .add_systems(
                 PreUpdate,
-                (display_change_handler, reconcile_displays)
+                (
+                    display_change_handler,
+                    reconcile_displays,
+                    tick_pending_viewport_refresh
+                        .run_if(resource_exists::<PendingViewportRefresh>)
+                        .run_if(not(resource_exists::<Initializing>)),
+                    handle_viewport_events
+                        .run_if(on_message::<Event>)
+                        .run_if(not(resource_exists::<Initializing>)),
+                )
                     .chain()
                     .in_set(super::PreUpdateSet::Dispatch),
             )
@@ -937,8 +971,18 @@ fn refresh_strip_layout(
     let Some(mut strip) = world.get_mut::<LayoutStrip>(strip_entity) else {
         return;
     };
+    let fullscreen = strip.is_fullscreen();
     let windows = strip.all_windows();
     strip.set_changed();
+
+    // When a display's usable width changes (e.g., Left/Right Dock hidden or
+    // shown), keep full-width windows matching the new viewport width.
+    if !fullscreen
+        && viewport.width() > 0
+        && previous_viewport.is_some_and(|prev| prev.width() != viewport.width())
+    {
+        resize_full_width_windows(world, &windows, viewport.width());
+    }
     if !hidden
         && !scrolling
         && let Some(focused) = focused.filter(|focused| windows.contains(focused))
@@ -959,6 +1003,25 @@ fn refresh_strip_layout(
                 .entity_mut(window)
                 .remove::<ReparkSuppressed>()
                 .insert(VerifyWindowPosition::after_slide());
+        }
+    }
+}
+
+fn resize_full_width_windows(world: &mut World, windows: &[Entity], new_width: i32) {
+    for &window in windows {
+        if world.get::<Unmanaged>(window).is_some()
+            || world.get::<FullWidthMarker>(window).is_none()
+        {
+            continue;
+        }
+        if let Some(mut resize) = world.get_mut::<ResizeMarker>(window) {
+            if resize.0.x != new_width {
+                resize.0.x = new_width;
+            }
+        } else if let Some(mut bounds) = world.get_mut::<Bounds>(window)
+            && bounds.0.x != new_width
+        {
+            bounds.0.x = new_width;
         }
     }
 }
@@ -1121,14 +1184,141 @@ fn reparent_existing_workspaces(
     }
 }
 
+type ViewportDisplays<'w, 's> =
+    Query<'w, 's, (Entity, &'static Display, Option<&'static DockPosition>)>;
+
+fn queue_viewport_refresh(
+    displays: &ViewportDisplays,
+    workspaces: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    config: &Config,
+    arm_retry_if_unchanged: bool,
+    commands: &mut Commands,
+) {
+    let previous_display_viewports: HashMap<Entity, IRect> = displays
+        .iter()
+        .map(|(entity, display, dock)| (entity, display.actual_display_bounds(dock, config)))
+        .collect();
+    let previous_strip_viewports: HashMap<Entity, IRect> = workspaces
+        .iter()
+        .filter_map(|(_, entity, child)| {
+            let viewport = previous_display_viewports.get(&child?.parent())?;
+            Some((entity, *viewport))
+        })
+        .collect();
+
+    for (display_entity, _, _) in displays {
+        commands.trigger(ReadDisplayProperties(display_entity));
+    }
+
+    commands.queue(move |world: &mut World| {
+        let changed_displays: EntityHashSet = previous_display_viewports
+            .into_iter()
+            .filter_map(|(display_entity, old_viewport)| {
+                let (_, new_viewport) = display_bounds_and_viewport(world, display_entity)?;
+                (new_viewport != old_viewport).then_some(display_entity)
+            })
+            .collect();
+
+        if changed_displays.is_empty() {
+            if arm_retry_if_unchanged {
+                world.insert_resource(PendingViewportRefresh::new());
+            }
+            return;
+        }
+
+        world.remove_resource::<PendingViewportRefresh>();
+
+        let strips: Vec<Entity> = world
+            .query_filtered::<(Entity, &ChildOf), With<LayoutStrip>>()
+            .iter(world)
+            .filter_map(|(strip_entity, child)| {
+                changed_displays
+                    .contains(&child.parent())
+                    .then_some(strip_entity)
+            })
+            .collect();
+        let focused = world
+            .query_filtered::<Entity, With<FocusedMarker>>()
+            .iter(world)
+            .next();
+
+        for strip_entity in strips {
+            refresh_strip_layout(
+                world,
+                strip_entity,
+                previous_strip_viewports.get(&strip_entity).copied(),
+                focused,
+            );
+        }
+    });
+}
+
+fn handle_viewport_events(
+    mut messages: MessageReader<Event>,
+    displays: ViewportDisplays,
+    workspaces: Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    reconcile: Res<DisplayReconcileState>,
+    config: Res<Config>,
+    mut commands: Commands,
+) {
+    let mut immediate = false;
+    let mut may_lag = false;
+    for event in messages.read() {
+        match event {
+            Event::ScreenParametersChanged => immediate = true,
+            Event::DockDidChangePref { .. }
+            | Event::DockDidRestart { .. }
+            | Event::MenuBarHiddenChanged { .. } => {
+                immediate = true;
+                may_lag = true;
+            }
+            _ => {}
+        }
+    }
+    if !immediate {
+        return;
+    }
+    if !reconcile.is_idle() {
+        commands.remove_resource::<PendingViewportRefresh>();
+        return;
+    }
+    queue_viewport_refresh(&displays, &workspaces, &config, may_lag, &mut commands);
+}
+
+fn tick_pending_viewport_refresh(
+    mut pending: ResMut<PendingViewportRefresh>,
+    displays: ViewportDisplays,
+    workspaces: Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    reconcile: Res<DisplayReconcileState>,
+    config: Res<Config>,
+    time: Res<Time>,
+    mut commands: Commands,
+) {
+    if !reconcile.is_idle() {
+        commands.remove_resource::<PendingViewportRefresh>();
+        return;
+    }
+    pending.timer.tick(time.delta());
+    if !pending.timer.is_finished() {
+        return;
+    }
+    if pending.verify_again {
+        pending.verify_again = false;
+        pending.timer = Timer::new(DISPLAY_VERIFY_DELAY, TimerMode::Once);
+    } else {
+        commands.remove_resource::<PendingViewportRefresh>();
+    }
+    queue_viewport_refresh(&displays, &workspaces, &config, false, &mut commands);
+}
+
 fn read_display_properties_trigger(
     trigger: On<ReadDisplayProperties>,
-    mut displays: Query<(&mut Display, Entity)>,
+    mut displays: Query<(&mut Display, Entity, Option<&DockPosition>)>,
     platform: Option<NonSend<Pin<Box<PlatformCallbacks>>>>,
     config: Option<Res<Config>>,
     mut commands: Commands,
 ) {
-    let Ok((mut display, entity)) = displays.get_mut(trigger.event().0) else {
+    let Ok((mut display, entity, current_dock)) = displays.get_mut(trigger.event().0) else {
         return;
     };
     let display_id = display.id();
@@ -1139,12 +1329,19 @@ fn read_display_properties_trigger(
         return;
     };
 
+    let menubar_height = Display::system_menubar_height(display_id);
+    if display.raw_menubar_height() != menubar_height {
+        display.set_menubar_height(menubar_height);
+    }
+
     let notch = read_screen_property(&screens, display_id, |screen| {
         let insets = screen.safeAreaInsets();
         debug!("notch on display {display_id}: {insets:?}");
         round_px(insets.top)
     });
-    if let Some(height) = notch {
+    if let Some(height) = notch
+        && display.notch_height() != height
+    {
         display.set_notch_height(height);
     }
 
@@ -1152,7 +1349,9 @@ fn read_display_properties_trigger(
         let visible_frame = irect_from(screen.visibleFrame());
         display.locate_dock(&visible_frame)
     });
-    if let Some(dock) = dock {
+    if let Some(dock) = dock
+        && current_dock != Some(&dock)
+    {
         debug!("dock on display {display_id}: {:?}", dock);
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_insert(dock);
@@ -1161,6 +1360,8 @@ fn read_display_properties_trigger(
 
     if let Some(config) = config {
         let height = config.menubar_height();
-        display.set_menubar_height_override(height);
+        if display.menubar_height_override() != height {
+            display.set_menubar_height_override(height);
+        }
     }
 }

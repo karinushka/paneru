@@ -264,6 +264,7 @@ pub struct FrameActivity<'w, 's> {
     overview: Option<bevy::ecs::system::NonSend<'w, crate::overview::view::OverviewManager>>,
     pending_desktop_ops: Option<Res<'w, crate::ecs::desktop::PendingDesktopOps>>,
     pending_same_app_focus: Option<Res<'w, crate::ecs::focus::PendingSameAppFocus>>,
+    pending_viewport_refresh: Option<Res<'w, crate::ecs::display::PendingViewportRefresh>>,
     time: Option<Res<'w, bevy::time::Time>>,
 }
 
@@ -311,6 +312,14 @@ impl FrameActivity<'_, '_> {
             .as_ref()
             .map_or(std::time::Duration::ZERO, |time| time.elapsed());
         Some(pending.remaining_ms(now))
+    }
+
+    /// Maximum event-pump sleep (in ms) while waiting to re-read display
+    /// viewport properties after a Dock or menu bar change notification.
+    pub fn pending_viewport_refresh_timeout_ms(&self) -> Option<u32> {
+        self.pending_viewport_refresh
+            .as_ref()
+            .map(|pending| pending.remaining_ms())
     }
 }
 

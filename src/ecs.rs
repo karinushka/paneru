@@ -850,7 +850,7 @@ pub struct VerifyFocus {
 #[derive(Component)]
 pub struct BruteforceWindows(Task<Vec<Window>>);
 
-#[derive(Component, Debug)]
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockPosition {
     Bottom(i32),
     Left(i32),

@@ -196,6 +196,13 @@ define_class!(
             _ = self.ivars().events.send(msg);
         }
 
+        /// Called when `AppKit` updates screen parameters (including `NSScreen.visibleFrame`
+        /// after Dock auto-hide, resize, screen migration, or menu bar changes).
+        #[unsafe(method(didChangeScreenParameters:))]
+        fn screen_parameters_changed(&self, _: &NSNotification) {
+            _ = self.ivars().events.send(Event::ScreenParametersChanged);
+        }
+
         /// Called when the system theme (Light/Dark mode) changes.
         ///
         /// # Arguments
@@ -361,10 +368,16 @@ impl WorkspaceObserver {
             };
         }
 
-        let methods = [(
-            sel!(didRestartDock:),
-            "NSApplicationDockDidRestartNotification",
-        )];
+        let methods = [
+            (
+                sel!(didRestartDock:),
+                "NSApplicationDockDidRestartNotification",
+            ),
+            (
+                sel!(didChangeScreenParameters:),
+                "NSApplicationDidChangeScreenParametersNotification",
+            ),
+        ];
         let default_center = NSNotificationCenter::defaultCenter();
         for (sel, name) in &methods {
             debug!("registering {} with {name}", *sel);

@@ -66,6 +66,7 @@ impl ConfirmedAppFocus {
 pub(super) struct FocusTriggerState<'w, 's> {
     restore_guards: Query<'w, 's, (Entity, &'static RestoreFocusMarker)>,
     verifying_focus: Query<'w, 's, (), With<VerifyFocus>>,
+    floats_when_restored: Query<'w, 's, (), With<FloatsWhenRestored>>,
     focus_history: ResMut<'w, FocusHistory>,
     confirmed_focus: Option<ResMut<'w, ConfirmedAppFocus>>,
     global_state: GlobalState<'w>,
@@ -436,7 +437,13 @@ pub(super) fn window_focused_trigger(
             .and_then(|(_, _, managed)| managed);
         if matches!(managed, Some(Unmanaged::Hidden)) {
             if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
-                entity_commands.try_remove::<Unmanaged>();
+                if focus_state.floats_when_restored.contains(entity) {
+                    entity_commands
+                        .try_remove::<FloatsWhenRestored>()
+                        .try_insert(Unmanaged::Floating);
+                } else {
+                    entity_commands.try_remove::<Unmanaged>();
+                }
             }
             ctx.commands
                 .trigger(SendMessageTrigger(Event::WindowFocused { window_id }));
@@ -723,14 +730,19 @@ pub(super) fn dispatch_application_messages(
                 if let Some((_, entity)) = find_window(*window_id)
                     && let Ok(mut entity_commands) = commands.get_entity(entity)
                 {
-                    // A repeated notification keeps the marker. Any state but
-                    // floating clears one left over from an earlier minimize.
+                    // A repeated notification keeps the marker. A floating
+                    // window remembers to float on restore; a hidden window
+                    // keeps whatever restore state it already carried; a tiled
+                    // window clears any stale marker.
                     match unmanaged_of(entity) {
                         Some(Unmanaged::Minimized) => {}
                         Some(Unmanaged::Floating) => {
                             entity_commands.try_insert((Unmanaged::Minimized, FloatsWhenRestored));
                         }
-                        _ => {
+                        Some(Unmanaged::Hidden) => {
+                            entity_commands.try_insert(Unmanaged::Minimized);
+                        }
+                        None => {
                             entity_commands
                                 .try_remove::<FloatsWhenRestored>()
                                 .try_insert(Unmanaged::Minimized);
@@ -761,12 +773,18 @@ pub(super) fn dispatch_application_messages(
                     continue;
                 };
                 for entity in children {
-                    // Only hide windows that are currently managed (no Unmanaged component).
-                    // Preserve existing Floating, Minimized, and Hidden states.
-                    if unmanaged_of(*entity).is_none()
-                        && let Ok(mut entity_commands) = commands.get_entity(*entity)
-                    {
-                        entity_commands.try_insert(Unmanaged::Hidden);
+                    if let Ok(mut entity_commands) = commands.get_entity(*entity) {
+                        match unmanaged_of(*entity) {
+                            Some(Unmanaged::Hidden | Unmanaged::Minimized) => {}
+                            Some(Unmanaged::Floating) => {
+                                entity_commands.try_insert((Unmanaged::Hidden, FloatsWhenRestored));
+                            }
+                            None => {
+                                entity_commands
+                                    .try_remove::<FloatsWhenRestored>()
+                                    .try_insert(Unmanaged::Hidden);
+                            }
+                        }
                     }
                 }
             }
@@ -779,11 +797,17 @@ pub(super) fn dispatch_application_messages(
                 };
                 for entity in children {
                     // Only restore windows that were hidden by the app hide/show cycle.
-                    // Preserve Floating and Minimized states.
+                    // Preserve Minimized states and restore Floating windows as floating.
                     if matches!(unmanaged_of(*entity), Some(Unmanaged::Hidden))
                         && let Ok(mut entity_commands) = commands.get_entity(*entity)
                     {
-                        entity_commands.try_remove::<Unmanaged>();
+                        if floats_when_restored.contains(*entity) {
+                            entity_commands
+                                .try_remove::<FloatsWhenRestored>()
+                                .try_insert(Unmanaged::Floating);
+                        } else {
+                            entity_commands.try_remove::<Unmanaged>();
+                        }
                     }
                 }
             }
@@ -947,7 +971,7 @@ fn remember_managed_strip(
 
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_minimized_trigger(
-    trigger: On<Add<Unmanaged>>,
+    trigger: On<Insert<Unmanaged>>,
     mut workspaces: RemovableStrips,
     displays: DisplayViewports,
     active_display: Single<&Display, With<ActiveDisplayMarker>>,
@@ -962,13 +986,16 @@ pub(super) fn window_minimized_trigger(
         debug!("Entity {entity} is minimized or hidden.");
         let display_bounds = active_display.bounds();
         let opener = openers.get(entity).ok().map(|opened| opened.0);
-        if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
-            entity_commands.try_remove::<(OpenedFrom, VerifyWindowPosition, ReparkSuppressed)>();
-        }
-
         let focused = (!global_state.initializing())
             .then(|| ctx.windows.focused().map(|(_, focused)| focused))
             .flatten();
+        if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+            entity_commands.try_remove::<(OpenedFrom, VerifyWindowPosition, ReparkSuppressed)>();
+            if focused == Some(entity) {
+                entity_commands.try_remove::<FocusedMarker>();
+            }
+        }
+
         for mut item in &mut workspaces {
             if item.active {
                 give_away_focus(

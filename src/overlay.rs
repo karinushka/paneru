@@ -270,7 +270,7 @@ struct ScreenOverlay {
 }
 
 pub struct OverlayManager {
-    mtm: MainThreadMarker,
+    mtm: Option<MainThreadMarker>,
     /// One overlay window per display. macOS will not reliably let a single
     /// window span multiple displays (with "Displays have separate Spaces" it
     /// renders on only one), so each screen gets its own overlay drawn in that
@@ -282,7 +282,18 @@ pub struct OverlayManager {
 impl OverlayManager {
     pub fn new(mtm: MainThreadMarker) -> Self {
         Self {
-            mtm,
+            mtm: Some(mtm),
+            overlays: Vec::new(),
+            hidden: false,
+        }
+    }
+
+    /// Creates a headless overlay manager for unit tests running off the main
+    /// thread: tracks `hidden` transitions without invoking `AppKit`.
+    #[cfg(test)]
+    pub fn new_headless() -> Self {
+        Self {
+            mtm: None,
             overlays: Vec::new(),
             hidden: false,
         }
@@ -298,7 +309,11 @@ impl OverlayManager {
         focused_abs_cg: Option<NSRect>,
         border: Option<&BorderParams>,
     ) {
-        let screens = NSScreen::screens(self.mtm);
+        let Some(mtm) = self.mtm else {
+            self.hidden = false;
+            return;
+        };
+        let screens = NSScreen::screens(mtm);
         let screen_h = primary_screen_height_from(&screens);
 
         // The focused window in Cocoa global coords (shared across all screens).
@@ -353,8 +368,8 @@ impl OverlayManager {
                     overlay.window.orderFront(None::<&AnyObject>);
                 }
             } else {
-                let window = make_overlay_window(self.mtm, frame);
-                let view = DimView::new(self.mtm, frame, &params);
+                let window = make_overlay_window(mtm, frame);
+                let view = DimView::new(mtm, frame, &params);
                 window.setContentView(Some(&view));
                 window.orderFront(None::<&AnyObject>);
                 self.overlays.push(ScreenOverlay {

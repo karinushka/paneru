@@ -1769,6 +1769,8 @@ pub(super) fn update_overlays(
     }
 
     let Some((window, entity)) = windows.focused() else {
+        // The last window was closed — do not leave its border on the empty desktop.
+        overlay_mgr.hide_all();
         return;
     };
     let focused_window_id = window.id();

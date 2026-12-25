@@ -375,6 +375,11 @@ impl OverlayManager {
         self.hidden = false;
     }
 
+    #[cfg(test)]
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
     pub fn hide_all(&mut self) {
         if self.hidden {
             return;

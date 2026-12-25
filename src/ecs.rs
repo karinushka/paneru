@@ -188,9 +188,11 @@ pub fn register_systems(app: &mut bevy::app::App) {
                           strip_changed: OverlayStripChanged,
                           mut scrolling_removed: RemovedComponents<Scrolling>,
                           focus_gained: Query<(), Added<FocusedMarker>>,
+                          mut focus_removed: RemovedComponents<FocusedMarker>,
                           workspace_changed: Query<(), Added<ActiveWorkspaceMarker>>,
                           focused_moved: OverlayFocusedMoved| {
         let scrolling_ended = scrolling_removed.read().count() > 0;
+        let focus_lost = focus_removed.read().count() > 0;
         let dragging = drag.is_some_and(|drag| drag.dragging());
         let drag_toggled = dragging != *was_dragging;
         *was_dragging = dragging;
@@ -207,6 +209,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
                             || scrolling_ended
                             || !strip_changed.is_empty()
                             || !focus_gained.is_empty()
+                            || focus_lost
                             || !workspace_changed.is_empty()
                             || !focused_moved.is_empty()))))
     };
@@ -1655,6 +1658,45 @@ mod tests {
             before_end,
             "overlay must rerun to reappear when title-bar drag ends"
         );
+    }
+
+    #[test]
+    fn overlays_hide_without_a_focused_window() {
+        use crate::overlay::OverlayManager;
+
+        let mut harness = TestHarness::new()
+            .with_config(border_config(true))
+            .with_windows(1);
+        harness.advance(Duration::from_secs(1));
+        harness.mock_state.os_close_window(0);
+        harness.advance(Duration::from_secs(1));
+
+        // SAFETY: a manager without overlays makes no AppKit calls when it hides them.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        harness.world().insert_non_send(OverlayManager::new(mtm));
+        harness.world().insert_resource(border_config(true));
+        harness.app.update();
+        assert!(harness.world().non_send::<OverlayManager>().is_hidden());
+    }
+
+    #[test]
+    fn overlays_rerun_when_the_focused_floating_window_closes() {
+        use crate::commands::{Command, Operation};
+        use crate::events::Event;
+
+        let mut harness = TestHarness::new()
+            .with_config(border_config(true))
+            .with_windows(1);
+        harness.advance(Duration::from_secs(1));
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Manage),
+        });
+        harness.advance(Duration::from_secs(1));
+
+        let before = overlays_last_run(&harness);
+        harness.mock_state.os_close_window(0);
+        harness.advance(Duration::from_secs(1));
+        assert_ne!(overlays_last_run(&harness), before);
     }
 
     fn system_ran_between<M>(

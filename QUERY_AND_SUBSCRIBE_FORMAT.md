@@ -322,7 +322,11 @@ The index is measured after lifting the column out of its source and may point j
 {"WindowSetApply":[{"place":{"window":42,"space":7,"workspace":2,"index":0}}]}
 ```
 
-The destination virtual workspace must already exist on the native Space currently shown on its display.
+`index` is optional. Without it the column goes to the end.
+With `onto` instead, naming a window of the destination workspace, the window joins that window's column as a stack.
+A floating window is tiled as it is placed.
+
+The destination must be on the native Space currently shown on its display. A number that names no virtual workspace creates it out of sight. With `renumber_workspaces`, only the number after the last does.
 It can be an unselected virtual workspace within that Space.
 The source native Space must also be shown on its display.
 The operation uses window positioning and skips requests that would require changing native Spaces on one display.

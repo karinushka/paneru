@@ -1015,6 +1015,14 @@ impl Config {
             .is_some_and(|reap| reap)
     }
 
+    pub fn renumber_workspaces(&self) -> bool {
+        // Default is disabled.
+        self.inner()
+            .options
+            .renumber_workspaces
+            .is_some_and(|renumber| renumber)
+    }
+
     pub fn native_tabs_enabled(&self) -> bool {
         // Default is enabled.
         !self
@@ -1551,6 +1559,12 @@ pub struct MainOptions {
     /// If enabled, an empty virtual workspace will be removed.
     /// Default: true.
     pub reap_empty_workspaces: Option<bool>,
+
+    /// Keeps each space's virtual workspaces numbered 1, 2, 3… without gaps:
+    /// when one is removed or moved away, those after it move down a number,
+    /// and only the number after the last makes a new one.
+    /// Default: false (numbers stay as they are, gaps and all).
+    pub renumber_workspaces: Option<bool>,
 
     /// Remembers the layout of each display setup and restores it when that setup returns.
     /// Default: false.

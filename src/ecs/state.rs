@@ -599,7 +599,7 @@ impl QueryStateParams<'_, '_> {
         let focused = focused_entity
             .and_then(|entity| self.windows.get(entity))
             .map(|window| window.id());
-        WindowSet::new(displays, focused)
+        WindowSet::new(displays, focused).renumbering(self.config.renumber_workspaces())
     }
 
     /// One window, as a script sees it. `None` for an entity that is no longer

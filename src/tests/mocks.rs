@@ -431,6 +431,12 @@ impl MockState {
         self.inner.force_read().active_display_id
     }
 
+    /// The display with the menu bar, as a click or a focused window on it
+    /// makes it.
+    pub fn set_active_display(&self, id: CGDirectDisplayID) {
+        self.inner.force_write().active_display_id = id;
+    }
+
     pub(crate) fn activate_display(&self, id: CGDirectDisplayID) {
         let mut inner = self.inner.force_write();
         assert!(inner.displays.contains_key(&id), "finding display");

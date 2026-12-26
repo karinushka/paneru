@@ -296,6 +296,9 @@ Each method returns a new window set:
 - `ws:stack(id, onto)`
 - `ws:tab(id, onto)`
 - `ws:unstack(id)`
+- `ws:move_workspace(space, workspace, to_space, to_workspace)`
+
+`ws:move_workspace` moves a virtual workspace whole, windows, stacks and widths and all, given by its macOS space (a workspace record's `native_id`) and number. To another number of the same space, it reorders them. To another display's space, it arrives there hidden, and its old display shows its neighbour.
 
 `ws:float(id)` takes a window out of the tiling layout and leaves it where it is. `ws:float(id, rect)` places it relative to display fractions:
 

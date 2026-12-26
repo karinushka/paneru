@@ -1236,6 +1236,12 @@ impl LayoutStrip {
         self.id
     }
 
+    /// Moves the strip to another macOS space, as a virtual workspace moved
+    /// to another display.
+    pub(crate) fn set_id(&mut self, id: WorkspaceId) {
+        self.id = id;
+    }
+
     pub fn columns(&self) -> impl DoubleEndedIterator<Item = &Column> {
         self.columns.iter()
     }

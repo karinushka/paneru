@@ -163,6 +163,9 @@ pub(super) struct MockStateInner {
     /// modelling the lag real apps show right after a window closes.
     pub(super) stale_window_ids: HashMap<WinID, Pid>,
     pub(super) unordered_windows: HashSet<WinID>,
+    /// AX answers no read, as while the Mac goes to sleep with no display:
+    /// every window's liveness check fails though none has closed.
+    ax_asleep: bool,
     /// Windows the app keeps out of its accessibility window list while the
     /// window server still reports them on screen: a background native tab.
     pub(super) background_tabs: HashSet<WinID>,
@@ -212,6 +215,7 @@ impl MockState {
                 event_queue: VecDeque::new(),
                 stale_window_ids: HashMap::new(),
                 unordered_windows: HashSet::new(),
+                ax_asleep: false,
                 background_tabs: HashSet::new(),
                 raised: Vec::new(),
                 focus_ops: Vec::new(),
@@ -290,6 +294,11 @@ impl MockState {
             .windows
             .get_mut(&window_id)
             .map_or(0, |window| std::mem::take(&mut window.reposition_calls))
+    }
+
+    /// Puts AX to sleep, or wakes it: asleep, no window answers a read.
+    pub fn set_ax_asleep(&self, asleep: bool) {
+        self.inner.force_write().ax_asleep = asleep;
     }
 
     /// Makes `window_id` a background native tab: on screen as far as the
@@ -809,8 +818,10 @@ impl MockState {
         });
 
         let s = self.clone();
-        mw.expect_is_alive()
-            .returning(move || s.inner.force_read().windows.contains_key(&id));
+        mw.expect_is_alive().returning(move || {
+            let inner = s.inner.force_read();
+            !inner.ax_asleep && inner.windows.contains_key(&id)
+        });
 
         let s = self.clone();
         // An empty subrole models a window without an `AXSubrole` attribute,

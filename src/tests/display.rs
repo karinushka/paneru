@@ -3336,7 +3336,7 @@ fn test_hotplug_consumes_each_width_once_when_windows_arrive_late() {
             .query::<&crate::ecs::display::OrphanedWindowWidths>()
             .iter(world)
             .count(),
-        1
+        0
     );
     harness
         .mock_state

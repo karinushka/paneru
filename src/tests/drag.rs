@@ -277,6 +277,74 @@ fn an_edge_resize_is_no_drag() {
     assert_eq!(order(&mut h), [0, 1, 2]);
 }
 
+/// Drags an edge of `id` inwards by 120 points in steps, the app reporting the
+/// last of them once the button is up.
+fn resize_by_hand(h: &mut TestHarness, id: WinID, left_edge: bool) {
+    let frame = os_frame(h, id);
+    let middle = frame.center().y;
+    let mut at = if left_edge {
+        Origin::new(frame.min.x + 1, middle)
+    } else {
+        Origin::new(frame.max.x - 1, middle)
+    };
+    press(h, at);
+    for step in 0..6 {
+        at.x += if left_edge { 20 } else { -20 };
+        h.world().write_message::<Event>(Event::MouseDragged {
+            button: MouseButton::Left,
+            point: point(at),
+            modifiers: Modifiers::empty(),
+        });
+        if step == 5 {
+            release(h, at);
+        }
+        let frame = os_frame(h, id);
+        if left_edge {
+            h.mock_state
+                .os_move_window(id, frame.min + IVec2::new(20, 0));
+        }
+        h.mock_state
+            .os_resize_window(id, frame.size() - IVec2::new(20, 0));
+        h.advance(Duration::from_millis(20));
+    }
+    h.advance(SETTLE);
+}
+
+#[test]
+fn an_edge_resize_sets_the_width_share() {
+    for left_edge in [true, false] {
+        let mut h = three();
+        resize_by_hand(&mut h, 1, left_edge);
+        let width = os_frame(&mut h, 1).width();
+        assert_eq!(width, TEST_WINDOW_WIDTH - 120);
+        assert_eq!(
+            width_share(1, h.world()),
+            f64::from(width) / f64::from(TEST_DISPLAY_WIDTH),
+            "left edge: {left_edge}"
+        );
+    }
+}
+
+/// A column is one width, so resizing one window of a stack by hand gives all
+/// of them that share.
+#[test]
+fn an_edge_resize_in_a_stack_sets_every_windows_share() {
+    for id in [0, 1] {
+        let mut h = three();
+        h.mock_state.focus_window(1);
+        h.advance(SETTLE);
+        h.world().write_message::<Event>(Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        });
+        h.advance(SETTLE);
+        let before = width_share(id, h.world());
+        resize_by_hand(&mut h, id, false);
+        let shares = [0, 1].map(|id| width_share(id, h.world()));
+        assert!(shares[0] < before, "window {id} was made narrower");
+        assert_eq!(shares[0], shares[1], "resized window {id}");
+    }
+}
+
 #[test]
 fn past_a_neighbours_middle_the_column_takes_its_slot() {
     let mut h = three();
@@ -1275,4 +1343,60 @@ fn the_landing_is_the_window_within_its_padding() {
         .expect("a landing");
     assert_eq!(frame.min, slot.min + IVec2::new(4, 6));
     assert_eq!(frame.max, slot.max - IVec2::new(4, 6));
+}
+
+#[test]
+fn a_resize_during_a_titlebar_drag_does_not_change_the_width_share() {
+    let mut h = three();
+    let before = width_share(0, h.world());
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    let _at = drag(&mut h, 0, start, &[50; 3]);
+    assert!(dragging(&mut h));
+
+    let frame = os_frame(&mut h, 0);
+    h.mock_state
+        .os_resize_window(0, frame.size() - IVec2::new(40, 0));
+    h.world()
+        .write_message(Event::WindowResized { window_id: 0 });
+    h.advance(Duration::from_millis(50));
+    assert_eq!(width_share(0, h.world()), before);
+
+    send(&mut h, Event::CancelDrag);
+    h.advance(Duration::from_millis(20));
+    let frame = os_frame(&mut h, 0);
+    h.mock_state
+        .os_resize_window(0, frame.size() - IVec2::new(40, 0));
+    h.world()
+        .write_message(Event::WindowResized { window_id: 0 });
+    h.advance(SETTLE);
+    assert_eq!(width_share(0, h.world()), before);
+}
+
+#[test]
+fn a_cross_display_titlebar_drag_uses_the_width_share() {
+    let mut h = three_beside_two();
+    h.mock_state
+        .update_window(2, |window| window.min_width = 450);
+    h.mock_state.focus_window(2);
+    h.advance(SETTLE);
+    h.world().write_message(Event::Command {
+        command: Command::Window(Operation::SetWidth(0.3)),
+    });
+    h.advance(SETTLE * 2);
+    assert_eq!(os_frame(&mut h, 2).width(), 450);
+    assert_eq!(width_share(2, h.world()), 0.3);
+
+    let start = title_bar(&mut h, 2);
+    press(&mut h, start);
+    let at = drag(&mut h, 2, start, &[300; 3]);
+    assert!(at.x > TEST_DISPLAY_WIDTH);
+    release(&mut h, at);
+    h.advance(SETTLE * 2);
+
+    assert_eq!(
+        os_frame(&mut h, 2).width(),
+        crate::util::round_px(0.3 * f64::from(EXT_DISPLAY_WIDTH))
+    );
+    assert_eq!(width_share(2, h.world()), 0.3);
 }

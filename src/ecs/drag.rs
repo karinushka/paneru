@@ -13,7 +13,7 @@ use bevy::math::{IRect, IVec2};
 use bevy::time::Time;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 use crate::config::Config;
@@ -45,11 +45,16 @@ const EDGE_SPEED: f64 = 1.0;
 /// flung to the edge doesn't skip a column.
 const EDGE_RAMP: f64 = 0.25;
 
+/// How long after the button is let go a resize still counts as the hand's: an
+/// app reports its last one a little late.
+const HAND_RESIZE_GRACE: Duration = Duration::from_millis(300);
+
 /// Tracks a left-button press and active title-bar column drag, owning the
 /// shared atomic flag read by `InputHandler` on the `CGEventTap`.
 #[derive(Resource)]
 pub(crate) struct WindowDrag {
     press: Option<Press>,
+    hand: Option<Hand>,
     tap_flag: Arc<AtomicBool>,
     landing: Option<(WinID, IRect)>,
 }
@@ -58,6 +63,7 @@ impl Default for WindowDrag {
     fn default() -> Self {
         Self {
             press: None,
+            hand: None,
             tap_flag: Arc::new(AtomicBool::new(false)),
             landing: None,
         }
@@ -79,6 +85,14 @@ impl Drop for DragFlagGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
     }
+}
+
+/// A window the pointer is pressed on, which it may be resizing by an edge.
+/// Kept apart from [`Press`], which ends once the window's size changes.
+struct Hand {
+    window: Entity,
+    moved: bool,
+    let_go: Option<Instant>,
 }
 
 struct Press {
@@ -104,10 +118,16 @@ enum End {
     Cancel,
 }
 
+struct DraggedMember {
+    entity: Entity,
+    original: Option<i32>,
+    share: Option<f64>,
+}
+
 struct Drag {
     home: Entity,
     home_width: i32,
-    members: Vec<(Entity, Option<i32>)>,
+    members: Vec<DraggedMember>,
     // The last display under the pointer and its Space when the census is unavailable.
     entered: Option<(Entity, Option<WorkspaceId>)>,
     crossed: bool,
@@ -158,6 +178,11 @@ impl WindowDrag {
     }
 
     pub(super) fn press(&mut self, window: Option<(Entity, Entity, IRect)>) {
+        self.hand = window.map(|(window, ..)| Hand {
+            window,
+            moved: false,
+            let_go: None,
+        });
         self.press = window.map(|(window, strip, frame)| Press {
             window,
             strip,
@@ -170,6 +195,20 @@ impl WindowDrag {
     }
 
     pub(super) fn track(&mut self, event: &Event) {
+        if let Some(hand) = self.hand.as_mut().filter(|hand| hand.let_go.is_none()) {
+            match event {
+                Event::MouseDragged {
+                    button: MouseButton::Left,
+                    ..
+                } => hand.moved = true,
+                Event::MouseUp {
+                    button: MouseButton::Left,
+                    ..
+                }
+                | Event::MouseMoved { .. } => hand.let_go = Some(Instant::now()),
+                _ => {}
+            }
+        }
         let Some(press) = self.press.as_mut().filter(|press| press.end.is_none()) else {
             return;
         };
@@ -195,6 +234,20 @@ impl WindowDrag {
         }
     }
 
+    /// Whether a resize of `entity` is the pointer's, dragging its edge: it is
+    /// pressed on the window and has moved, or was let go just now, and isn't
+    /// carrying it.
+    pub(super) fn resizing_by_hand(&self, entity: Entity) -> bool {
+        !self.holds(entity)
+            && self.hand.as_ref().is_some_and(|hand| {
+                hand.window == entity
+                    && hand.moved
+                    && hand
+                        .let_go
+                        .is_none_or(|let_go| let_go.elapsed() < HAND_RESIZE_GRACE)
+            })
+    }
+
     pub(super) fn holds(&self, entity: Entity) -> bool {
         self.press
             .as_ref()
@@ -206,7 +259,7 @@ impl WindowDrag {
         self.press
             .as_ref()
             .and_then(|press| press.drag.as_ref())
-            .is_some_and(|drag| drag.members.iter().any(|(member, _)| *member == entity))
+            .is_some_and(|drag| drag.members.iter().any(|member| member.entity == entity))
     }
 
     pub(super) fn keeps_strip(&self, entity: Entity) -> bool {
@@ -532,10 +585,12 @@ fn reorder_column(
     mut commands: Commands,
 ) {
     let tap_flag = Arc::clone(&state.tap_flag);
-    let Some(press) = state.press.as_mut() else {
-        return;
-    };
-    let Some(snapshot) = read_drag_snapshot(press, &strips, &windows) else {
+    let Some(snapshot) = ({
+        let Some(press) = state.press.as_ref() else {
+            return;
+        };
+        read_drag_snapshot(press, &strips, &windows)
+    }) else {
         finish(
             &mut state,
             &mut strips,
@@ -548,20 +603,30 @@ fn reorder_column(
     };
 
     let available = env.drag_available();
-    if press.drag.is_none() {
-        let Ok((strip, ..)) = strips.get(press.strip) else {
-            return;
+    if state
+        .press
+        .as_ref()
+        .is_some_and(|press| press.drag.is_none())
+    {
+        let started = {
+            let Some(press) = state.press.as_mut() else {
+                return;
+            };
+            let Ok((strip, ..)) = strips.get(press.strip) else {
+                return;
+            };
+            try_start_drag(
+                press,
+                strip,
+                &snapshot,
+                &tap_flag,
+                &geometry.p0(),
+                &env,
+                &mut commands,
+            )
         };
-        match try_start_drag(
-            press,
-            strip,
-            &snapshot,
-            &tap_flag,
-            &geometry.p0(),
-            &env,
-            &mut commands,
-        ) {
-            StartResult::Started => {}
+        match started {
+            StartResult::Started => state.hand = None,
             StartResult::Pending => return,
             StartResult::Abort => {
                 state.press = None;
@@ -569,6 +634,10 @@ fn reorder_column(
             }
         }
     }
+
+    let Some(press) = state.press.as_mut() else {
+        return;
+    };
 
     let end = press.end.or((!available).then_some(End::Cancel));
     let target = apply_drag_move(
@@ -685,11 +754,10 @@ fn try_start_drag(
         .map(|column| {
             column
                 .window_iter()
-                .map(|entity| {
-                    (
-                        entity,
-                        windows.moving_frame(entity).map(|rect| rect.width()),
-                    )
+                .map(|entity| DraggedMember {
+                    entity,
+                    original: windows.moving_frame(entity).map(|rect| rect.width()),
+                    share: windows.width_ratio(entity),
                 })
                 .collect()
         })
@@ -775,7 +843,7 @@ fn apply_drag_move(
                 .actual_display_bounds(dock, &env.config)
                 .width();
             let (_, mut bounds) = geometry.p1();
-            size_column(drag, width, &mut bounds, commands);
+            size_column(drag, dest, width, &mut bounds, commands);
             press.strip = dest;
             drag.crossed = true;
             debug!(
@@ -825,22 +893,36 @@ fn destination(
         .map(|(.., strip_entity)| strip_entity)
 }
 
-fn size_column(drag: &Drag, width: i32, bounds: &mut Query<&mut Bounds>, commands: &mut Commands) {
-    if drag.home_width <= 0 || width <= 0 {
+fn size_column(
+    drag: &Drag,
+    dest: Entity,
+    width: i32,
+    bounds: &mut Query<&mut Bounds>,
+    commands: &mut Commands,
+) {
+    if width <= 0 {
         return;
     }
-    for &(entity, original) in &drag.members {
-        if let Some(original) = original
-            && let Ok(mut size) = bounds.get_mut(entity)
+    for member in &drag.members {
+        let new_width = if dest == drag.home {
+            member.original
+        } else {
+            let share = member.share.or_else(|| {
+                (drag.home_width > 0)
+                    .then(|| {
+                        member
+                            .original
+                            .map(|orig| f64::from(orig) / f64::from(drag.home_width))
+                    })
+                    .flatten()
+            });
+            share.map(|share| round_px(share * f64::from(width)).clamp(1, width))
+        };
+        if let Some(new_width) = new_width
+            && let Ok(mut size) = bounds.get_mut(member.entity)
         {
-            let scaled =
-                round_px(f64::from(original) * f64::from(width) / f64::from(drag.home_width));
-            size.0.x = if width == drag.home_width {
-                original
-            } else {
-                scaled.clamp(1, width)
-            };
-            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            size.0.x = new_width;
+            if let Ok(mut entity_commands) = commands.get_entity(member.entity) {
                 entity_commands.try_remove::<ResizeMarker>();
             }
         }
@@ -861,6 +943,8 @@ fn finish(
     let Some(drag) = press.drag else {
         return;
     };
+    // It moved the window. What resizes it next is the layout, not the hand.
+    state.hand = None;
     if drag.crossed
         && let Ok((mut home, ..)) = strips.get_mut(drag.home)
         && home.len() == 0
@@ -870,7 +954,10 @@ fn finish(
     }
     if drag.crossed {
         ColumnInTransit::spawn(
-            drag.members.into_iter().map(|(entity, _)| entity).collect(),
+            drag.members
+                .into_iter()
+                .map(|member| member.entity)
+                .collect(),
             commands,
         );
     }

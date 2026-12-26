@@ -32,10 +32,11 @@ use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::state::PaneruState;
 use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
-    ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, Initializing, LayoutPosition,
-    PendingPositionWrite, PendingResizeVerify, Position, ReparkSuppressed, RepositionMarker,
-    ResizeAnchor, ResizeMarker, RestoreWindowState, Scrolling, SendMessageTrigger,
-    SpawnCommandsExt, VerifyFocus, VerifyWindowPosition, WidthRatio, WindowProperties,
+    ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, DroppedResize, Initializing,
+    LayoutPosition, PendingPositionWrite, PendingResizeVerify, Position, ReparkSuppressed,
+    RepositionMarker, ResizeAnchor, ResizeMarker, RestoreWindowState, Scrolling,
+    SendMessageTrigger, SpawnCommandsExt, VerifyFocus, VerifyWindowPosition, WidthRatio,
+    WindowProperties,
 };
 use crate::events::{DestroySource, Event};
 use crate::manager::{
@@ -1080,9 +1081,17 @@ fn apply_retile_defaults(
         let height = display_bounds.height();
         ctx.commands.resize_entity(entity, Size::new(width, height));
         ctx.commands.set_width_share(entity, width_ratio);
-    } else if !keep_width_share && let Some(frame) = ctx.windows.moving_frame(entity) {
+    } else if !keep_width_share
+        && let Some(frame) = ctx.windows.moving_frame(entity)
+        && display_bounds.width() > 0
+    {
+        let width = frame.width().min(display_bounds.width());
+        if width != frame.width() {
+            ctx.commands
+                .resize_entity(entity, Size::new(width, frame.height()));
+        }
         ctx.commands
-            .set_width_share(entity, f64::from(frame.width()) / viewport_width);
+            .set_width_share(entity, f64::from(width) / viewport_width);
     }
 }
 
@@ -2069,6 +2078,7 @@ pub(super) fn window_resize_verifier(
     deferred: Query<Entity, (With<PendingResizeVerify>, Without<PendingPositionWrite>)>,
     resizing: Query<(), With<ResizeMarker>>,
     writing: Query<(), With<PendingPositionWrite>>,
+    dropped: Query<(), With<DroppedResize>>,
     drag: Res<crate::ecs::drag::WindowDrag>,
     mut windows: ResizedWindows,
     layout_strips: Query<&LayoutStrip>,
@@ -2078,6 +2088,18 @@ pub(super) fn window_resize_verifier(
     let mut seen = EntityHashSet::default();
     for entity in deferred.iter().chain(removed.read()) {
         if !seen.insert(entity) {
+            continue;
+        }
+        // A resize a change of display dropped: the app hasn't been asked for
+        // the new width yet, so its frame is no answer to check.
+        if dropped.contains(entity)
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_remove::<DroppedResize>();
+            entity_commands.try_remove::<PendingResizeVerify>();
+            if !resizing.contains(entity) {
+                entity_commands.try_remove::<ResizeAnchor>();
+            }
             continue;
         }
         if resizing.contains(entity) || drag.holds(entity) {

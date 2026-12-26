@@ -193,6 +193,13 @@ impl UserData for WindowSet {
 
         methods.add_method("view", |_, this, workspace: u32| Ok(this.view(workspace)));
 
+        methods.add_method(
+            "move_workspace",
+            |_, this, (space, workspace, to_space, to_workspace): (u64, u32, u64, u32)| {
+                Ok(this.move_workspace(space, workspace, to_space, to_workspace))
+            },
+        );
+
         // `ws:float(id)` leaves the window where it is (defaultFloating);
         // `ws:float(id, rect)` places it (customFloating). The rect is given as
         // fractions of the display, like xmonad's RationalRect.

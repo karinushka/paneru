@@ -282,6 +282,35 @@ window_virtualmovenum_3 = "cmd + alt + ctrl - 3"
 window_virtualsendnum_3 = "cmd + alt + shift - 3"
 ```
 
+A number that names no workspace creates it. Numbers may have gaps, which
+`query state` lists as workspaces without windows.
+
+With `renumber_workspaces`, the virtual workspaces of a macOS Space are numbered
+1, 2, 3 and so on without gaps. When one is removed or moved away, those after it
+move down a number. Naming the number after the last creates that workspace, and
+a higher number does nothing.
+
+## Showing and moving workspaces
+
+The IPC requests `WindowSetApply` and `Apply` can show or move a whole virtual
+workspace. Workspaces are numbered from 1.
+
+```json
+{"WindowSetApply":[{"view":{"workspace":2,"snap":true,"space":7}}]}
+{"WindowSetApply":[{"move_workspace":{"space":7,"workspace":2,"to_space":9,"to_workspace":1}}]}
+```
+
+`view` shows a workspace of the active Space, or of native Space `space` on the
+display that has it, which then becomes the active display. With `snap` it is
+shown at once, whatever `virtual_workspace_animations` says. Both fields are
+optional.
+
+`move_workspace` moves a workspace with its windows, stacks and width shares.
+Within one Space it reorders the workspaces. To another display's Space it
+arrives hidden, and if it was the one shown, its old display shows a neighbour.
+Both Spaces must be shown on their displays, and it can't change native Spaces
+on one display.
+
 ## Placing a tiled column
 
 The IPC request `WindowSetApply` can carry a `place` layout operation.

@@ -3,21 +3,23 @@ use bevy::ecs::change_detection::{DetectChanges as _, DetectChangesMut, Ref};
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::{Entity, EntityHashMap};
 use bevy::ecs::hierarchy::ChildOf;
-use bevy::ecs::lifecycle::Add;
+use bevy::ecs::lifecycle::{Add, RemovedComponents};
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Changed, Has, With, Without};
-use bevy::ecs::schedule::IntoScheduleConfigs as _;
-use bevy::ecs::schedule::common_conditions::{not, on_message, resource_exists};
+use bevy::ecs::schedule::common_conditions::{
+    not, on_message, resource_exists, resource_exists_and_changed, resource_removed,
+};
+use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemCondition as _};
 use bevy::ecs::system::{
     Commands, Local, NonSend, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
 };
 use bevy::ecs::world::World;
 use bevy::math::IRect;
 use bevy::time::common_conditions::on_timer;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use tracing::{Level, debug, error, instrument, warn};
+use tracing::{Level, debug, error, info, instrument, warn};
 
 use super::{ActiveDisplayMarker, SpawnWindowTrigger};
 use crate::commands::{
@@ -31,18 +33,20 @@ use crate::ecs::layout::{
     LayoutStrip, PARKED_STRIP_SLIVER, compensate_left_removal, origin_exposing,
     remove_left_column_width, shift_origin_after_left_removal, strip_origin_for_window,
 };
+use crate::ecs::layout_ops::convert_widths;
 use crate::ecs::overview::OverviewInput;
 use crate::ecs::params::{ActiveDisplay, WindowCtx, Windows};
 use crate::ecs::{
-    ActiveWorkspaceMarker, DockPosition, FocusedMarker, Initializing, ManualStripOffset,
-    NativeFullscreenMarker, PendingDestroyCheck, Position, RaiseWindow, ReparkSuppressed,
-    RepositionMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt,
-    Timeout, Unmanaged,
+    ActiveWorkspaceMarker, DockPosition, EnsureVisibleMarker, FocusedMarker, Initializing,
+    ManualStripOffset, NativeFullscreenMarker, PendingDestroyCheck, Position, RaiseWindow,
+    ReparkSuppressed, RepositionMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger,
+    SpawnCommandsExt, Timeout, Unmanaged,
 };
 use crate::errors::Result;
 use crate::events::{DestroySource, Event};
 use crate::manager::{Application, Display, Origin, Window, WindowManager};
 use crate::platform::{Pid, WinID, WorkspaceId};
+use crate::types::windowset::workspace_move;
 
 pub struct WorkspaceEventsPlugin;
 
@@ -149,6 +153,8 @@ impl Plugin for WorkspaceEventsPlugin {
         let reap_workspaces = |config: Option<Res<Config>>| {
             config.is_some_and(|config| config.reap_empty_workspaces())
         };
+        let renumber_workspaces =
+            |config: Option<Res<Config>>| config.is_some_and(|config| config.renumber_workspaces());
         let workspace_or_display_activated =
             |workspace_activated: Query<(), Added<ActiveWorkspaceMarker>>,
              display_activated: Query<(), Added<ActiveDisplayMarker>>| {
@@ -182,6 +188,23 @@ impl Plugin for WorkspaceEventsPlugin {
                     .run_if(reap_workspaces)
                     .run_if(not(resource_exists::<Initializing>))
                     .run_if(not(resource_exists::<super::restore::SessionRestore>)),
+                reap_restored_leftovers
+                    .run_if(reap_workspaces)
+                    .run_if(resource_removed::<super::restore::SessionRestore>),
+                compact_virtual_indexes
+                    .after(renumber_virtual_indexes)
+                    .after(reap_empty_virtual_workspaces)
+                    .after(reap_emptied_virtual_workspaces)
+                    .after(reap_restored_leftovers)
+                    .run_if(renumber_workspaces)
+                    .run_if(not(resource_exists::<Initializing>))
+                    .run_if(not(resource_exists::<super::restore::SessionRestore>))
+                    .run_if(
+                        strips_need_compacting
+                            .or_eager(resource_exists_and_changed::<Config>)
+                            .or_eager(resource_removed::<Initializing>)
+                            .or_eager(resource_removed::<super::restore::SessionRestore>),
+                    ),
                 workspace_change_handler.run_if(on_message::<Event>),
                 workspace_created_handler.run_if(on_message::<Event>),
                 handle_virtual_window_moves,
@@ -275,6 +298,16 @@ pub(crate) struct SnapStripMarker {
 /// take more than one tick), short enough that an ordinary layout change
 /// shortly after a switch still animates normally.
 const SNAP_STRIP_GUARD_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// On a strip a snapping switch activated, for `show_active_workspace`.
+#[derive(Component)]
+pub(crate) struct SnapActivation;
+
+#[derive(Clone, Copy)]
+enum SwitchMotion {
+    Animate,
+    Instant { park_guard: bool },
+}
 
 pub(crate) fn spawn_snap_strip_guard(strip: Entity, commands: &mut Commands) {
     let timeout = Timeout::new(SNAP_STRIP_GUARD_TIMEOUT, None, commands);
@@ -808,6 +841,7 @@ fn is_batch_workspace_move(
 pub(crate) fn workspace_destroyed_handler(
     mut messages: MessageReader<Event>,
     mut workspaces: DestroyableStrips,
+    live_windows: Query<(), With<Window>>,
     displays: Query<&Display>,
     window_manager: Res<WindowManager>,
     mut focus_history: ResMut<FocusHistory>,
@@ -880,11 +914,13 @@ pub(crate) fn workspace_destroyed_handler(
                         .find_map(|(strip, _, _, _)| (strip.id() == workspace_id).then_some(strip));
                 }
 
-                debug!(
-                    "previously fullscreened window {entity} inserted at {}",
-                    index
-                );
-                if let Some(mut strip) = strip {
+                if let Some(mut strip) = strip
+                    && live_windows.contains(window)
+                {
+                    debug!(
+                        "previously fullscreened window {entity} inserted at {}",
+                        index
+                    );
                     strip.insert_at(index, window);
                     commands.reshuffle_around(window);
                 }
@@ -1362,13 +1398,30 @@ fn cleanup_selected_space_marker(
     }
 }
 
+#[derive(SystemParam)]
+struct StripDisplays<'w, 's> {
+    parents: Query<'w, 's, &'static ChildOf, With<LayoutStrip>>,
+    displays: Query<'w, 's, (Entity, &'static Display, Option<&'static DockPosition>)>,
+    active: Single<'w, 's, Entity, (With<ActiveDisplayMarker>, With<Display>)>,
+}
+
+impl StripDisplays<'_, '_> {
+    fn for_strip(&self, strip: Entity) -> Option<(Entity, &Display, Option<&DockPosition>)> {
+        self.parents
+            .get(strip)
+            .ok()
+            .and_then(|parent| self.displays.get(parent.parent()).ok())
+            .or_else(|| self.displays.get(*self.active).ok())
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn handle_virtual_window_moves(
     moved_windows: Populated<(Entity, &VirtualMoveMarker), With<Window>>,
     mut workspaces: MovableStrips,
     windows: Windows,
     mut scrollings: Query<&mut Scrolling>,
-    active_display: Single<(Entity, &Display, Option<&DockPosition>), With<ActiveDisplayMarker>>,
+    displays: StripDisplays,
     config: Res<Config>,
     mut commands: Commands,
 ) {
@@ -1379,8 +1432,12 @@ fn handle_virtual_window_moves(
         return;
     };
 
-    let (display_entity, active_display, dock) = *active_display;
-    let viewport = active_display.actual_display_bounds(dock, &config);
+    // A new row goes on its workspace's display, which isn't always the one
+    // with the focus.
+    let Some((display_entity, display, dock)) = displays.for_strip(source_entity) else {
+        return;
+    };
+    let viewport = display.actual_display_bounds(dock, &config);
     for (window_entity, move_marker) in &moved_windows {
         let group = workspaces
             .get(source_entity)
@@ -1542,7 +1599,7 @@ fn handle_virtual_window_moves(
                                 focus,
                                 origin,
                                 viewport,
-                                active_display.bounds(),
+                                display.bounds(),
                                 &windows,
                                 &config,
                             )
@@ -1798,6 +1855,15 @@ fn switch_virtual_workspace_bind(
                 .iter()
                 .position(|(_, strip, _)| strip.virtual_index == *target_virtual_index)
             else {
+                // Renumbered, only the next number is made; one past it does
+                // nothing, as ⌃N does for a Desktop there isn't.
+                let next = rows
+                    .last()
+                    .map_or(0, |(_, strip, _)| strip.virtual_index + 1);
+                if config.renumber_workspaces() && *target_virtual_index != next {
+                    debug!("no workspace {} to switch to", target_virtual_index + 1);
+                    return;
+                }
                 commands.spawn_layout_strip(
                     LayoutStrip::new(workspace_id, *target_virtual_index),
                     visible_origin,
@@ -1915,6 +1981,15 @@ fn move_virtual_workspace_bind(
             if *target_virtual_index == current_virtual_index {
                 return;
             }
+            // Renumbered, an existing workspace or the next one; one past it
+            // does nothing.
+            let next = rows
+                .last()
+                .map_or(0, |(_, strip, _)| strip.virtual_index + 1);
+            if config.renumber_workspaces() && *target_virtual_index > next {
+                debug!("no workspace {} to move to", target_virtual_index + 1);
+                return;
+            }
             (*target_virtual_index, *move_focus)
         }
         _ => return,
@@ -1972,7 +2047,7 @@ fn park_inactive_strips(
     windows: &Windows,
     workspaces: &mut RestorableStrips,
     displays: &Query<(&Display, Option<&DockPosition>)>,
-    config: &Config,
+    motion: SwitchMotion,
     commands: &mut Commands,
 ) {
     let current_focus = windows.focused();
@@ -2009,17 +2084,25 @@ fn park_inactive_strips(
                 .try_remove::<ManualStripOffset>();
         }
 
-        if config.virtual_workspace_animations() {
-            commands.reposition_entity(entity, bounds.max - PARKED_STRIP_SLIVER);
-        } else {
-            position.0 = bounds.max - PARKED_STRIP_SLIVER;
+        match motion {
+            SwitchMotion::Animate => {
+                commands.reposition_entity(entity, bounds.max - PARKED_STRIP_SLIVER);
+            }
+            SwitchMotion::Instant { park_guard } => {
+                position.0 = bounds.max - PARKED_STRIP_SLIVER;
+                if park_guard {
+                    // Its windows park at once too, rather than sliding down
+                    // under the workspace that was just shown.
+                    spawn_snap_strip_guard(entity, commands);
+                }
+            }
         }
     }
 }
 
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(crate) fn show_active_workspace(
-    activated: Single<Entity, Added<ActiveWorkspaceMarker>>,
+    activated: Single<(Entity, Has<SnapActivation>), Added<ActiveWorkspaceMarker>>,
     windows: Windows,
     mut workspaces: RestorableStrips,
     displays: Query<(&Display, Option<&DockPosition>)>,
@@ -2027,33 +2110,46 @@ pub(crate) fn show_active_workspace(
     config: Res<Config>,
     mut commands: Commands,
 ) {
+    let (activated, snap) = *activated;
+    if snap && let Ok(mut entity_commands) = commands.get_entity(activated) {
+        entity_commands.try_remove::<SnapActivation>();
+    }
+    // A snapping switch shows the workspace at once: its caller has shown
+    // the motion already.
+    let animate = config.virtual_workspace_animations() && !snap;
+    let motion = if animate {
+        SwitchMotion::Animate
+    } else {
+        SwitchMotion::Instant { park_guard: snap }
+    };
+
     let Some(workspace_id) = workspaces
         .iter()
-        .find_map(|(entity, _, strip, _, _, _)| (entity == *activated).then_some(strip.id()))
+        .find_map(|(entity, _, strip, _, _, _)| (entity == activated).then_some(strip.id()))
     else {
         return;
     };
 
     // Hide other strips on the current workspace.
     park_inactive_strips(
-        *activated,
+        activated,
         workspace_id,
         &windows,
         &mut workspaces,
         &displays,
-        &config,
+        motion,
         &mut commands,
     );
 
-    let Ok((_, mut position, strip, child, previous_position, _)) = workspaces.get_mut(*activated)
+    let Ok((_, mut position, strip, child, previous_position, _)) = workspaces.get_mut(activated)
     else {
         return;
     };
-    debug!("showing virtual workspace {} ({})", strip.id(), *activated);
+    debug!("showing virtual workspace {} ({activated})", strip.id());
 
     // If no previous strip position exists, then the workspace was not hidden.
     if let Some(PreviousStripPosition { origin, focus }) = previous_position {
-        if let Ok(mut entity_commands) = commands.get_entity(*activated) {
+        if let Ok(mut entity_commands) = commands.get_entity(activated) {
             entity_commands.try_remove::<PreviousStripPosition>();
         }
         for window_entity in strip.window_iter() {
@@ -2097,8 +2193,8 @@ pub(crate) fn show_active_workspace(
             })
             .unwrap_or(*origin);
 
-        if config.virtual_workspace_animations() {
-            commands.reposition_entity(*activated, origin);
+        if animate {
+            commands.reposition_entity(activated, origin);
         } else {
             position.0 = origin;
             // The strip's own offset is fixed instantly, but member windows
@@ -2106,7 +2202,7 @@ pub(crate) fn show_active_workspace(
             // on a following tick that the ordinary offscreen/parking
             // heuristic in `position_layout_windows` won't recognize as
             // restore-driven — see `SnapStripMarker`.
-            spawn_snap_strip_guard(*activated, &mut commands);
+            spawn_snap_strip_guard(activated, &mut commands);
         }
 
         if let Some(focus_entity) = focused {
@@ -2121,7 +2217,7 @@ pub(crate) fn show_active_workspace(
             // (and everything in it) visibly slides on top of the restore
             // this function just did instantly.
             if let Some(arriving) = arriving_focus {
-                commands.ensure_visible_snap(arriving, !config.virtual_workspace_animations());
+                commands.ensure_visible_snap(arriving, !animate);
             }
             commands.trigger(RaiseWindow {
                 entity: focus_entity,
@@ -2280,6 +2376,433 @@ fn reap_empty_virtual_workspaces(
             && let Ok(mut entity_commands) = commands.get_entity(entity)
         {
             entity_commands.try_despawn();
+        }
+    }
+}
+
+struct WorkspaceRow {
+    entity: Entity,
+    space: WorkspaceId,
+    number: u32,
+    display: Option<Entity>,
+    active: bool,
+    shown: bool,
+    fullscreen: bool,
+}
+
+fn collect_workspace_rows(world: &mut World) -> Vec<WorkspaceRow> {
+    world
+        .query::<(
+            Entity,
+            &LayoutStrip,
+            Option<&ChildOf>,
+            Has<ActiveWorkspaceMarker>,
+            Has<PreviousStripPosition>,
+        )>()
+        .iter(world)
+        .map(|(entity, strip, child, active, parked)| WorkspaceRow {
+            entity,
+            space: strip.id(),
+            number: strip.virtual_index,
+            display: child.map(ChildOf::parent),
+            active,
+            shown: !parked,
+            fullscreen: strip.is_fullscreen(),
+        })
+        .collect()
+}
+
+/// Applies all renumberings at once, since one workspace's new number may be
+/// another's old one.
+fn renumber_world_space(
+    world: &mut World,
+    rows: &[WorkspaceRow],
+    space: WorkspaceId,
+    changes: &[(u32, u32)],
+) {
+    let renumbered: Vec<(Entity, u32)> = changes
+        .iter()
+        .filter_map(|(old, new)| {
+            rows.iter()
+                .find(|row| row.space == space && row.number == *old)
+                .map(|row| (row.entity, *new))
+        })
+        .collect();
+    for (entity, number) in renumbered {
+        if let Some(mut strip) = world.get_mut::<LayoutStrip>(entity) {
+            strip.virtual_index = number;
+        }
+    }
+}
+
+fn pick_neighbour(
+    rows: &[WorkspaceRow],
+    space: WorkspaceId,
+    moved: Entity,
+    from: u32,
+) -> Option<Entity> {
+    let others = || {
+        rows.iter()
+            .filter(|row| row.space == space && row.entity != moved)
+    };
+    others()
+        .filter(|row| row.number < from)
+        .max_by_key(|row| row.number)
+        .or_else(|| {
+            others()
+                .filter(|row| row.number > from)
+                .min_by_key(|row| row.number)
+        })
+        .map(|row| row.entity)
+}
+
+/// Moves virtual workspace `from` of `space`, windows, stacks and widths and
+/// all, to number `to` of `to_space`, both counted from zero, renumbering as
+/// [`workspace_move`] says: `LayoutOp::MoveWorkspace`.
+///
+/// To another space, on another display, it arrives parked, as its display's
+/// other workspaces are, its windows sized to the new display's width. If it
+/// was the one shown on its old display, that display shows the workspace
+/// before it instead, else the one after, else a new empty one; and if it
+/// was the active one, so is that.
+pub(crate) fn move_workspace(
+    world: &mut World,
+    space: WorkspaceId,
+    from: u32,
+    to_space: WorkspaceId,
+    to: u32,
+) {
+    let rows = collect_workspace_rows(world);
+    let numbers = |space: WorkspaceId| -> Vec<u32> {
+        rows.iter()
+            .filter(|row| row.space == space)
+            .map(|row| row.number)
+            .collect()
+    };
+    let Some(moving) = rows
+        .iter()
+        .find(|row| row.space == space && row.number == from)
+    else {
+        debug!("not moving workspace {from} of space {space}: it's gone");
+        return;
+    };
+    if moving.fullscreen
+        || rows
+            .iter()
+            .any(|row| row.space == to_space && row.fullscreen)
+    {
+        debug!("not moving workspace {from} of space {space}: fullscreen strip");
+        return;
+    }
+    let (Some(from_display), Some(to_display)) = (
+        moving.display,
+        rows.iter()
+            .find(|row| row.space == to_space)
+            .and_then(|row| row.display),
+    ) else {
+        debug!("not moving workspace {from} of space {space}: no display for space {to_space}");
+        return;
+    };
+    if to_space != space {
+        if from_display == to_display {
+            debug!(
+                "not moving workspace {from} of space {space}: cannot change native Spaces on the same display"
+            );
+            return;
+        }
+        let shown = |display_entity: Entity, expected: WorkspaceId| {
+            let Some(display) = world.get::<Display>(display_entity) else {
+                return false;
+            };
+            world
+                .resource::<WindowManager>()
+                .active_display_space(display.id())
+                .is_ok_and(|active| active == expected)
+        };
+        if !shown(from_display, space) || !shown(to_display, to_space) {
+            debug!(
+                "not moving workspace {from} of space {space} to {to_space}: native Space is not shown"
+            );
+            return;
+        }
+    }
+    let target = (to_space != space).then(|| numbers(to_space));
+    let Some(plan) = workspace_move(&numbers(space), from, target.as_deref(), to) else {
+        debug!("not moving workspace {from} of space {space} to {to}: nowhere to go");
+        return;
+    };
+    debug!("moving workspace {from} of space {space} to {to} of space {to_space}: {plan:?}");
+
+    if target.is_none() {
+        renumber_world_space(world, &rows, space, &plan.source);
+        return;
+    }
+    renumber_world_space(world, &rows, to_space, &plan.target);
+
+    let (moved, was_active, was_shown) = (moving.entity, moving.active, moving.shown);
+    let windows = rehome_row(world, moved, to_space, to_display, plan.moved);
+    ColumnInTransit::spawn(windows, &mut world.commands());
+
+    let neighbour = was_shown
+        .then(|| pick_neighbour(&rows, space, moved, from))
+        .flatten();
+    if plan.refill_first {
+        let shown = was_shown && neighbour.is_none();
+        spawn_first_workspace(world, space, from_display, shown.then_some(was_active));
+    }
+    let Some(neighbour) = neighbour else {
+        return;
+    };
+    if was_active {
+        // Shown, and focused, by `show_active_workspace`.
+        world.entity_mut(neighbour).insert(ActiveWorkspaceMarker);
+    } else {
+        world
+            .entity_mut(neighbour)
+            .remove::<PreviousStripPosition>()
+            .insert(SelectedVirtualMarker);
+        crate::ecs::display::refresh_reparented_strip(world, neighbour);
+    }
+}
+
+/// Shows workspace `index` of space `space` on the display its workspaces
+/// are on, as `virtualnum` shows one of the active space's: made there if the
+/// space has none by that number, and left as it is if it's the one shown.
+/// Otherwise it becomes the active workspace. With `renumber_workspaces`, a
+/// number past the next does nothing.
+pub(crate) fn view_workspace(world: &mut World, space: WorkspaceId, index: u32, snap: bool) {
+    let rows: Vec<(Entity, u32, bool, Option<Entity>, bool)> = world
+        .query::<(
+            Entity,
+            &LayoutStrip,
+            Has<ActiveWorkspaceMarker>,
+            Has<SelectedVirtualMarker>,
+            Option<&ChildOf>,
+        )>()
+        .iter(world)
+        .filter(|(_, strip, _, _, _)| strip.id() == space)
+        .map(|(entity, strip, active, selected, parent)| {
+            (
+                entity,
+                strip.virtual_index,
+                active || selected,
+                parent.map(ChildOf::parent),
+                strip.is_fullscreen(),
+            )
+        })
+        .collect();
+    if rows.iter().any(|row| row.4) {
+        debug!("view: space {space} is fullscreen");
+        return;
+    }
+    let Some(display) = rows
+        .iter()
+        .find(|row| row.2)
+        .or(rows.first())
+        .and_then(|row| row.3)
+    else {
+        debug!("view: space {space} has no workspace on a display");
+        return;
+    };
+    let next = rows.iter().map(|row| row.1 + 1).max().unwrap_or(0);
+    if world.resource::<Config>().renumber_workspaces() && index > next {
+        debug!("view: space {space} has no workspace {}", index + 1);
+        return;
+    }
+    match rows.iter().find(|row| row.1 == index) {
+        Some(&(_, _, true, _, _)) => return,
+        Some(&(entity, ..)) => {
+            let mut row = world.entity_mut(entity);
+            row.insert(ActiveWorkspaceMarker);
+            if snap {
+                row.insert(SnapActivation);
+            }
+        }
+        None => {
+            let Some(origin) = world.get::<Display>(display).map(|d| {
+                d.actual_display_bounds(
+                    world.get::<DockPosition>(display),
+                    world.resource::<Config>(),
+                )
+                .min
+            }) else {
+                return;
+            };
+            let mut cmds = world.commands();
+            let mut spawned =
+                cmds.spawn_layout_strip(LayoutStrip::new(space, index), origin, display, true);
+            if snap {
+                spawned.insert(SnapActivation);
+            }
+        }
+    }
+    if world.resource::<Config>().workspace_popup_status() {
+        world
+            .commands()
+            .flash_message(format!("{}", index + 1), 1.0);
+    }
+    world.flush();
+}
+
+/// Re-parents workspace `row` to number `number` of `to_space`, on
+/// `to_display`: what a workspace's move to another display does to the
+/// workspace itself, whole.
+///
+/// It arrives parked, as its display's other workspaces are, its windows
+/// taking their share of the new display's width. Returns its windows, for a
+/// [`ColumnInTransit`] guard.
+pub(crate) fn rehome_row(
+    world: &mut World,
+    row: Entity,
+    to_space: WorkspaceId,
+    to_display: Entity,
+    number: u32,
+) -> Vec<Entity> {
+    let focused = world
+        .query_filtered::<Entity, With<FocusedMarker>>()
+        .iter(world)
+        .next();
+    let mut entity = world.entity_mut(row);
+    let crossing = entity
+        .get::<ChildOf>()
+        .is_none_or(|parent| parent.parent() != to_display);
+    entity.remove::<(
+        ActiveWorkspaceMarker,
+        SelectedVirtualMarker,
+        RepositionMarker,
+        Scrolling,
+        ManualStripOffset,
+    )>();
+    entity.insert(ChildOf(to_display));
+    let windows = entity
+        .get_mut::<LayoutStrip>()
+        .map(|mut strip| {
+            strip.set_id(to_space);
+            strip.virtual_index = number;
+            strip.all_windows()
+        })
+        .unwrap_or_default();
+    if !entity.contains::<PreviousStripPosition>() {
+        // Parked, to show from the new display's edge with the window it
+        // had focused: the refresh below sets the origin.
+        entity.insert(PreviousStripPosition {
+            origin: Origin::default(),
+            focus: focused.filter(|focused| windows.contains(focused)),
+        });
+    }
+    if crossing {
+        convert_widths(world, &windows, to_display, "workspace moved");
+    }
+    crate::ecs::display::refresh_reparented_strip(world, row);
+    // Parked, it isn't to scroll into view for its focused window.
+    for &window in &windows {
+        world.entity_mut(window).remove::<EnsureVisibleMarker>();
+    }
+    windows
+}
+
+/// Spawns an empty workspace 0 on `space` in place of one moved away: shown,
+/// and active if `shown` says so, else parked.
+fn spawn_first_workspace(
+    world: &mut World,
+    space: WorkspaceId,
+    display: Entity,
+    shown: Option<bool>,
+) {
+    let Some(bounds) = world.get::<Display>(display).map(Display::bounds) else {
+        return;
+    };
+    let origin = if shown.is_some() {
+        bounds.min
+    } else {
+        bounds.max - PARKED_STRIP_SLIVER
+    };
+    let mut first = world.spawn((
+        LayoutStrip::new(space, 0),
+        Position(origin),
+        ChildOf(display),
+    ));
+    match shown {
+        Some(true) => first.insert(ActiveWorkspaceMarker),
+        Some(false) => first.insert(SelectedVirtualMarker),
+        None => first.insert(PreviousStripPosition {
+            origin: bounds.min,
+            focus: None,
+        }),
+    };
+}
+
+/// What a session restore leaves behind, once it's over: the rows its windows
+/// were taken from, empty and not shown. A restore only makes rows that have
+/// windows, so these are all the empty ones a display doesn't show. A space
+/// keeps its last row.
+fn reap_restored_leftovers(
+    strips: Query<(
+        Entity,
+        &LayoutStrip,
+        Has<ActiveWorkspaceMarker>,
+        Has<SelectedVirtualMarker>,
+    )>,
+    mut commands: Commands,
+) {
+    let mut rows: HashMap<WorkspaceId, usize> = HashMap::new();
+    for (_, strip, _, _) in &strips {
+        *rows.entry(strip.id()).or_default() += 1;
+    }
+    for (entity, strip, active, selected) in &strips {
+        if strip.len() == 0
+            && !active
+            && !selected
+            && let Some(left) = rows.get_mut(&strip.id())
+            && *left > 1
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            *left -= 1;
+            info!(
+                "reaping virtual workspace {} of space {}, left empty by the restore",
+                strip.virtual_index + 1,
+                strip.id()
+            );
+            entity_commands.try_despawn();
+        }
+    }
+}
+
+fn strips_need_compacting(
+    changed: Query<(), Changed<LayoutStrip>>,
+    mut removed: RemovedComponents<LayoutStrip>,
+) -> bool {
+    let any_removed = removed.read().next().is_some();
+    !changed.is_empty() || any_removed
+}
+
+/// With `renumber_workspaces`, keeps each space's workspaces numbered 1, 2,
+/// 3… in order, as Desktops are: one reaped, or moved away, and those after it
+/// move down a number.
+fn compact_virtual_indexes(
+    mut strips: Query<(Entity, &mut LayoutStrip), Without<NativeFullscreenMarker>>,
+) {
+    let mut spaces: HashMap<WorkspaceId, Vec<(u32, Entity)>> = HashMap::new();
+    for (entity, strip) in &strips {
+        spaces
+            .entry(strip.id())
+            .or_default()
+            .push((strip.virtual_index, entity));
+    }
+    for (space, mut rows) in spaces {
+        rows.sort_unstable();
+        for (number, (old, entity)) in (0u32..).zip(rows) {
+            if old == number {
+                continue;
+            }
+            info!(
+                "workspace {} of space {space} is now {}",
+                old + 1,
+                number + 1
+            );
+            if let Ok((_, mut strip)) = strips.get_mut(entity) {
+                strip.virtual_index = number;
+            }
         }
     }
 }

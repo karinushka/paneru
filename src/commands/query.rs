@@ -1163,6 +1163,13 @@ mod tests {
             .world()
             .resource::<Messages<LayoutOpsProcessed>>()
             .get_cursor_current();
+        let processed =
+            |harness: &mut TestHarness,
+             cursor: &mut bevy::ecs::message::MessageCursor<LayoutOpsProcessed>| {
+                cursor
+                    .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
+                    .count()
+            };
 
         // 1. Focus-only layout batch emits only WindowFocused, not WindowsChanged/OnScreenChanged.
         harness
@@ -1170,9 +1177,7 @@ mod tests {
             .write_message(layout(vec![LayoutOp::Focus(1)]));
         harness.app.update();
         assert_eq!(
-            cursor
-                .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
-                .count(),
+            processed(&mut harness, &mut cursor),
             0,
             "focus-only layout batch must not write LayoutOpsProcessed"
         );
@@ -1205,17 +1210,13 @@ mod tests {
             }]));
         harness.app.update();
         assert_eq!(
-            cursor
-                .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
-                .count(),
+            processed(&mut harness, &mut cursor),
             0,
             "focused SetWidth defers to Operation::SetWidth on the next tick"
         );
         harness.app.update();
         assert_eq!(
-            cursor
-                .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
-                .count(),
+            processed(&mut harness, &mut cursor),
             1,
             "resize_window must emit LayoutOpsProcessed on the tick Operation::SetWidth runs"
         );
@@ -1228,14 +1229,14 @@ mod tests {
         );
 
         // 3. View-only layout batch switches workspaces without emitting WindowsChanged.
-        harness
-            .world()
-            .write_message(layout(vec![LayoutOp::View { workspace: 2 }]));
+        harness.world().write_message(layout(vec![LayoutOp::View {
+            workspace: 2,
+            snap: false,
+            space: None,
+        }]));
         harness.app.update();
         assert_eq!(
-            cursor
-                .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
-                .count(),
+            processed(&mut harness, &mut cursor),
             0,
             "view-only layout batch must not write LayoutOpsProcessed"
         );

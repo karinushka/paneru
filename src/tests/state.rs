@@ -1767,6 +1767,21 @@ fn reaping(on: bool) -> Config {
         .into()
 }
 
+/// Emptied workspaces reaped, and the numbers after them closed up.
+fn renumbering() -> Config {
+    use crate::config::MainOptions;
+
+    (
+        MainOptions {
+            reap_empty_workspaces: Some(true),
+            renumber_workspaces: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into()
+}
+
 /// Windows 1 and 2 sent to workspaces 2 and 3, staying on 1, then window 1
 /// brought back: workspace 2 is left empty, behind the active one's back.
 fn empty_the_second(harness: &mut crate::tests::harness::TestHarness) {
@@ -1827,6 +1842,27 @@ fn test_a_workspace_emptied_behind_the_active_one_is_reaped_and_the_numbers_keep
     harness.advance(std::time::Duration::from_millis(300));
     let state = extract_query_state(harness.world()).expect("query state extraction");
     assert_eq!(state.active.virtual_workspace_number, Some(3));
+}
+
+#[test]
+fn test_a_workspace_emptied_behind_the_active_one_is_reaped_and_the_numbers_close_up() {
+    use crate::tests::harness::TestHarness;
+
+    let mut harness = TestHarness::new()
+        .with_config(renumbering())
+        .with_windows(3);
+    empty_the_second(&mut harness);
+
+    assert_eq!(workspace_numbers(harness.world()), vec![1, 2]);
+
+    harness.app.world_mut().write_message(Event::Command {
+        command: crate::commands::Command::Window(crate::commands::Operation::Virtual(
+            crate::commands::Direction::South,
+        )),
+    });
+    harness.advance(std::time::Duration::from_millis(300));
+    let state = extract_query_state(harness.world()).expect("query state extraction");
+    assert_eq!(state.active.virtual_workspace_number, Some(2));
 }
 
 #[test]
@@ -1908,7 +1944,11 @@ fn test_a_workspace_made_empty_stays() {
     // Viewing a number past the last makes it, empty, and shows it; viewing
     // the first again leaves it to the existing reap, which takes it then.
     harness.app.world_mut().write_message(Event::Command {
-        command: Command::Layout(vec![LayoutOp::View { workspace: 2 }]),
+        command: Command::Layout(vec![LayoutOp::View {
+            workspace: 2,
+            snap: true,
+            space: None,
+        }]),
     });
     harness.advance(std::time::Duration::from_millis(300));
 
@@ -1943,6 +1983,74 @@ fn test_the_first_workspace_emptied_behind_the_active_one_is_reaped() {
     assert_eq!(workspace_numbers(harness.world()), vec![2]);
     let state = extract_query_state(harness.world()).expect("query state extraction");
     assert_eq!(state.active.virtual_workspace_number, Some(2));
+}
+
+#[test]
+fn test_the_first_workspace_emptied_is_reaped_and_the_rest_close_up() {
+    use crate::commands::Command;
+    use crate::tests::harness::TestHarness;
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new()
+        .with_config(renumbering())
+        .with_windows(2);
+    harness.advance(std::time::Duration::from_millis(100));
+    // Move window 1 to workspace 2 and follow it, leaving window 0 on hidden workspace 1.
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::MoveToWorkspace {
+            window: 1,
+            workspace: 2,
+            follow: true,
+        }]),
+    });
+    harness.advance(std::time::Duration::from_millis(300));
+    assert_eq!(workspace_numbers(harness.world()), vec![1, 2]);
+
+    // Closing the last window on hidden workspace 1 reaps it and closes workspace 2 up to 1.
+    harness.mock_state.os_close_window(0);
+    harness.advance(std::time::Duration::from_millis(300));
+
+    assert_eq!(workspace_numbers(harness.world()), vec![1]);
+    let state = extract_query_state(harness.world()).expect("query state extraction");
+    assert_eq!(state.active.virtual_workspace_number, Some(1));
+}
+
+#[test]
+fn test_only_the_next_workspace_number_is_made_when_renumbered() {
+    use crate::commands::{Command, Operation};
+    use crate::tests::harness::TestHarness;
+
+    let mut harness = TestHarness::new()
+        .with_config(renumbering())
+        .with_windows(1);
+    harness.advance(std::time::Duration::from_millis(100));
+    for index in [6, 2] {
+        harness.app.world_mut().write_message(Event::Command {
+            command: Command::Window(Operation::VirtualNumber(index)),
+        });
+        harness.advance(std::time::Duration::from_millis(300));
+        assert_eq!(workspace_numbers(harness.world()), vec![1]);
+    }
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Window(Operation::VirtualNumber(1)),
+    });
+    harness.advance(std::time::Duration::from_millis(300));
+    assert_eq!(workspace_numbers(harness.world()), vec![1, 2]);
+}
+
+#[test]
+fn test_turning_renumbering_on_closes_the_gaps_there_are() {
+    use crate::tests::harness::TestHarness;
+
+    let mut harness = TestHarness::new()
+        .with_config(reaping(true))
+        .with_windows(3);
+    empty_the_second(&mut harness);
+    assert_eq!(workspace_numbers(harness.world()), vec![1, 3]);
+
+    harness.world().insert_resource(renumbering());
+    harness.advance(std::time::Duration::from_millis(100));
+    assert_eq!(workspace_numbers(harness.world()), vec![1, 2]);
 }
 
 #[test]
@@ -2021,6 +2129,83 @@ fn test_virtual_move_north_and_first_follow_existing_rows_without_row_zero() {
     });
     harness.advance(std::time::Duration::from_millis(300));
     assert_eq!(workspace_numbers(harness.world()), vec![1, 2]);
+    let state = extract_query_state(harness.world()).expect("query state extraction");
+    assert_eq!(state.active.virtual_workspace_number, Some(1));
+}
+
+#[test]
+fn test_virtual_move_north_and_first_follow_renumbered_rows() {
+    use crate::commands::{Command, Direction, MoveFocus, Operation};
+    use crate::tests::harness::TestHarness;
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new()
+        .with_config(renumbering())
+        .with_windows(2);
+    harness.advance(std::time::Duration::from_millis(100));
+    // Move both windows to workspace 2 so workspace 1 is reaped and 2 closes up to 1.
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::MoveToWorkspace {
+            window: 0,
+            workspace: 2,
+            follow: false,
+        }]),
+    });
+    harness.advance(std::time::Duration::from_millis(200));
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::MoveToWorkspace {
+            window: 1,
+            workspace: 2,
+            follow: true,
+        }]),
+    });
+    harness.advance(std::time::Duration::from_millis(300));
+    assert_eq!(workspace_numbers(harness.world()), vec![1]);
+
+    // On a lone workspace 1, North and First are no-ops.
+    for dir in [Direction::North, Direction::First] {
+        harness.app.world_mut().write_message(Event::Command {
+            command: Command::Window(Operation::VirtualMove(dir, MoveFocus::Follow)),
+        });
+        harness.advance(std::time::Duration::from_millis(200));
+        assert_eq!(workspace_numbers(harness.world()), vec![1]);
+        let state = extract_query_state(harness.world()).expect("query state extraction");
+        assert_eq!(state.active.virtual_workspace_number, Some(1));
+    }
+
+    // Skipping past the next number does nothing.
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Window(Operation::VirtualMoveNumber(3, MoveFocus::Follow)),
+    });
+    harness.advance(std::time::Duration::from_millis(300));
+    assert_eq!(workspace_numbers(harness.world()), vec![1]);
+
+    // Creating workspace 2 (the next number) works, and North/First return to 1.
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+    });
+    harness.advance(std::time::Duration::from_millis(300));
+    assert_eq!(workspace_numbers(harness.world()), vec![1, 2]);
+
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Window(Operation::VirtualMove(Direction::North, MoveFocus::Follow)),
+    });
+    harness.advance(std::time::Duration::from_millis(300));
+    assert_eq!(workspace_numbers(harness.world()), vec![1]);
+    let state = extract_query_state(harness.world()).expect("query state extraction");
+    assert_eq!(state.active.virtual_workspace_number, Some(1));
+
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+    });
+    harness.advance(std::time::Duration::from_millis(300));
+    assert_eq!(workspace_numbers(harness.world()), vec![1, 2]);
+
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Window(Operation::VirtualMove(Direction::First, MoveFocus::Follow)),
+    });
+    harness.advance(std::time::Duration::from_millis(300));
+    assert_eq!(workspace_numbers(harness.world()), vec![1]);
     let state = extract_query_state(harness.world()).expect("query state extraction");
     assert_eq!(state.active.virtual_workspace_number, Some(1));
 }
@@ -2118,7 +2303,14 @@ fn test_apply_event_returns_ordered_outcomes_and_continues_past_refusals() {
         respond_to: tx_a,
     });
     harness.world().write_message(Event::Apply {
-        ops: vec![LayoutOp::View { workspace: 0 }, LayoutOp::Focus(w0)],
+        ops: vec![
+            LayoutOp::View {
+                workspace: 0,
+                snap: false,
+                space: None,
+            },
+            LayoutOp::Focus(w0),
+        ],
         respond_to: tx_b,
     });
     harness.app.update();
@@ -2554,4 +2746,1107 @@ fn layout_waiter_observes_motion_from_focused_set_width() {
     assert_eq!(answer_within(&mut harness, &settled, 2), None);
     harness.advance(Duration::from_secs(1));
     assert_eq!(settled.try_recv().ok(), Some(Response::LayoutWaitComplete));
+}
+
+/// A window floated wider than the display, as one sized on a wider monitor,
+/// is tiled again no wider than the display.
+#[cfg(feature = "lua")]
+#[test]
+fn test_a_window_tiled_again_is_no_wider_than_its_display() {
+    use crate::commands::Command;
+    use crate::tests::harness::TestHarness;
+    use crate::types::state::Frame;
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    for _ in 0..3 {
+        harness.app.update();
+    }
+    let before = extract_window_set(harness.world()).expect("window set extraction");
+    let window = before.focused().expect("something is focused");
+    let wide = TEST_DISPLAY_WIDTH * 3 / 2;
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Layout(vec![
+            LayoutOp::SetFloating {
+                window,
+                floating: true,
+            },
+            LayoutOp::SetFrame {
+                window,
+                frame: Frame {
+                    x: 0,
+                    y: 0,
+                    width: wide,
+                    height: 480,
+                },
+            },
+        ]),
+    });
+    harness.advance(std::time::Duration::from_secs(1));
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::SetFloating {
+            window,
+            floating: false,
+        }]),
+    });
+    harness.advance(std::time::Duration::from_secs(1));
+
+    let after = extract_window_set(harness.world()).expect("window set extraction");
+    let record = after.window(window).expect("the window survived");
+    assert!(!record.floating, "tiled again");
+    let width = record.frame.expect("a frame").width;
+    assert!(
+        width <= TEST_DISPLAY_WIDTH,
+        "{width} wide on a display {TEST_DISPLAY_WIDTH} wide"
+    );
+}
+
+/// Each display's workspaces, by number: whether shown, and their columns'
+/// windows.
+#[cfg(feature = "lua")]
+type Board = (u32, Vec<(u32, bool, Vec<Vec<WinID>>)>);
+#[cfg(feature = "lua")]
+type Boards = Vec<Board>;
+
+#[cfg(feature = "lua")]
+fn boards(harness: &mut crate::tests::harness::TestHarness) -> Boards {
+    use crate::ecs::workspace::PreviousStripPosition;
+
+    let shown: Vec<(u64, u32)> = harness
+        .world()
+        .query_filtered::<&LayoutStrip, Without<PreviousStripPosition>>()
+        .iter(harness.world())
+        .map(|strip| (strip.id(), strip.virtual_index + 1))
+        .collect();
+    extract_window_set(harness.world())
+        .expect("window set extraction")
+        .displays()
+        .iter()
+        .map(|display| {
+            let mut workspaces: Vec<_> = display
+                .workspaces
+                .iter()
+                .map(|workspace| {
+                    let columns = workspace
+                        .columns
+                        .iter()
+                        .map(|column| column.windows.iter().map(|window| window.id).collect())
+                        .collect();
+                    let number = workspace.number;
+                    let shown = shown.contains(&(workspace.native_id, number));
+                    (number, shown, columns)
+                })
+                .collect();
+            workspaces.sort_by_key(|workspace| workspace.0);
+            (display.id, workspaces)
+        })
+        .collect()
+}
+
+#[cfg(feature = "lua")]
+fn apply_layout(
+    harness: &mut crate::tests::harness::TestHarness,
+    ops: Vec<crate::types::windowset::LayoutOp>,
+) {
+    use crate::commands::Command;
+
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Layout(ops),
+    });
+    harness.advance(std::time::Duration::from_millis(500));
+}
+
+#[cfg(feature = "lua")]
+fn apply_answered(
+    harness: &mut crate::tests::harness::TestHarness,
+    ops: Vec<crate::types::windowset::LayoutOp>,
+) -> Vec<crate::types::wire::OpOutcome> {
+    use crate::types::wire::Response;
+
+    let (tx, rx) = async_channel::bounded(1);
+    harness.app.world_mut().write_message(Event::Apply {
+        ops,
+        respond_to: tx,
+    });
+    let Some(Response::Applied(outcomes)) = answer_within(harness, &rx, 60) else {
+        panic!("an apply is answered");
+    };
+    harness.advance(std::time::Duration::from_millis(500));
+    outcomes
+}
+
+/// Windows 0 and 1 on workspace 1, 2 on 2, 3 on 3, of the test display.
+#[cfg(feature = "lua")]
+fn three_workspaces(harness: &mut crate::tests::harness::TestHarness) {
+    use crate::types::windowset::LayoutOp;
+
+    // Past the start-up scan, which puts every window of the space back on
+    // the first workspace.
+    harness.advance(std::time::Duration::from_secs(1));
+    apply_layout(
+        harness,
+        vec![
+            LayoutOp::MoveToWorkspace {
+                window: 2,
+                workspace: 2,
+                follow: false,
+            },
+            LayoutOp::MoveToWorkspace {
+                window: 3,
+                workspace: 3,
+                follow: false,
+            },
+        ],
+    );
+}
+
+#[cfg(feature = "lua")]
+fn move_workspace(
+    harness: &mut crate::tests::harness::TestHarness,
+    (space, workspace): (u64, u32),
+    (to_space, to_workspace): (u64, u32),
+) {
+    apply_layout(
+        harness,
+        vec![crate::types::windowset::LayoutOp::MoveWorkspace {
+            space,
+            workspace,
+            to_space,
+            to_workspace,
+        }],
+    );
+}
+
+/// macOS moves a window to the space shown on the display it lands on.
+#[cfg(feature = "lua")]
+fn land_on(harness: &mut crate::tests::harness::TestHarness, windows: &[WinID], space: u64) {
+    for &window in windows {
+        harness
+            .mock_state
+            .update_window(window, |window| window.workspace_id = space);
+    }
+    harness.advance(std::time::Duration::from_secs(3));
+}
+
+/// The test config with windows animating at a real one's speed, so that a
+/// resize that never arrives shows: the default is instant.
+#[cfg(feature = "lua")]
+fn animated() -> Config {
+    (
+        crate::config::MainOptions {
+            animation_speed: Some(15.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into()
+}
+
+/// Asserts that `columns`' windows have stopped resizing, and each column is
+/// as tall as `display`'s viewport, a stack's windows between them.
+#[cfg(feature = "lua")]
+fn assert_columns_fill(
+    harness: &mut crate::tests::harness::TestHarness,
+    display: u32,
+    columns: &[&[WinID]],
+) {
+    use crate::ecs::{Bounds, DockPosition, ResizeMarker};
+
+    let world = harness.world();
+    let config = world.resource::<Config>().clone();
+    let height = world
+        .query::<(&Display, Option<&DockPosition>)>()
+        .iter(world)
+        .find(|(found, _)| found.id() == display)
+        .map(|(found, dock)| found.actual_display_bounds(dock, &config).height())
+        .expect("the display");
+    for column in columns {
+        let mut total = 0;
+        for &id in *column {
+            let entity = crate::tests::harness::find_window_entity(id, world);
+            assert!(
+                world.get::<ResizeMarker>(entity).is_none(),
+                "window {id} is still resizing"
+            );
+            total += world.get::<Bounds>(entity).expect("window bounds").0.y;
+        }
+        assert_eq!(total, height, "column {column:?} on display {display}");
+    }
+}
+
+#[cfg(feature = "lua")]
+fn frame_width(harness: &mut crate::tests::harness::TestHarness, id: WinID) -> i32 {
+    let world = harness.world();
+    let entity = crate::tests::harness::find_window_entity(id, world);
+    world
+        .get::<crate::manager::Window>(entity)
+        .expect("window")
+        .frame()
+        .width()
+}
+
+#[cfg(feature = "lua")]
+fn width_share(harness: &mut crate::tests::harness::TestHarness, id: WinID) -> f64 {
+    let world = harness.world();
+    let entity = crate::tests::harness::find_window_entity(id, world);
+    world
+        .get::<crate::ecs::WidthRatio>(entity)
+        .expect("share")
+        .0
+}
+
+/// The test display with three windows, and a second display `width` wide.
+#[cfg(feature = "lua")]
+fn two_displays(width: i32) -> crate::tests::harness::TestHarness {
+    use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_WORKSPACE_ID};
+
+    let mut harness = crate::tests::harness::TestHarness::new().with_windows(3);
+    harness.mock_state.add_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, width, 0),
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.advance(std::time::Duration::from_secs(1));
+    harness
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_layout_op_move_workspace_reorders_a_display() {
+    use crate::tests::harness::TestHarness;
+
+    let mut harness = TestHarness::new().with_windows(4);
+    three_workspaces(&mut harness);
+    assert_eq!(
+        boards(&mut harness),
+        vec![(
+            TEST_DISPLAY_ID,
+            vec![
+                (1, true, vec![vec![0], vec![1]]),
+                (2, false, vec![vec![2]]),
+                (3, false, vec![vec![3]]),
+            ]
+        )]
+    );
+
+    // Up: the last first, the others a place down, the shown one still shown.
+    move_workspace(&mut harness, (TEST_WORKSPACE_ID, 3), (TEST_WORKSPACE_ID, 1));
+    assert_eq!(
+        boards(&mut harness),
+        vec![(
+            TEST_DISPLAY_ID,
+            vec![
+                (1, false, vec![vec![3]]),
+                (2, true, vec![vec![0], vec![1]]),
+                (3, false, vec![vec![2]]),
+            ]
+        )]
+    );
+
+    // Down: the first last, the others a place up.
+    move_workspace(&mut harness, (TEST_WORKSPACE_ID, 1), (TEST_WORKSPACE_ID, 3));
+    assert_eq!(
+        boards(&mut harness),
+        vec![(
+            TEST_DISPLAY_ID,
+            vec![
+                (1, true, vec![vec![0], vec![1]]),
+                (2, false, vec![vec![2]]),
+                (3, false, vec![vec![3]]),
+            ]
+        )]
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_layout_op_move_workspace_to_another_display_keeps_its_layout() {
+    use crate::tests::harness::TestHarness;
+    use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(3);
+    harness.advance(std::time::Duration::from_secs(1));
+    apply_layout(
+        &mut harness,
+        vec![LayoutOp::Stack {
+            window: 1,
+            onto: 0,
+            tabs: false,
+        }],
+    );
+    let widths = |harness: &mut TestHarness, display: i32| -> Vec<f64> {
+        (0..3)
+            .map(|id| {
+                let entity = crate::tests::harness::find_window_entity(id, harness.world());
+                let width = harness
+                    .world()
+                    .get::<crate::ecs::Bounds>(entity)
+                    .expect("window bounds")
+                    .0
+                    .x;
+                f64::from(width) / f64::from(display)
+            })
+            .collect()
+    };
+    let before = widths(&mut harness, TEST_DISPLAY_WIDTH);
+
+    // The only one, shown, goes after the other display's: its display keeps
+    // an empty first one to show.
+    move_workspace(&mut harness, (TEST_WORKSPACE_ID, 1), (EXT_WORKSPACE_ID, 2));
+    let expected = vec![
+        (TEST_DISPLAY_ID, vec![(1, true, vec![])]),
+        (
+            EXT_DISPLAY_ID,
+            vec![(1, true, vec![]), (2, false, vec![vec![0, 1], vec![2]])],
+        ),
+    ];
+    let mut after = boards(&mut harness);
+    after.sort_by_key(|board| board.0);
+    assert_eq!(after, expected, "the stack arrives whole, parked");
+    for (old, new) in before.iter().zip(widths(&mut harness, EXT_DISPLAY_WIDTH)) {
+        assert!((old - new).abs() < 0.01, "width {old} became {new}");
+    }
+
+    land_on(&mut harness, &[0, 1, 2], EXT_WORKSPACE_ID);
+    let mut settled = boards(&mut harness);
+    settled.sort_by_key(|board| board.0);
+    assert_eq!(settled, expected, "and stays");
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_layout_op_move_workspace_to_another_display_takes_its_height() {
+    use crate::tests::harness::TestHarness;
+    use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new()
+        .with_config(animated())
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(3);
+    harness.advance(std::time::Duration::from_secs(1));
+    apply_layout(
+        &mut harness,
+        vec![LayoutOp::Stack {
+            window: 1,
+            onto: 0,
+            tabs: false,
+        }],
+    );
+    harness.advance(std::time::Duration::from_secs(1));
+    assert_columns_fill(&mut harness, TEST_DISPLAY_ID, &[&[0, 1], &[2]]);
+
+    // To a taller display and back, each settled within a second.
+    move_workspace(&mut harness, (TEST_WORKSPACE_ID, 1), (EXT_WORKSPACE_ID, 2));
+    harness.advance(std::time::Duration::from_millis(500));
+    assert_columns_fill(&mut harness, EXT_DISPLAY_ID, &[&[0, 1], &[2]]);
+
+    move_workspace(&mut harness, (EXT_WORKSPACE_ID, 2), (TEST_WORKSPACE_ID, 2));
+    harness.advance(std::time::Duration::from_millis(500));
+    assert_columns_fill(&mut harness, TEST_DISPLAY_ID, &[&[0, 1], &[2]]);
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_layout_op_move_workspace_drops_a_resize_under_way() {
+    use crate::ecs::{Bounds, ResizeMarker};
+    use crate::tests::harness::{TestHarness, find_window_entity};
+    use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
+
+    let mut harness = TestHarness::new()
+        .with_config(animated())
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(2);
+    harness.advance(std::time::Duration::from_secs(1));
+
+    // A widening the old display's height goes with, just begun.
+    let world = harness.world();
+    let entity = find_window_entity(1, world);
+    let size = world.get::<Bounds>(entity).expect("window bounds").0;
+    world
+        .entity_mut(entity)
+        .insert(ResizeMarker(size.with_x(size.x + 200)));
+    move_workspace(&mut harness, (TEST_WORKSPACE_ID, 1), (EXT_WORKSPACE_ID, 2));
+    harness.advance(std::time::Duration::from_millis(500));
+    assert_columns_fill(&mut harness, EXT_DISPLAY_ID, &[&[0], &[1]]);
+}
+
+#[cfg(feature = "lua")]
+fn move_the_shown_workspace_away(config: Config, left: [u32; 2]) {
+    use crate::tests::harness::TestHarness;
+    use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
+
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(4);
+    three_workspaces(&mut harness);
+
+    // The shown first one goes ahead of the other display's: its display
+    // shows the one after it.
+    move_workspace(&mut harness, (TEST_WORKSPACE_ID, 1), (EXT_WORKSPACE_ID, 1));
+    let mut after = boards(&mut harness);
+    after.sort_by_key(|board| board.0);
+    assert_eq!(
+        after,
+        vec![
+            (
+                TEST_DISPLAY_ID,
+                vec![
+                    (left[0], true, vec![vec![2]]),
+                    (left[1], false, vec![vec![3]]),
+                ]
+            ),
+            (
+                EXT_DISPLAY_ID,
+                vec![(1, false, vec![vec![0], vec![1]]), (2, true, vec![])]
+            ),
+        ]
+    );
+    let active = harness
+        .world()
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single(harness.world())
+        .map(|strip| (strip.id(), strip.virtual_index))
+        .expect("one active workspace");
+    assert_eq!(
+        active,
+        (TEST_WORKSPACE_ID, left[0] - 1),
+        "the neighbour is active"
+    );
+
+    land_on(&mut harness, &[0, 1], EXT_WORKSPACE_ID);
+    let mut settled = boards(&mut harness);
+    settled.sort_by_key(|board| board.0);
+    assert_eq!(settled, after, "nothing takes the windows back");
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_layout_op_move_workspace_shows_a_neighbour_in_its_place() {
+    move_the_shown_workspace_away(reaping(false), [2, 3]);
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_layout_op_move_workspace_closes_the_numbers_up_when_renumbered() {
+    move_the_shown_workspace_away(renumbering(), [1, 2]);
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_layout_op_move_workspace_skips_a_move_to_nowhere() {
+    use crate::tests::harness::TestHarness;
+
+    let mut harness = TestHarness::new().with_windows(4);
+    three_workspaces(&mut harness);
+    let before = boards(&mut harness);
+
+    // Onto itself, from a number not in use, and from 0.
+    move_workspace(&mut harness, (TEST_WORKSPACE_ID, 2), (TEST_WORKSPACE_ID, 2));
+    move_workspace(&mut harness, (TEST_WORKSPACE_ID, 7), (TEST_WORKSPACE_ID, 1));
+    move_workspace(&mut harness, (TEST_WORKSPACE_ID, 0), (TEST_WORKSPACE_ID, 1));
+    assert_eq!(boards(&mut harness), before);
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_layout_op_move_workspace_rejects_same_display_other_space() {
+    use crate::ecs::Position;
+    use crate::ecs::layout::LayoutStrip;
+    use crate::manager::Origin;
+    use crate::tests::harness::TestHarness;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(std::time::Duration::from_millis(100));
+    let other_space = 99;
+    {
+        let world = harness.world();
+        let display_entity = world
+            .query_filtered::<Entity, With<Display>>()
+            .single(world)
+            .expect("test display");
+        world.spawn((
+            LayoutStrip::new(other_space, 0),
+            Position(Origin::default()),
+            ChildOf(display_entity),
+        ));
+    }
+    let before = boards(&mut harness);
+
+    move_workspace(&mut harness, (TEST_WORKSPACE_ID, 1), (other_space, 1));
+    assert_eq!(boards(&mut harness), before);
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_width_a_resize_in_flight_does_not_undo_a_move_across() {
+    use crate::tests::{EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
+
+    let mut harness = two_displays(EXT_DISPLAY_WIDTH);
+    let share = width_share(&mut harness, 1);
+    let before = frame_width(&mut harness, 1);
+    {
+        let world = harness.world();
+        let entity = crate::tests::harness::find_window_entity(1, world);
+        let size = world.get::<crate::ecs::Bounds>(entity).expect("bounds").0;
+        world
+            .entity_mut(entity)
+            .insert(crate::ecs::ResizeMarker(size));
+    }
+    move_workspace(&mut harness, (TEST_WORKSPACE_ID, 1), (EXT_WORKSPACE_ID, 2));
+    harness.advance(std::time::Duration::from_secs(3));
+    let there = frame_width(&mut harness, 1);
+    assert_ne!(there, before);
+    assert!(
+        (f64::from(there) - share * f64::from(EXT_DISPLAY_WIDTH)).abs() <= 1.0,
+        "a share of {share} is {there} px on the monitor"
+    );
+    assert!((width_share(&mut harness, 1) - share).abs() < 1e-9);
+}
+
+/// Windows 0 and 1 on the test display. On the other, a first workspace left
+/// empty, shown, then 2 and 3 stacked on the second, and 4 on the third.
+#[cfg(feature = "lua")]
+fn monitor_with_workspaces() -> crate::tests::harness::TestHarness {
+    monitor_with_workspaces_and(animated())
+}
+
+#[cfg(feature = "lua")]
+fn monitor_with_workspaces_and(config: Config) -> crate::tests::harness::TestHarness {
+    use crate::tests::harness::TestHarness;
+    use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(5);
+    harness.advance(std::time::Duration::from_secs(1));
+    apply_layout(&mut harness, vec![view(Some(EXT_WORKSPACE_ID), 2)]);
+    apply_layout(
+        &mut harness,
+        vec![
+            LayoutOp::Place {
+                window: 2,
+                space: EXT_WORKSPACE_ID,
+                workspace: 2,
+                index: 0,
+            },
+            LayoutOp::Place {
+                window: 3,
+                space: EXT_WORKSPACE_ID,
+                workspace: 2,
+                index: 1,
+            },
+            LayoutOp::Stack {
+                window: 3,
+                onto: 2,
+                tabs: false,
+            },
+        ],
+    );
+    apply_layout(&mut harness, vec![view(Some(EXT_WORKSPACE_ID), 3)]);
+    apply_layout(
+        &mut harness,
+        vec![LayoutOp::Place {
+            window: 4,
+            space: EXT_WORKSPACE_ID,
+            workspace: 3,
+            index: 0,
+        }],
+    );
+    apply_layout(&mut harness, vec![view(Some(EXT_WORKSPACE_ID), 1)]);
+    land_on(&mut harness, &[2, 3, 4], EXT_WORKSPACE_ID);
+    harness.mock_state.set_active_display(TEST_DISPLAY_ID);
+    harness.mock_state.focus_window(0);
+    harness.world().write_message(Event::DisplayChanged);
+    harness.advance(std::time::Duration::from_secs(1));
+    let mut before = boards(&mut harness);
+    before.sort_by_key(|board| board.0);
+    assert_eq!(
+        before,
+        vec![
+            (TEST_DISPLAY_ID, vec![(1, true, vec![vec![0], vec![1]])]),
+            (
+                EXT_DISPLAY_ID,
+                vec![
+                    (1, true, vec![]),
+                    (2, false, vec![vec![2, 3]]),
+                    (3, false, vec![vec![4]]),
+                ]
+            ),
+        ],
+        "set up"
+    );
+    harness
+}
+
+#[cfg(feature = "lua")]
+fn monitor_boards() -> Board {
+    (
+        crate::tests::EXT_DISPLAY_ID,
+        vec![
+            (1, false, vec![]),
+            (2, false, vec![vec![2, 3]]),
+            (3, true, vec![vec![4]]),
+        ],
+    )
+}
+
+/// Focus crosses from the monitor to a window on the test display, and
+/// Paneru marks that window's workspace active before macOS says the active
+/// display changed: for that moment the active workspace and the active
+/// display are on different displays.
+#[cfg(feature = "lua")]
+fn focus_crossing_to_the_test_display(config: Config) -> crate::tests::harness::TestHarness {
+    use crate::tests::EXT_DISPLAY_ID;
+
+    let mut harness = monitor_with_workspaces_and(config);
+    harness.mock_state.set_active_display(EXT_DISPLAY_ID);
+    harness.mock_state.focus_window(4);
+    harness.world().write_message(Event::DisplayChanged);
+    harness.advance(std::time::Duration::from_secs(1));
+    harness.mock_state.focus_window(0);
+    harness.advance(std::time::Duration::from_millis(100));
+
+    let world = harness.world();
+    let active_display = world
+        .query_filtered::<&Display, With<ActiveDisplayMarker>>()
+        .single(world)
+        .map(Display::id)
+        .ok();
+    let active_row = world
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single(world)
+        .map(|strip| (strip.id(), strip.virtual_index))
+        .ok();
+    assert_eq!(
+        (active_display, active_row),
+        (Some(EXT_DISPLAY_ID), Some((TEST_WORKSPACE_ID, 0))),
+        "set up: the markers disagree"
+    );
+    harness
+}
+
+#[cfg(feature = "lua")]
+fn after_command(
+    harness: &mut crate::tests::harness::TestHarness,
+    operation: crate::commands::Operation,
+) -> Boards {
+    harness.world().write_message(Event::Command {
+        command: crate::commands::Command::Window(operation),
+    });
+    harness.advance(std::time::Duration::from_secs(1));
+    let mut after = boards(harness);
+    after.sort_by_key(|board| board.0);
+    after
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_a_workspace_made_by_number_goes_on_its_spaces_display() {
+    let mut harness = focus_crossing_to_the_test_display(animated());
+    assert_eq!(
+        after_command(&mut harness, crate::commands::Operation::VirtualNumber(1)),
+        vec![
+            (
+                TEST_DISPLAY_ID,
+                vec![(1, false, vec![vec![0], vec![1]]), (2, true, vec![])]
+            ),
+            monitor_boards(),
+        ]
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_a_workspace_made_by_moving_south_goes_on_its_spaces_display() {
+    use crate::commands::{Direction, Operation};
+
+    let config: Config = (
+        crate::config::MainOptions {
+            animation_speed: Some(15.0),
+            create_virtual_workspace_automatically: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = focus_crossing_to_the_test_display(config);
+    assert_eq!(
+        after_command(&mut harness, Operation::Virtual(Direction::South)),
+        vec![
+            (
+                TEST_DISPLAY_ID,
+                vec![(1, false, vec![vec![0], vec![1]]), (2, true, vec![])]
+            ),
+            monitor_boards(),
+        ]
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_a_workspace_added_goes_on_its_spaces_display() {
+    let mut harness = focus_crossing_to_the_test_display(animated());
+    assert_eq!(
+        after_command(&mut harness, crate::commands::Operation::VirtualAdd),
+        vec![
+            (
+                TEST_DISPLAY_ID,
+                vec![(1, false, vec![vec![0], vec![1]]), (2, true, vec![])]
+            ),
+            monitor_boards(),
+        ]
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_a_workspace_made_by_sending_a_window_goes_on_its_spaces_display() {
+    use crate::commands::{MoveFocus, Operation};
+
+    let mut harness = focus_crossing_to_the_test_display(animated());
+    assert_eq!(
+        after_command(
+            &mut harness,
+            Operation::VirtualMoveNumber(1, MoveFocus::Stay)
+        ),
+        vec![
+            (
+                TEST_DISPLAY_ID,
+                vec![(1, true, vec![vec![1]]), (2, false, vec![vec![0]])]
+            ),
+            monitor_boards(),
+        ]
+    );
+    assert_columns_fill(&mut harness, TEST_DISPLAY_ID, &[&[0]]);
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_a_new_space_starts_on_the_display_that_lists_it() {
+    let mut harness = focus_crossing_to_the_test_display(animated());
+    let space = TEST_WORKSPACE_ID + 100;
+    harness.mock_state.add_display(
+        TEST_DISPLAY_ID,
+        IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+        vec![TEST_WORKSPACE_ID, space],
+    );
+    harness
+        .world()
+        .write_message(Event::SpaceCreated { space_id: space });
+    harness.advance(std::time::Duration::from_millis(100));
+
+    let world = harness.world();
+    let displays: Vec<(Entity, u32)> = world
+        .query::<(Entity, &Display)>()
+        .iter(world)
+        .map(|(entity, display)| (entity, display.id()))
+        .collect();
+    let on = world
+        .query::<(&LayoutStrip, &ChildOf)>()
+        .iter(world)
+        .find(|(strip, _)| strip.id() == space)
+        .and_then(|(_, parent)| {
+            displays
+                .iter()
+                .find(|(entity, _)| *entity == parent.parent())
+                .map(|(_, id)| *id)
+        });
+    assert_eq!(on, Some(TEST_DISPLAY_ID));
+}
+
+#[cfg(feature = "lua")]
+fn focus_on_the_monitor() -> crate::tests::harness::TestHarness {
+    use crate::tests::{EXT_DISPLAY_ID, EXT_WORKSPACE_ID};
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = monitor_with_workspaces();
+    apply_layout(
+        &mut harness,
+        vec![LayoutOp::MoveToWorkspace {
+            window: 1,
+            workspace: 2,
+            follow: false,
+        }],
+    );
+    harness.mock_state.set_active_display(EXT_DISPLAY_ID);
+    harness.mock_state.focus_window(4);
+    harness.world().write_message(Event::DisplayChanged);
+    harness.advance(std::time::Duration::from_secs(1));
+
+    let mut before = boards(&mut harness);
+    before.sort_by_key(|board| board.0);
+    assert_eq!(
+        (before, active_row(&mut harness)),
+        (
+            vec![
+                (
+                    TEST_DISPLAY_ID,
+                    vec![(1, true, vec![vec![0]]), (2, false, vec![vec![1]])]
+                ),
+                monitor_boards(),
+            ],
+            Some((EXT_WORKSPACE_ID, 3))
+        ),
+        "set up"
+    );
+    harness
+}
+
+#[cfg(feature = "lua")]
+fn active_row(harness: &mut crate::tests::harness::TestHarness) -> Option<(u64, u32)> {
+    let world = harness.world();
+    world
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single(world)
+        .map(|strip| (strip.id(), strip.virtual_index + 1))
+        .ok()
+}
+
+#[cfg(feature = "lua")]
+fn view(space: Option<u64>, workspace: u32) -> crate::types::windowset::LayoutOp {
+    crate::types::windowset::LayoutOp::View {
+        workspace,
+        snap: false,
+        space,
+    }
+}
+
+/// macOS makes the test display the active one again, with no window focused
+/// on it yet: Paneru shows the workspace its space had shown.
+#[cfg(feature = "lua")]
+fn back_to_the_test_display(harness: &mut crate::tests::harness::TestHarness) -> Boards {
+    harness.mock_state.set_active_display(TEST_DISPLAY_ID);
+    harness.world().write_message(Event::DisplayChanged);
+    harness.advance(std::time::Duration::from_secs(1));
+    let mut after = boards(harness);
+    after.sort_by_key(|board| board.0);
+    after
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_a_workspace_a_window_stays_out_of_is_left_out_of_sight() {
+    use crate::commands::{MoveFocus, Operation};
+    use crate::tests::EXT_DISPLAY_ID;
+
+    let mut harness = monitor_with_workspaces();
+    harness.mock_state.focus_window(1);
+    harness.advance(std::time::Duration::from_millis(100));
+    after_command(
+        &mut harness,
+        Operation::VirtualMoveNumber(1, MoveFocus::Stay),
+    );
+    harness.mock_state.set_active_display(EXT_DISPLAY_ID);
+    harness.mock_state.focus_window(4);
+    harness.world().write_message(Event::DisplayChanged);
+    harness.advance(std::time::Duration::from_secs(1));
+    assert_eq!(
+        (
+            back_to_the_test_display(&mut harness),
+            active_row(&mut harness)
+        ),
+        (
+            vec![
+                (
+                    TEST_DISPLAY_ID,
+                    vec![(1, true, vec![vec![0]]), (2, false, vec![vec![1]])]
+                ),
+                monitor_boards(),
+            ],
+            Some((TEST_WORKSPACE_ID, 1))
+        )
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_view_of_another_space_switches_its_display_alone() {
+    use crate::types::wire::OpOutcome;
+
+    let mut harness = focus_on_the_monitor();
+    assert_eq!(
+        apply_answered(&mut harness, vec![view(Some(TEST_WORKSPACE_ID), 2)]),
+        vec![OpOutcome::Applied]
+    );
+    let mut after = boards(&mut harness);
+    after.sort_by_key(|board| board.0);
+    assert_eq!(
+        (after, active_row(&mut harness)),
+        (
+            vec![
+                (
+                    TEST_DISPLAY_ID,
+                    vec![(1, false, vec![vec![0]]), (2, true, vec![vec![1]])]
+                ),
+                monitor_boards(),
+            ],
+            Some((TEST_WORKSPACE_ID, 2))
+        )
+    );
+    assert_columns_fill(&mut harness, TEST_DISPLAY_ID, &[&[1]]);
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_view_of_the_active_space_is_view_without_one() {
+    use crate::tests::{EXT_DISPLAY_ID, EXT_WORKSPACE_ID};
+
+    let viewed = |space| {
+        let mut harness = focus_on_the_monitor();
+        apply_answered(&mut harness, vec![view(space, 2)]);
+        let mut after = boards(&mut harness);
+        after.sort_by_key(|board| board.0);
+        (after, active_row(&mut harness))
+    };
+    let expected = (
+        vec![
+            (
+                TEST_DISPLAY_ID,
+                vec![(1, true, vec![vec![0]]), (2, false, vec![vec![1]])],
+            ),
+            (
+                EXT_DISPLAY_ID,
+                vec![
+                    (1, false, vec![]),
+                    (2, true, vec![vec![2, 3]]),
+                    (3, false, vec![vec![4]]),
+                ],
+            ),
+        ],
+        Some((EXT_WORKSPACE_ID, 2)),
+    );
+    assert_eq!(viewed(None), expected, "without a space");
+    assert_eq!(
+        viewed(Some(EXT_WORKSPACE_ID)),
+        expected,
+        "with the active one"
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_view_of_a_missing_number_makes_it_on_its_spaces_display() {
+    let mut harness = focus_on_the_monitor();
+    apply_answered(&mut harness, vec![view(Some(TEST_WORKSPACE_ID), 3)]);
+    let mut after = boards(&mut harness);
+    after.sort_by_key(|board| board.0);
+    assert_eq!(
+        (after, active_row(&mut harness)),
+        (
+            vec![
+                (
+                    TEST_DISPLAY_ID,
+                    vec![
+                        (1, false, vec![vec![0]]),
+                        (2, false, vec![vec![1]]),
+                        (3, true, vec![])
+                    ]
+                ),
+                monitor_boards(),
+            ],
+            Some((TEST_WORKSPACE_ID, 3))
+        )
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_view_of_a_workspace_already_shown_leaves_everything() {
+    use crate::tests::EXT_WORKSPACE_ID;
+
+    let mut harness = focus_on_the_monitor();
+    assert_eq!(
+        apply_answered(&mut harness, vec![view(Some(TEST_WORKSPACE_ID), 1)]),
+        vec![crate::types::wire::OpOutcome::Applied]
+    );
+    let mut after = boards(&mut harness);
+    after.sort_by_key(|board| board.0);
+    assert_eq!(
+        (after, active_row(&mut harness)),
+        (
+            vec![
+                (
+                    TEST_DISPLAY_ID,
+                    vec![(1, true, vec![vec![0]]), (2, false, vec![vec![1]])]
+                ),
+                monitor_boards(),
+            ],
+            Some((EXT_WORKSPACE_ID, 3))
+        )
+    );
+}
+
+/// With the test display focused, the monitor's `shown` row must be the one
+/// it actually shows (its third workspace), not its lowest-numbered one: the
+/// bug this guards against picked the latter because every parked row's
+/// windows kept a sliver of overlap and answered the old geometry guess
+/// `true` too.
+#[cfg(feature = "lua")]
+#[test]
+fn test_query_state_shown_follows_the_display_not_the_lowest_number() {
+    use crate::tests::EXT_WORKSPACE_ID;
+
+    let mut harness = focus_on_the_monitor();
+    let state = extract_query_state(harness.world()).expect("query state extraction");
+
+    let row = |space, number| {
+        state
+            .virtual_workspaces
+            .iter()
+            .find(|workspace| workspace.native_workspace_id == space && workspace.number == number)
+            .unwrap_or_else(|| panic!("workspace {space}/{number} missing from query state"))
+    };
+
+    assert!(!row(EXT_WORKSPACE_ID, 1).shown, "parked, not shown");
+    assert!(!row(EXT_WORKSPACE_ID, 2).shown, "parked, not shown");
+    assert!(row(EXT_WORKSPACE_ID, 3).shown, "the monitor's own view");
+    assert!(
+        row(EXT_WORKSPACE_ID, 3).active,
+        "and the OS-focused display"
+    );
+
+    // The test display has no OS focus, so its workspace can't be `active`,
+    // but it is still the one showing there, and `shown` must say so.
+    assert!(row(TEST_WORKSPACE_ID, 1).shown);
+    assert!(!row(TEST_WORKSPACE_ID, 1).active);
+    assert!(!row(TEST_WORKSPACE_ID, 2).shown);
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_view_of_an_unknown_space_is_refused() {
+    use crate::types::wire::OpOutcome;
+
+    let mut harness = focus_on_the_monitor();
+    assert_eq!(
+        apply_answered(&mut harness, vec![view(Some(999), 1)]),
+        vec![OpOutcome::Refused("no such space 999".to_string())]
+    );
 }

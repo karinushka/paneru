@@ -19,7 +19,7 @@ use objc2_core_graphics::CGDirectDisplayID;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::Duration;
-use tracing::{Level, debug, error, instrument, warn};
+use tracing::{Level, debug, error, info, instrument, warn};
 
 use crate::config::Config;
 use crate::ecs::layout::{LayoutStrip, PARKED_STRIP_SLIVER};
@@ -514,6 +514,7 @@ fn migrate_moved_windows_across_displays_inner(
         .collect();
 
     let mut affected_source_spaces = HashSet::new();
+    let mut listed = None;
     for (display_entity, target_space_id) in targets {
         migrate_moved_windows_to_space(
             world,
@@ -521,6 +522,7 @@ fn migrate_moved_windows_across_displays_inner(
             target_space_id,
             &mut affected_source_spaces,
             reset_origins,
+            &mut listed,
         );
     }
 
@@ -536,16 +538,27 @@ pub(crate) fn migrate_moved_windows_for_space(
 ) {
     let mut affected_source_spaces = HashSet::new();
     let mut reset_origins = EntityHashSet::default();
+    let mut listed = None;
     migrate_moved_windows_to_space(
         world,
         display_entity,
         target_space_id,
         &mut affected_source_spaces,
         &mut reset_origins,
+        &mut listed,
     );
     for source_space_id in affected_source_spaces {
         compact_workspace_strips(world, source_space_id);
     }
+}
+
+fn listed_spaces(world: &World) -> HashSet<WorkspaceId> {
+    world
+        .resource::<WindowManager>()
+        .present_displays()
+        .into_iter()
+        .flat_map(|(_, spaces)| spaces)
+        .collect()
 }
 
 fn migrate_moved_windows_to_space(
@@ -554,6 +567,7 @@ fn migrate_moved_windows_to_space(
     target_space_id: WorkspaceId,
     affected_source_spaces: &mut HashSet<WorkspaceId>,
     reset_origins: &mut EntityHashSet,
+    listed: &mut Option<HashSet<WorkspaceId>>,
 ) {
     let Some((display_bounds, viewport)) = display_bounds_and_viewport(world, display_entity)
     else {
@@ -599,6 +613,9 @@ fn migrate_moved_windows_to_space(
         return;
     }
 
+    // The workspaces of a space no display lists, gone with its display, are
+    // moved whole by `find_orphaned_workspaces`, not window by window here.
+    let listed = listed.get_or_insert_with(|| listed_spaces(world));
     let mut source_strips = world.query::<(
         Entity,
         &LayoutStrip,
@@ -611,7 +628,8 @@ fn migrate_moved_windows_to_space(
     let mut source_groups: Vec<(Entity, WorkspaceId, u32, EntityHashSet)> = source_strips
         .iter(world)
         .filter_map(|(src_entity, src_strip, fullscreen, attached)| {
-            if fullscreen || src_strip.id() == target_space_id {
+            if fullscreen || src_strip.id() == target_space_id || !listed.contains(&src_strip.id())
+            {
                 return None;
             }
             let matching: EntityHashSet = src_strip
@@ -1063,25 +1081,23 @@ fn add_display(
     );
 }
 
-/// After the orphan timeout, the windows of the strip float.
-pub(crate) fn orphan_strip(
-    strip: &LayoutStrip,
-    entity: Entity,
-    display_entity: Entity,
-    commands: &mut Commands,
-) {
+/// Detaches workspace `entity` from `display_entity`, gone or no longer
+/// showing its space, until `find_orphaned_workspaces` finds it a home. Its
+/// `Timeout` only says how long it has waited: an orphan is never despawned
+/// with its windows.
+pub(crate) fn orphan_strip(entity: Entity, display_entity: Entity, commands: &mut Commands) {
     // Queue this before detaching ChildOf or despawning the source Display.
     commands.queue(move |world: &mut World| {
         remember_strip_widths(world, entity);
     });
-    let timeout = Timeout::new(
-        Duration::from_secs(ORPHANED_SPACES_TIMEOUT_SEC),
-        Some(format!(
-            "Orphaned strip {} ({strip}) could not be re-inserted after {ORPHANED_SPACES_TIMEOUT_SEC}s.",
-            strip.id()
-        )),
-        commands,
-    );
+    let timeout = Timeout {
+        timer: Timer::new(
+            Duration::from_secs(ORPHANED_SPACES_TIMEOUT_SEC),
+            TimerMode::Once,
+        ),
+        system_id: None,
+        on_expire: Some(|_| {}),
+    };
     if let Ok(mut commands) = commands.get_entity(entity) {
         commands.try_insert(timeout);
     }
@@ -1112,11 +1128,11 @@ fn remove_display(
         .filter(|(_, _, child)| child.is_some_and(|child| child.parent() == display_entity))
     {
         let display_id = display.id();
-        debug!(
+        info!(
             "orphaning strip {} after removal of display {display_id}.",
             strip.id(),
         );
-        orphan_strip(strip, entity, display_entity, commands);
+        orphan_strip(entity, display_entity, commands);
     }
 
     if let Ok(mut commands) = commands.get_entity(display_entity) {
@@ -1169,14 +1185,21 @@ fn reparent_existing_workspaces(
             if strip.id() == id {
                 found = true;
                 if child.is_none_or(|child| child.parent() != display_entity) {
-                    if child.is_some() {
-                        commands.queue(move |world: &mut World| {
-                            remember_strip_widths(world, entity);
-                        });
-                    }
                     // Re-parent this workspace
                     if let Ok(mut cmd) = commands.get_entity(entity) {
-                        debug!("reparenting workspace {id} to display {display_entity}");
+                        info!(
+                            "workspace {} of space {id} moves from display {:?} to {display_entity}",
+                            strip.virtual_index + 1,
+                            child.map(ChildOf::parent),
+                        );
+                        // Its windows take their share of this display's width.
+                        cmd.commands().queue(move |world: &mut World| {
+                            crate::ecs::workspace::rescale_reparented(
+                                world,
+                                entity,
+                                display_entity,
+                            );
+                        });
                         cmd.try_remove::<Timeout>()
                             .try_remove::<ChildOf>()
                             .try_insert(ChildOf(display_entity));

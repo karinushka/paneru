@@ -1053,11 +1053,18 @@ pub(super) fn window_minimized_trigger(
     }
 }
 
+#[derive(Clone, Copy)]
+enum RetileWidth {
+    Measure,
+    KeepShare,
+    KeepColumn,
+}
+
 fn apply_retile_defaults(
     entity: Entity,
     display_bounds: IRect,
     properties: &WindowProperties,
-    keep_width_share: bool,
+    width_mode: RetileWidth,
     ctx: &mut WindowCtx,
 ) {
     // A window that opened floating never got the padding that
@@ -1072,6 +1079,10 @@ fn apply_retile_defaults(
         });
     }
 
+    if matches!(width_mode, RetileWidth::KeepColumn) {
+        return;
+    }
+
     // Re-managing an existing window (e.g. after un-floating it) retains
     // its width under the dynamic rule. Fixed rules keep their old behavior.
     // `display_bounds` is the display's viewport, padding already out.
@@ -1081,7 +1092,7 @@ fn apply_retile_defaults(
         let height = display_bounds.height();
         ctx.commands.resize_entity(entity, Size::new(width, height));
         ctx.commands.set_width_share(entity, width_ratio);
-    } else if !keep_width_share
+    } else if matches!(width_mode, RetileWidth::Measure)
         && let Some(frame) = ctx.windows.moving_frame(entity)
         && display_bounds.width() > 0
     {
@@ -1095,23 +1106,71 @@ fn apply_retile_defaults(
     }
 }
 
+type ManagedStrips<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut LayoutStrip,
+        &'static mut Position,
+        Option<&'static ChildOf>,
+        Has<ActiveWorkspaceMarker>,
+    ),
+    Without<Window>,
+>;
+
+fn insert_unplaced_window(
+    entity: Entity,
+    previous: Option<PreviousManagedStrip>,
+    insert_at: Option<usize>,
+    workspaces: &mut ManagedStrips,
+    windows: &Windows,
+) -> Option<(Entity, bool)> {
+    for (_, mut strip, _, _, _) in workspaces.iter_mut() {
+        if strip.contains(entity) {
+            strip.remove(entity);
+        }
+    }
+    if let Some(previous) = previous {
+        for (strip_entity, mut strip, _, _, active) in workspaces.iter_mut() {
+            if previous.came_from(&strip) {
+                strip.insert_at(insert_at.unwrap_or(previous.index), entity);
+                return Some((strip_entity, active));
+            }
+        }
+    }
+    let (strip_entity, mut active_strip, _, _, _) =
+        workspaces.iter_mut().find(|(_, _, _, _, active)| *active)?;
+    let insertion = insert_at.unwrap_or_else(|| {
+        // Insert at the column the floating window visually overlaps so the
+        // strip doesn't have to scroll to the end to expose the new column.
+        windows
+            .frame(entity)
+            .and_then(|frame| {
+                let center_x = frame.center().x;
+                active_strip.all_columns().into_iter().position(|top| {
+                    windows
+                        .frame(top)
+                        .is_some_and(|col| col.center().x > center_x)
+                })
+            })
+            .unwrap_or(active_strip.len())
+    });
+    active_strip.insert_at(insertion, entity);
+    Some((strip_entity, true))
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn window_managed_trigger(
     trigger: On<Remove<Unmanaged>>,
     window_component: ComponentIdFor<Window>,
     active_display: Single<(&Display, Option<&DockPosition>), With<ActiveDisplayMarker>>,
+    displays: Query<(&Display, Option<&DockPosition>)>,
     apps: Query<(Entity, &Application)>,
-    mut workspaces: Query<
-        (
-            Entity,
-            &mut LayoutStrip,
-            &mut Position,
-            Has<ActiveWorkspaceMarker>,
-        ),
-        Without<Window>,
-    >,
+    mut workspaces: ManagedStrips,
     previous_strips: Query<&PreviousManagedStrip>,
+    placed_in_strip: Query<&crate::ecs::layout_ops::PlacedInStrip>,
     initializing: Option<Res<Initializing>>,
     mut ctx: WindowCtx,
 ) {
@@ -1132,7 +1191,22 @@ pub(super) fn window_managed_trigger(
     let entity = trigger.event().entity;
 
     debug!("Entity {entity} is managed again.");
-    let (display, dock) = *active_display;
+    let placed = placed_in_strip.get(entity).ok().and_then(|placed| {
+        workspaces
+            .iter()
+            .find_map(|(strip_entity, strip, _, parent, active)| {
+                strip.contains(entity).then_some((
+                    strip_entity,
+                    parent.map(ChildOf::parent),
+                    active,
+                    placed.keep_width_share,
+                ))
+            })
+    });
+    let (display, dock) = placed
+        .and_then(|(_, parent, _, _)| parent)
+        .and_then(|parent| displays.get(parent).ok())
+        .unwrap_or(*active_display);
     let display_bounds = display.actual_display_bounds(dock, &ctx.config);
     let previous = previous_strips
         .get(entity)
@@ -1142,7 +1216,7 @@ pub(super) fn window_managed_trigger(
             previous.rejoin == Rejoin::AnyRow
                 || workspaces
                     .iter()
-                    .any(|(_, strip, _, active)| active && previous.came_from(strip))
+                    .any(|(_, strip, _, _, active)| active && previous.came_from(strip))
         });
     let mut insert_at = previous.map(|previous| previous.index);
 
@@ -1153,9 +1227,14 @@ pub(super) fn window_managed_trigger(
             .and_then(|parent| apps.get(parent).ok())
     {
         let properties = WindowProperties::new(app, window, &ctx.config);
-
-        let keep_share = previous.is_some_and(|p| p.rejoin == Rejoin::AnyRow);
-        apply_retile_defaults(entity, display_bounds, &properties, keep_share, &mut ctx);
+        let width_mode = if placed.is_some_and(|(_, _, _, keep)| keep) {
+            RetileWidth::KeepColumn
+        } else if previous.is_some_and(|p| p.rejoin == Rejoin::AnyRow) {
+            RetileWidth::KeepShare
+        } else {
+            RetileWidth::Measure
+        };
+        apply_retile_defaults(entity, display_bounds, &properties, width_mode, &mut ctx);
 
         // A visible slot from a manual float takes precedence over the rule.
         if previous.is_none_or(|previous| previous.rejoin == Rejoin::AnyRow) {
@@ -1163,53 +1242,18 @@ pub(super) fn window_managed_trigger(
         }
     }
 
-    for (_, mut strip, _, _) in &mut workspaces {
-        if strip.contains(entity) {
-            strip.remove(entity);
-        }
-    }
-
-    // The strip the window ended up in, and whether that strip is the one
-    // currently on screen.
-    let mut landed_in = None;
-    if let Some(previous) = previous {
-        for (strip_entity, mut strip, _, active) in &mut workspaces {
-            if previous.came_from(&strip) {
-                strip.insert_at(insert_at.unwrap_or(previous.index), entity);
-                landed_in = Some((strip_entity, active));
-                break;
-            }
-        }
-    }
-
-    if landed_in.is_none()
-        && let Some((strip_entity, mut active_strip, _, _)) =
-            workspaces.iter_mut().find(|(_, _, _, active)| *active)
-    {
-        landed_in = Some((strip_entity, true));
-        if let Some(index) = insert_at {
-            active_strip.insert_at(index, entity);
-        } else {
-            // Insert at the column the floating window visually overlaps so the
-            // strip doesn't have to scroll to the end to expose the new column.
-            let insertion = ctx.windows.frame(entity).and_then(|frame| {
-                let center_x = frame.center().x;
-                active_strip.all_columns().into_iter().position(|top| {
-                    ctx.windows
-                        .frame(top)
-                        .is_some_and(|col| col.center().x > center_x)
-                })
-            });
-            let insertion = insertion.unwrap_or(active_strip.len());
-            active_strip.insert_at(insertion, entity);
-        }
-    }
+    let landed_in = placed
+        .map(|(strip_entity, _, active, _)| (strip_entity, active))
+        .or_else(|| {
+            insert_unplaced_window(entity, previous, insert_at, &mut workspaces, &ctx.windows)
+        });
 
     if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
         entity_commands
             .try_remove::<PreviousManagedStrip>()
             .try_remove::<FloatsWhenRestored>()
-            .try_remove::<ReparkSuppressed>();
+            .try_remove::<ReparkSuppressed>()
+            .try_remove::<crate::ecs::layout_ops::PlacedInStrip>();
     }
 
     if let Some((strip_entity, false)) = landed_in {
@@ -1218,7 +1262,7 @@ pub(super) fn window_managed_trigger(
         // Marking the strip's position changed forces the layout to re-derive
         // this window's frame from the strip's off-screen origin, instead of
         // painting it over the active row while it still belongs to the hidden one.
-        if let Ok((_, _, mut position, _)) = workspaces.get_mut(strip_entity) {
+        if let Ok((_, _, mut position, _, _)) = workspaces.get_mut(strip_entity) {
             position.set_changed();
         }
         return;

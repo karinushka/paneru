@@ -20,6 +20,7 @@ use crate::tests::{
     TEST_DISPLAY_ID, TEST_DISPLAY_WIDTH, TEST_MENUBAR_HEIGHT, TEST_PROCESS_ID, TEST_WINDOW_HEIGHT,
     TEST_WINDOW_WIDTH, TEST_WORKSPACE_ID, TestHarness, find_window_entity,
 };
+use crate::types::windowset::LayoutOp;
 
 #[test]
 fn test_startup_restore_rebuilds_virtual_workspace_layout() {
@@ -1673,6 +1674,129 @@ fn test_new_window_during_grace_does_not_clobber_user_workspace_switch() {
             );
         })
         .run(commands);
+}
+
+fn assert_active_and_selected_row(
+    world: &mut World,
+    expected_index: u32,
+    parked: &[(Entity, u32)],
+) {
+    let mut query = world.query::<(
+        &LayoutStrip,
+        Has<crate::ecs::ActiveWorkspaceMarker>,
+        Has<crate::ecs::SelectedVirtualMarker>,
+        Option<&PreviousStripPosition>,
+    )>();
+    let rows = query
+        .iter(world)
+        .filter(|(strip, _, _, _)| strip.id() == TEST_WORKSPACE_ID)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, active, _, _)| *active)
+            .map(|(strip, _, _, _)| strip.virtual_index)
+            .collect::<Vec<_>>(),
+        vec![expected_index]
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, _, selected, _)| *selected)
+            .map(|(strip, _, _, _)| strip.virtual_index)
+            .collect::<Vec<_>>(),
+        vec![expected_index]
+    );
+    for &(window, index) in parked {
+        assert_eq!(
+            rows.iter()
+                .flat_map(|(strip, _, _, _)| strip.all_windows())
+                .filter(|entity| *entity == window)
+                .count(),
+            1
+        );
+        assert!(rows.iter().any(|(strip, active, selected, previous)| {
+            strip.virtual_index == index
+                && !*active
+                && !*selected
+                && previous.is_some()
+                && strip.contains(window)
+        }));
+    }
+}
+
+#[test]
+fn test_late_window_during_grace_keeps_client_view_and_restored_windows() {
+    for has_restored_window in [false, true] {
+        let mut strips = vec![SavedStrip {
+            virtual_index: 2,
+            columns: vec![SavedColumn::Single(saved_window(99))],
+        }];
+        if has_restored_window {
+            strips.push(SavedStrip {
+                virtual_index: 0,
+                columns: vec![SavedColumn::Single(saved_window(0))],
+            });
+        }
+        let mut state = state_with_strips(strips);
+        if !has_restored_window {
+            state.workspaces[0].active_virtual_index = Some(2);
+        }
+        let mut harness = if has_restored_window {
+            TestHarness::new().with_windows(1)
+        } else {
+            TestHarness::new()
+        };
+        harness.world().insert_resource(state);
+        let commands = vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::Layout(vec![LayoutOp::View {
+                    workspace: 2,
+                    snap: true,
+                    space: None,
+                }]),
+            },
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ];
+
+        harness
+            .on_iteration(0, move |world, _state| {
+                assert!(world.contains_resource::<crate::ecs::restore::SessionRestore>());
+                if has_restored_window {
+                    let win0 = find_window_entity(0, world);
+                    let mut query = world.query::<&LayoutStrip>();
+                    assert!(query.iter(world).any(|strip| {
+                        strip.id() == TEST_WORKSPACE_ID
+                            && strip.virtual_index == 0
+                            && strip.contains(win0)
+                    }));
+                }
+            })
+            .on_iteration(1, |world, state| {
+                assert_active_and_selected_row(world, 1, &[]);
+                let origin = Origin::new(0, 0);
+                let window = state.spawn_window(
+                    TEST_PROCESS_ID,
+                    TEST_WORKSPACE_ID,
+                    99,
+                    IRect::from_corners(
+                        origin,
+                        origin + Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT),
+                    ),
+                );
+                world.trigger(SpawnWindowTrigger(vec![window]));
+            })
+            .on_iteration(2, move |world, _state| {
+                assert!(world.contains_resource::<crate::ecs::restore::SessionRestore>());
+                let mut parked = vec![(find_window_entity(99, world), 2)];
+                if has_restored_window {
+                    parked.push((find_window_entity(0, world), 0));
+                }
+                assert_active_and_selected_row(world, 1, &parked);
+            })
+            .run(commands);
+    }
 }
 
 #[test]

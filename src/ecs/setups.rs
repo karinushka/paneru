@@ -88,17 +88,7 @@ impl DisplaySetups {
         let file = SetupsFileRef {
             setups: &self.setups,
         };
-        let written = serde_json::to_string_pretty(&file)
-            .map_err(std::io::Error::other)
-            .and_then(|json| {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let tmp_path = path.with_extension("json.tmp");
-                std::fs::write(&tmp_path, json)?;
-                std::fs::rename(tmp_path, path)
-            });
-        if let Err(err) = written {
+        if let Err(err) = crate::util::write_json_atomic(path, &file) {
             warn!("Failed to save display setups: {err}");
         }
     }

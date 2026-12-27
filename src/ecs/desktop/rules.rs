@@ -11,11 +11,10 @@ use objc2_core_graphics::CGDirectDisplayID;
 use tracing::debug;
 
 use super::ops::active_display_id;
-use super::pin::PinnedDesktopWindow;
 use super::{
     ConfirmCondition, DesktopBridgeState, DesktopCensus, DesktopDisplays, PendingDesktopOp,
-    PendingDesktopOps, StickyWindowMarker, exec_bridge_op, join_window_to_desktops,
-    probe_bridge_if_needed, refresh_census_from_bridge, select_desktop_strip, spawn_desktop_strip,
+    PendingDesktopOps, StickyWindowMarker, exec_bridge_op, join_all_desktops,
+    probe_bridge_if_needed, select_desktop_strip, spawn_desktop_strip,
 };
 use crate::config::{Config, DesktopRuleTarget};
 use crate::ecs::layout::LayoutStrip;
@@ -164,32 +163,22 @@ fn apply_rule_all(
     bridge: &mut DesktopBridge,
     world: &mut SpawnRuleWorld,
 ) {
-    let (added, failed, may_have_applied) = join_window_to_desktops(
+    let Some((pin_marker, expected)) = join_all_desktops(
         wid,
+        disp_id,
         disp,
-        &memberships,
+        memberships,
         bridge,
+        &mut world.census,
         &mut world.bridge_state,
         None,
         "window rule desktop='all'",
-    );
-    if may_have_applied {
-        refresh_census_from_bridge(bridge, &mut world.census);
-    }
-    if failed && added.is_empty() && memberships.len() <= 1 {
+    ) else {
         return;
-    }
-    let pin_marker = if failed {
-        PinnedDesktopWindow::SpecificDesktops
-    } else {
-        PinnedDesktopWindow::AllDesktops {
-            display_id: disp_id,
-        }
     };
     if let Ok(mut ec) = world.commands.get_entity(entity) {
         ec.try_insert((StickyWindowMarker, Unmanaged::Floating, pin_marker));
     }
-    let expected: HashSet<SpaceId> = memberships.into_iter().chain(added).collect();
     world.pending.push(
         PendingDesktopOp::new(
             format!("window rule desktop='all' for {wid}"),

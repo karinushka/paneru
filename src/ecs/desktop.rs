@@ -511,6 +511,24 @@ pub(super) fn flash_unavailable_once(
 }
 
 /// Logs `err`, latches [`DesktopBridgeState`] unavailable on
+/// [`SpaceErrorKind::Unsupported`], and optionally shows the one-time HUD flash.
+pub(super) fn handle_bridge_error(
+    label: &str,
+    err: &SpaceError,
+    bridge_state: &mut ResMut<DesktopBridgeState>,
+    flash_commands: Option<&mut Commands>,
+) {
+    if err.kind == SpaceErrorKind::Unsupported {
+        bridge_state.mark_unavailable(&format!("{label}: {}", err.message));
+        if let Some(cmds) = flash_commands {
+            flash_unavailable_once(bridge_state, cmds);
+        }
+    } else {
+        warn!("{label} failed: {err}");
+    }
+}
+
+/// Logs `err`, latches [`DesktopBridgeState`] unavailable on
 /// [`SpaceErrorKind::Unsupported`], refreshes [`DesktopCensus`] if
 /// `err.request_may_have_applied`, and unwraps `Ok(val)` into `Some(val)`.
 pub(super) fn exec_bridge_op<T>(
@@ -524,14 +542,7 @@ pub(super) fn exec_bridge_op<T>(
     match result {
         Ok(val) => Some(val),
         Err(err) => {
-            if err.kind == SpaceErrorKind::Unsupported {
-                bridge_state.mark_unavailable(&format!("{label}: {}", err.message));
-                if let Some(cmds) = flash_commands {
-                    flash_unavailable_once(bridge_state, cmds);
-                }
-            } else {
-                warn!("{label} failed: {err}");
-            }
+            handle_bridge_error(label, &err, bridge_state, flash_commands);
             if err.request_may_have_applied {
                 refresh_census_from_bridge(bridge, census);
             }
@@ -549,7 +560,7 @@ pub(super) fn select_desktop_strip<'a>(
     strips
         .into_iter()
         .filter(|(_, s, _)| s.id() == raw_space_id && !s.is_fullscreen())
-        .min_by_key(|(_, s, selected)| (!*selected, s.virtual_index))
+        .min_by_key(|(_, s, selected)| s.priority_key(*selected))
         .map(|(entity, _, _)| entity)
 }
 
@@ -627,19 +638,106 @@ pub(super) fn join_window_to_desktops(
     let mut added = Vec::new();
     for sid in disp.desktop_ids().filter(|sid| !memberships.contains(sid)) {
         if let Err(err) = bridge.add_windows_to_space(&[wid], sid, false) {
-            if err.kind == SpaceErrorKind::Unsupported {
-                bridge_state.mark_unavailable(&format!("{label}: {}", err.message));
-                if let Some(cmds) = flash_commands {
-                    flash_unavailable_once(bridge_state, cmds);
-                }
-            } else {
-                warn!("{label} failed adding {wid} to {sid}: {err}");
-            }
+            handle_bridge_error(
+                &format!("{label} adding {wid} to {sid}"),
+                &err,
+                bridge_state,
+                flash_commands,
+            );
             return (added, true, err.request_may_have_applied);
         }
         added.push(sid);
     }
     (added, false, false)
+}
+
+/// Joins `wid` onto every ordinary Desktop on `disp`, refreshing census on
+/// partial application, and returns the resulting [`pin::PinnedDesktopWindow`]
+/// marker and expected Space membership set — or `None` if nothing changed and
+/// `wid` remained on at most one Space.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn join_all_desktops(
+    wid: WinID,
+    disp_id: CGDirectDisplayID,
+    disp: &DisplaySpaces,
+    memberships: Vec<SpaceId>,
+    bridge: &mut DesktopBridge,
+    census: &mut ResMut<DesktopCensus>,
+    bridge_state: &mut ResMut<DesktopBridgeState>,
+    flash_commands: Option<&mut Commands>,
+    label: &str,
+) -> Option<(pin::PinnedDesktopWindow, HashSet<SpaceId>)> {
+    let (added, partial_failure, may_have_applied) = join_window_to_desktops(
+        wid,
+        disp,
+        &memberships,
+        bridge,
+        bridge_state,
+        flash_commands,
+        label,
+    );
+    if may_have_applied {
+        refresh_census_from_bridge(bridge, census);
+    }
+    if partial_failure && added.is_empty() && memberships.len() <= 1 {
+        return None;
+    }
+    let pin_marker = if partial_failure {
+        pin::PinnedDesktopWindow::SpecificDesktops
+    } else {
+        pin::PinnedDesktopWindow::AllDesktops {
+            display_id: disp_id,
+        }
+    };
+    let expected: HashSet<SpaceId> = memberships.into_iter().chain(added).collect();
+    Some((pin_marker, expected))
+}
+
+/// Drains all tiled columns from `source_space`'s strips (in `virtual_index`
+/// order) and appends them onto `dest_space`'s selected strip, spawning a new
+/// strip on `display_id` if none exists yet. Returns the first migrated window.
+pub(super) fn migrate_space_strips(
+    source_space: SpaceId,
+    dest_space: SpaceId,
+    display_id: CGDirectDisplayID,
+    strips: &mut ops::DesktopStrips,
+    displays: &DesktopDisplays,
+    config: &Config,
+    commands: &mut Commands,
+) -> Option<Entity> {
+    let raw_src = source_space.get();
+    let raw_dst = dest_space.get();
+    let mut source_entities: Vec<(u32, Entity)> = strips
+        .iter()
+        .filter(|(_, s, _, _, _)| s.id() == raw_src && s.len() > 0)
+        .map(|(entity, s, _, _, _)| (s.virtual_index, entity))
+        .collect();
+    if source_entities.is_empty() {
+        return None;
+    }
+    source_entities.sort_unstable_by_key(|(v, _)| *v);
+
+    let mut combined = LayoutStrip::new(raw_dst, 0);
+    for (_, src_entity) in source_entities {
+        if let Ok((_, mut src_strip, _, _, _)) = strips.get_mut(src_entity) {
+            combined.append_strip(&mut src_strip);
+        }
+    }
+    let migrated_first = combined.first();
+    if combined.len() == 0 {
+        return None;
+    }
+
+    let existing_dest =
+        select_desktop_strip(strips.iter().map(|(e, s, _, _, sel)| (e, s, sel)), raw_dst);
+    if let Some(dest_entity) = existing_dest {
+        if let Ok((_, mut dest_strip, _, _, _)) = strips.get_mut(dest_entity) {
+            dest_strip.append_strip(&mut combined);
+        }
+    } else {
+        spawn_desktop_strip(combined, display_id, displays, config, false, commands);
+    }
+    migrated_first
 }
 
 const MAX_INITIAL_CENSUS_ATTEMPTS: u8 = 3;
@@ -783,16 +881,7 @@ fn condition_met(bridge: &DesktopBridge, condition: &ConfirmCondition) -> Confir
 #[derive(SystemParam)]
 struct ConfirmFocusTargets<'w, 's> {
     displays: DesktopDisplays<'w, 's>,
-    strips: Query<
-        'w,
-        's,
-        (
-            Entity,
-            &'static mut LayoutStrip,
-            Has<ActiveWorkspaceMarker>,
-            Has<SelectedVirtualMarker>,
-        ),
-    >,
+    strips: ops::DesktopStrips<'w, 's>,
     windows: Query<
         'w,
         's,
@@ -850,9 +939,9 @@ fn activate_space_in_ecs(
     let target_strip = targets
         .strips
         .iter()
-        .filter(|(_, s, _, _)| s.id() == raw_id && !s.is_fullscreen())
-        .min_by_key(|(_, s, _, selected)| (!*selected, s.virtual_index))
-        .map(|(entity, strip, active, _)| (entity, strip.first(), active));
+        .filter(|(_, s, _, _, _)| s.id() == raw_id && !s.is_fullscreen())
+        .min_by_key(|(_, s, _, _, selected)| s.priority_key(*selected))
+        .map(|(entity, strip, _, active, _)| (entity, strip.first(), active));
     let focus_target = if let Some((strip_entity, first_win, already_active)) = target_strip {
         if !already_active && let Ok(mut entity_cmds) = commands.get_entity(strip_entity) {
             entity_cmds.try_insert(ActiveWorkspaceMarker);
@@ -887,58 +976,6 @@ fn activate_space_in_ecs(
     }
 }
 
-fn migrate_confirmed_strips_to_neighbor(
-    source_space: SpaceId,
-    neighbor_space: SpaceId,
-    display_id: CGDirectDisplayID,
-    targets: &mut ConfirmFocusTargets,
-    commands: &mut Commands,
-) -> Option<Entity> {
-    let raw_src = source_space.get();
-    let raw_dst = neighbor_space.get();
-    let mut source_entities: Vec<(u32, Entity)> = targets
-        .strips
-        .iter()
-        .filter(|(_, s, _, _)| s.id() == raw_src)
-        .map(|(entity, s, _, _)| (s.virtual_index, entity))
-        .collect();
-    source_entities.sort_by_key(|(v, _)| *v);
-    if source_entities.is_empty() {
-        return None;
-    }
-
-    let mut combined = LayoutStrip::new(raw_dst, 0);
-    for (_, src_entity) in source_entities {
-        if let Ok((_, mut src_strip, _, _)) = targets.strips.get_mut(src_entity) {
-            combined.append_strip(&mut src_strip);
-        }
-    }
-    let migrated_first = combined.first();
-    if combined.len() == 0 {
-        return None;
-    }
-
-    let existing_dest = select_desktop_strip(
-        targets.strips.iter().map(|(e, s, _, sel)| (e, s, sel)),
-        raw_dst,
-    );
-    if let Some(dest_entity) = existing_dest {
-        if let Ok((_, mut dest_strip, _, _)) = targets.strips.get_mut(dest_entity) {
-            dest_strip.append_strip(&mut combined);
-        }
-    } else {
-        spawn_desktop_strip(
-            combined,
-            display_id,
-            &targets.displays,
-            &targets.config,
-            false,
-            commands,
-        );
-    }
-    migrated_first
-}
-
 fn ensure_strip_exists(
     space_id: SpaceId,
     display_id: CGDirectDisplayID,
@@ -946,7 +983,11 @@ fn ensure_strip_exists(
     commands: &mut Commands,
 ) {
     let raw_id = space_id.get();
-    if !targets.strips.iter().any(|(_, s, _, _)| s.id() == raw_id) {
+    if !targets
+        .strips
+        .iter()
+        .any(|(_, s, _, _, _)| s.id() == raw_id)
+    {
         spawn_desktop_strip(
             LayoutStrip::new(raw_id, 0),
             display_id,
@@ -984,14 +1025,12 @@ fn ensure_strip_and_maybe_focus(
         .map(|s| s.id)
         .collect();
     if let Err(err) = bridge.activate_space(&disp.skylight_display, space_id, &hide) {
-        if err.kind == SpaceErrorKind::Unsupported {
-            bridge_state.mark_unavailable(&format!(
-                "focus newly created desktop {space_id}: {}",
-                err.message
-            ));
-        } else {
-            warn!("failed to focus newly created desktop {space_id}: {err}");
-        }
+        handle_bridge_error(
+            &format!("focus newly created desktop {space_id}"),
+            &err,
+            bridge_state,
+            None,
+        );
         ensure_strip_exists(space_id, rec.display_id, targets, commands);
         return (None, err.request_may_have_applied);
     }
@@ -1051,14 +1090,12 @@ fn run_post_confirm(
             migrated,
         } => {
             if let Err(err) = bridge.destroy_space(space_id) {
-                if err.kind == SpaceErrorKind::Unsupported {
-                    bridge_state.mark_unavailable(&format!(
-                        "destroy vacated space {space_id}: {}",
-                        err.message
-                    ));
-                } else {
-                    warn!("failed to destroy vacated space {space_id}: {err}");
-                }
+                handle_bridge_error(
+                    &format!("destroy vacated space {space_id}"),
+                    &err,
+                    bridge_state,
+                    None,
+                );
                 if activate_display {
                     activate_space_in_ecs(
                         neighbor_id,
@@ -1070,11 +1107,13 @@ fn run_post_confirm(
                 }
                 return (None, err.request_may_have_applied);
             }
-            let migrated_first = migrate_confirmed_strips_to_neighbor(
+            let migrated_first = migrate_space_strips(
                 space_id,
                 neighbor_id,
                 display_id,
-                targets,
+                &mut targets.strips,
+                &targets.displays,
+                &targets.config,
                 commands,
             );
             if activate_display {
@@ -1086,7 +1125,7 @@ fn run_post_confirm(
                     commands,
                 );
             } else if let Some(strip_entity) = select_desktop_strip(
-                targets.strips.iter().map(|(e, s, _, sel)| (e, s, sel)),
+                targets.strips.iter().map(|(e, s, _, _, sel)| (e, s, sel)),
                 neighbor_id.get(),
             ) && let Ok(mut ec) = commands.get_entity(strip_entity)
             {
@@ -1103,7 +1142,11 @@ fn run_post_confirm(
         }
         PostConfirmAction::DespawnDestroyedSpace(space_id) => {
             let raw_id = space_id.get();
-            if targets.strips.iter().any(|(_, s, _, _)| s.id() == raw_id) {
+            if targets
+                .strips
+                .iter()
+                .any(|(_, s, _, _, _)| s.id() == raw_id)
+            {
                 commands.trigger(SendMessageTrigger(Event::SpaceDestroyed {
                     space_id: raw_id,
                 }));
@@ -1131,14 +1174,12 @@ fn run_post_confirm(
             active_space,
         } => {
             if let Err(err) = bridge.move_space_to_index(space_id, &skylight_display, index) {
-                if err.kind == SpaceErrorKind::Unsupported {
-                    bridge_state.mark_unavailable(&format!(
-                        "desktop swap step 2 for {space_id}: {}",
-                        err.message
-                    ));
-                } else {
-                    warn!("second step of desktop swap failed for {space_id}: {err}");
-                }
+                handle_bridge_error(
+                    &format!("desktop swap step 2 for {space_id}"),
+                    &err,
+                    bridge_state,
+                    None,
+                );
                 return (None, err.request_may_have_applied);
             }
             (

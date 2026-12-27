@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use crate::types::windowset::WindowSet;
 use mlua::prelude::{FromLua, IntoLua};
 use mlua::{AnyUserData, Function, Lua, LuaOptions, StdLib, Table, Value};
 use tracing::{error, warn};
@@ -90,15 +89,21 @@ pub(super) struct HandlerEntry {
     pub(super) handler: Function,
 }
 
+#[derive(Clone)]
+pub(super) enum BindHandler {
+    Function(Function),
+    Command(Command),
+}
+
 /// Everything the script registered, kept on the Rust side so dispatch never
 /// has to reach back into Lua globals to find a callback.
 #[derive(Default)]
 pub(super) struct Registry {
     /// `paneru.on` handlers, in registration order per event name.
     pub(super) handlers: HashMap<String, Vec<HandlerEntry>>,
-    /// `paneru.bind` handlers indexed by `id - 1`: a Lua function, or a command
-    /// string to run as-is.
-    pub(super) binds: Vec<Value>,
+    /// `paneru.bind` handlers indexed by `id - 1`: a Lua function, or a
+    /// pre-parsed command to run as-is.
+    pub(super) binds: Vec<BindHandler>,
     /// Chords parallel to `binds`, for publishing to the event-tap registry.
     pub(super) keybinds: Vec<LuaKeybind>,
 }
@@ -260,7 +265,7 @@ impl LuaRuntime {
             .checked_sub(1)
             .and_then(|index| self.registry.borrow().binds.get(index as usize).cloned());
         match handler {
-            Some(Value::Function(handler)) => {
+            Some(BindHandler::Function(handler)) => {
                 let context = format!("keybind handler {id}");
                 let _dispatch = self.world.enter();
                 let Some(window_set) = self.window_set_arg(&context).await else {
@@ -271,15 +276,10 @@ impl LuaRuntime {
                     Err(err) => error!("lua {context}: {err}"),
                 }
             }
-            Some(Value::String(command)) => {
-                let command = command.to_string_lossy();
-                let argv: Vec<&str> = command.split_whitespace().collect();
-                match crate::config::parse_command(&argv) {
-                    Ok(command) => self.outbox.borrow_mut().commands.push(command),
-                    Err(err) => error!("lua keybind {id} command '{command}': {err}"),
-                }
+            Some(BindHandler::Command(command)) => {
+                self.outbox.borrow_mut().commands.push(command);
             }
-            _ => warn!("lua keybind {id} has no handler"),
+            None => warn!("lua keybind {id} has no handler"),
         }
     }
 
@@ -305,22 +305,12 @@ impl LuaRuntime {
     /// commits nothing, so computing a set without returning it is free of
     /// consequences.
     fn commit(&self, returned: &Value, context: &str) {
-        match returned {
-            Value::Nil => {}
-            Value::UserData(data) => {
-                if let Ok(window_set) = data.borrow::<WindowSet>() {
-                    let ops = window_set.ops();
-                    if !ops.is_empty() {
-                        self.outbox.borrow_mut().commands.push(Command::Layout(ops));
-                    }
-                } else {
-                    warn!("lua {context} returned userdata that is not a window set");
-                }
+        match crate::types::windowset_lua::returned_ops(returned) {
+            Ok(ops) if !ops.is_empty() => {
+                self.outbox.borrow_mut().commands.push(Command::Layout(ops));
             }
-            other => warn!(
-                "lua {context} returned {}; a handler returns a window set, or nothing",
-                other.type_name()
-            ),
+            Ok(_) => {}
+            Err(err) => warn!("lua {context}: {err}"),
         }
     }
 

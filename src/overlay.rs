@@ -235,7 +235,11 @@ fn rects_intersect(a: NSRect, b: NSRect) -> bool {
 
 // ── Overlay window factory ──────────────────────────────────────────────
 
-fn make_overlay_window(mtm: MainThreadMarker, cocoa_frame: NSRect) -> Retained<NSWindow> {
+fn make_borderless_window(
+    mtm: MainThreadMarker,
+    cocoa_frame: NSRect,
+    ignores_mouse: bool,
+) -> Retained<NSWindow> {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -247,7 +251,7 @@ fn make_overlay_window(mtm: MainThreadMarker, cocoa_frame: NSRect) -> Retained<N
     };
     window.setOpaque(false);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
-    window.setIgnoresMouseEvents(true);
+    window.setIgnoresMouseEvents(ignores_mouse);
     window.setHasShadow(false);
     window.setLevel(NSFloatingWindowLevel);
     window.setCollectionBehavior(
@@ -259,6 +263,10 @@ fn make_overlay_window(mtm: MainThreadMarker, cocoa_frame: NSRect) -> Retained<N
     );
 
     window
+}
+
+fn make_overlay_window(mtm: MainThreadMarker, cocoa_frame: NSRect) -> Retained<NSWindow> {
+    make_borderless_window(mtm, cocoa_frame, true)
 }
 // ── OverlayManager ──────────────────────────────────────────────────────
 
@@ -748,28 +756,7 @@ fn irect_to_nsrect(rect: IRect) -> NSRect {
 /// Unlike `make_overlay_window`'s dim/flash windows, this one must actually
 /// receive the click that switches tabs.
 fn make_tab_indicator_window(mtm: MainThreadMarker, cocoa_frame: NSRect) -> Retained<NSWindow> {
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            cocoa_frame,
-            NSWindowStyleMask::Borderless,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    window.setOpaque(false);
-    window.setBackgroundColor(Some(&NSColor::clearColor()));
-    window.setIgnoresMouseEvents(false);
-    window.setHasShadow(false);
-    window.setLevel(NSFloatingWindowLevel);
-    window.setCollectionBehavior(
-        NSWindowCollectionBehavior::Transient
-            | NSWindowCollectionBehavior::IgnoresCycle
-            | NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::Stationary
-            | NSWindowCollectionBehavior::FullScreenNone,
-    );
-    window
+    make_borderless_window(mtm, cocoa_frame, false)
 }
 
 /// One indicator window per on-screen tabbed column, keyed by the group's

@@ -21,7 +21,8 @@ use crate::config::snippet::{RuleSubject, SnippetDialect, window_rule_snippet};
 use crate::ecs::drag::ColumnInTransit;
 use crate::ecs::focus::{FocusHistory, PageHapticRequest, PromoteFloatingLayer};
 use crate::ecs::layout::{
-    Column, LayoutStrip, MIN_WINDOW_HEIGHT, StackItem, clamp_origin_to_viewport, strip_signature,
+    Column, LayoutStrip, MIN_WINDOW_HEIGHT, StackItem, adopt_column_width_share,
+    clamp_origin_to_viewport, resize_column_width, strip_signature,
 };
 use crate::ecs::overview::{OverviewInput, OverviewKeyboard};
 use crate::ecs::params::{ActiveDisplay, ActiveDisplayMut, Windows};
@@ -1024,13 +1025,7 @@ fn command_swap_focus(
                 }
             }
             SwapPlan::Columns { index, new_index } => {
-                if index < new_index {
-                    (index..new_index).for_each(|idx| active_strip.swap(idx, idx + 1));
-                } else {
-                    (new_index..index)
-                        .rev()
-                        .for_each(|idx| active_strip.swap(idx, idx + 1));
-                }
+                active_strip.move_column(index, new_index);
             }
         }
         current
@@ -1214,11 +1209,6 @@ fn resize_window(
     else {
         return;
     };
-    if windows.full_width(entity).is_some()
-        && let Ok(mut cmds) = commands.get_entity(entity)
-    {
-        cmds.try_remove::<FullWidthMarker>();
-    }
 
     let viewport = active_display.actual_bounds(&config);
     // Pending resizes count: a press during the animation must advance from the
@@ -1240,29 +1230,14 @@ fn resize_window(
     };
 
     let new_width = round_px(next_ratio * f64::from(viewport.width()));
-    let size = Size::new(new_width, frame.height());
-
-    // Resize all windows in the column so stacked siblings share the new width.
-    let strip = active_display.active_strip();
-    if let Some(Column::Stack(stack)) = strip.column_of(entity) {
-        for sibling in stack.iter().flat_map(StackItem::window_iter) {
-            if sibling != entity
-                && let Some(size) = windows.size(sibling)
-            {
-                commands.resize_entity(sibling, size.with_x(new_width));
-            }
-        }
-    }
-
-    commands.resize_entity(entity, size);
-    let members = strip.column_members(entity);
-    if members.is_empty() {
-        commands.set_width_share(entity, next_ratio);
-    } else {
-        for member in members {
-            commands.set_width_share(member, next_ratio);
-        }
-    }
+    resize_column_width(
+        active_display.active_strip(),
+        entity,
+        new_width,
+        next_ratio,
+        &windows,
+        &mut commands,
+    );
     commands.reshuffle_around(entity);
     if matches!(operation, Operation::SetWidth(_)) {
         layout_ops_processed.write(crate::ecs::layout_ops::LayoutOpsProcessed);
@@ -1396,9 +1371,7 @@ fn full_width_window(
     let viewport = active_display.actual_bounds(&config);
 
     if let Some(marker) = windows.full_width(entity) {
-        if let Ok(mut entity_commands) = commands.get_entity(entity) {
-            entity_commands.try_remove::<FullWidthMarker>();
-        }
+        commands.clear_full_width(entity);
         let w = round_px(marker.width_ratio * f64::from(viewport.width()));
         let bounds = active_display.actual_bounds(&config).size().with_x(w);
         commands.resize_entity(entity, bounds);
@@ -1782,7 +1755,7 @@ fn mouse_to_next_display(
             layout_strips
                 .iter()
                 .filter(|(strip, _, _)| strip.id() == id)
-                .min_by_key(|(strip, _, selected)| (!*selected, strip.virtual_index))
+                .min_by_key(|(strip, _, selected)| strip.priority_key(*selected))
                 .map(|(strip, entity, _)| (strip, entity))
         })
     else {
@@ -1883,12 +1856,7 @@ fn balance_strip(
         }
 
         for entity in column.window_iter() {
-            if windows.full_width(entity).is_some()
-                && let Ok(mut cmds) = commands.get_entity(entity)
-            {
-                cmds.try_remove::<FullWidthMarker>();
-            }
-
+            commands.clear_full_width(entity);
             if let Some(size) = windows.size(entity) {
                 commands.resize_entity(entity, size.with_x(width));
             }
@@ -2060,11 +2028,7 @@ pub fn stack_windows_handler(
         if !can_change {
             return;
         }
-        if windows.full_width(entity).is_some()
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
-            entity_commands.try_remove::<FullWidthMarker>();
-        }
+        commands.clear_full_width(entity);
         let strip_entity = active_display.active_strip_entity();
         let strip = active_display.active_strip();
         let changed = if *stack {
@@ -2075,14 +2039,8 @@ pub fn stack_windows_handler(
         if changed.is_err() {
             return;
         }
-        if *stack
-            && let Some(column) = strip.column_of(entity)
-            && let Some(master) = column.top()
-            && let Some(share) = windows.width_ratio(master)
-        {
-            for member in column.window_iter() {
-                commands.set_width_share(member, share);
-            }
+        if *stack && let Some(column) = strip.column_of(entity) {
+            adopt_column_width_share(column, column.window_iter(), &windows, &mut commands);
         }
 
         // A layout command replaces the touchpad's placement target.
@@ -2136,24 +2094,18 @@ pub fn consume_windows_handler(
         if matches!(own_col, Column::Fullscren(_)) || matches!(neighbor_col, Column::Fullscren(_)) {
             return;
         }
-        let master_share = own_col.top().and_then(|master| windows.width_ratio(master));
         let consumed_entities: Vec<Entity> = neighbor_col.window_iter().collect();
 
         for target in std::iter::once(entity).chain(consumed_entities.iter().copied()) {
-            if windows.full_width(target).is_some()
-                && let Ok(mut entity_commands) = commands.get_entity(target)
-            {
-                entity_commands.try_remove::<FullWidthMarker>();
-            }
+            commands.clear_full_width(target);
         }
         let strip_entity = active_display.active_strip_entity();
-        if active_display.active_strip().consume(entity).is_err() {
+        let strip = active_display.active_strip();
+        if strip.consume(entity).is_err() {
             return;
         }
-        if let Some(share) = master_share {
-            for member in consumed_entities {
-                commands.set_width_share(member, share);
-            }
+        if let Some(column) = strip.column_of(entity) {
+            adopt_column_width_share(column, consumed_entities, &windows, &mut commands);
         }
         if let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
             entity_commands.try_remove::<Scrolling>();
@@ -2198,11 +2150,7 @@ pub fn expel_windows_handler(
             return;
         };
 
-        if windows.full_width(entity).is_some()
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
-            entity_commands.try_remove::<FullWidthMarker>();
-        }
+        commands.clear_full_width(entity);
         let strip_entity = active_display.active_strip_entity();
         if active_display.active_strip().unstack(entity).is_err() {
             return;

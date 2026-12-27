@@ -406,7 +406,7 @@ fn reconcile_secondary_displays(
         let best = workspaces
             .iter()
             .filter(|(strip, _, _, _, _)| strip.id() == sec_space_id)
-            .min_by_key(|(strip, _, _, selected, _)| (!*selected, strip.virtual_index))
+            .min_by_key(|(strip, _, _, selected, _)| strip.priority_key(*selected))
             .map(|(_, entity, _, selected, _)| (entity, selected));
         match best {
             Some((strip_entity, false)) => {
@@ -511,7 +511,8 @@ pub(crate) fn workspace_change_handler(
                 remove_from
             };
             let best = if strip.id() == workspace_id {
-                let candidate = (!selected, strip.virtual_index, entity);
+                let (not_selected, virtual_index) = strip.priority_key(selected);
+                let candidate = (not_selected, virtual_index, entity);
                 match best {
                     Some(prev) if (prev.0, prev.1) <= (candidate.0, candidate.1) => Some(prev),
                     _ => Some(candidate),
@@ -1279,7 +1280,7 @@ fn flash_workspace_on_activation(
             .filter(|(_, strip, parent, _, _, _)| {
                 parent.parent() == display_entity && strip.id() == space_id
             })
-            .min_by_key(|(_, strip, _, _, selected, _)| (!*selected, strip.virtual_index));
+            .min_by_key(|(_, strip, _, _, selected, _)| strip.priority_key(*selected));
         if let Some((strip_entity, _, _, _, _, _)) = selected {
             previous_by_display.insert(display_entity, strip_entity);
         }

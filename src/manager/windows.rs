@@ -29,7 +29,6 @@ use super::skylight::{
     _AXUIElementGetWindow, _SLPSSetFrontProcessWithOptions, AXUIElementCopyAttributeValue,
     AXUIElementCopyMultipleAttributeValues, AXUIElementIsAttributeSettable,
     AXUIElementPerformAction, AXUIElementSetAttributeValue, SLPSPostEventRecordTo,
-    SLSWindowIteratorAdvance,
 };
 use crate::config::Config;
 use crate::errors::{Error, Result};
@@ -778,6 +777,20 @@ pub struct Window(Box<dyn WindowApi>);
 impl Window {
     pub fn new(window: Box<dyn WindowApi>) -> Self {
         Window(window)
+    }
+
+    /// Returns `frame` inset by this window's horizontal and vertical padding
+    /// (the visual bounds macOS renders, excluding Paneru's inter-window gap).
+    pub fn inset_frame(&self, frame: IRect) -> IRect {
+        let padding = bevy::math::IVec2::new(self.horizontal_padding(), self.vertical_padding());
+        let min = frame.min + padding;
+        let max = (frame.max - padding).max(min);
+        IRect::from_corners(min, max)
+    }
+
+    /// Returns this window's current frame inset by its padding.
+    pub fn visual_frame(&self) -> IRect {
+        self.inset_frame(self.frame())
     }
 }
 
@@ -1567,7 +1580,7 @@ impl WindowApi for WindowOS {
 
         *self.border_radius.get_or_init(|| {
             // Dynamically loaded once: only present on macOS 26+. Checking before
-            // `window_iterator_for_id` avoids a SkyLight query on older macOS.
+            // `SlsWindowIter::for_id` avoids a SkyLight query on older macOS.
             let get_corner_radii = (*CORNER_RADII_FN.get_or_init(|| unsafe {
                 let ptr = libc::dlsym(
                     libc::RTLD_DEFAULT,
@@ -1576,11 +1589,11 @@ impl WindowApi for WindowOS {
                 (!ptr.is_null()).then(|| std::mem::transmute::<_, CornerRadiiFn>(ptr))
             }))?;
 
-            let iterator = super::window_iterator_for_id(self.id)?;
-            if !unsafe { SLSWindowIteratorAdvance(&raw const *iterator) } {
+            let mut iterator = super::SlsWindowIter::for_id(self.id)?;
+            if !iterator.advance() {
                 return None;
             }
-            let radii_ref = unsafe { get_corner_radii(&raw const *iterator) };
+            let radii_ref = unsafe { get_corner_radii(iterator.as_raw()) };
             let radii: CFRetained<CFArray<CFNumber>> =
                 unsafe { CFRetained::from_raw(NonNull::new(radii_ref)?) };
             if radii.is_empty() {

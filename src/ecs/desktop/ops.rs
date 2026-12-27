@@ -223,7 +223,7 @@ pub(super) fn preferred_focus_on_space(
     let target_strip = strips
         .iter()
         .filter(|(_, s, _, _, _)| s.id() == raw)
-        .min_by_key(|(_, s, _, _, selected)| (!*selected, s.virtual_index));
+        .min_by_key(|(_, s, _, _, selected)| s.priority_key(*selected));
     if let Some((_, strip, prev, _, _)) = target_strip {
         if let Some(prev_focus) = prev.and_then(|p| p.focus).filter(|&e| strip.contains(e)) {
             return Some(prev_focus);

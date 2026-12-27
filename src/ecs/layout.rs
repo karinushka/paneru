@@ -16,14 +16,59 @@ use crate::config::Config;
 use crate::ecs::params::Windows;
 use crate::ecs::workspace::{PreviousStripPosition, SnapStripMarker};
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker, Initializing, LayoutPosition,
+    ActiveWorkspaceMarker, Bounds, EnsureVisibleMarker, Initializing, LayoutPosition,
     ManualStripOffset, ParkedTabMarker, Position, RepositionMarker, ReshuffleAroundMarker,
     ResizeAnchor, ResizeMarker, Scrolling, SpawnCommandsExt,
 };
 use crate::errors::{Error, Result};
-use crate::manager::{Display, Origin, Size, Window};
+use crate::manager::{Origin, Size, Window};
 use crate::platform::WorkspaceId;
 use crate::util::round_px;
+
+/// Resizes every window sharing `entity`'s column (or `entity` alone when not in
+/// `strip`) to `width`, records `ratio` as its width share, and clears any
+/// `FullWidthMarker`.
+pub(crate) fn resize_column_width(
+    strip: &LayoutStrip,
+    entity: Entity,
+    width: i32,
+    ratio: f64,
+    windows: &Windows,
+    commands: &mut Commands,
+) {
+    let members = strip.column_members(entity);
+    if members.is_empty() {
+        if let Some(size) = windows.size(entity) {
+            commands.resize_entity(entity, size.with_x(width));
+        }
+        commands.set_width_share(entity, ratio);
+        commands.clear_full_width(entity);
+    } else {
+        for member in members {
+            if let Some(size) = windows.size(member) {
+                commands.resize_entity(member, size.with_x(width));
+            }
+            commands.set_width_share(member, ratio);
+            commands.clear_full_width(member);
+        }
+    }
+}
+
+/// Copies the top (master) window's `WidthRatio` from `column` onto `targets`.
+pub(crate) fn adopt_column_width_share(
+    column: &Column,
+    targets: impl IntoIterator<Item = Entity>,
+    windows: &Windows,
+    commands: &mut Commands,
+) {
+    if let Some(master) = column.top()
+        && let Some(share) = windows.width_ratio(master)
+    {
+        for target in targets {
+            commands.set_width_share(target, share);
+        }
+    }
+}
 
 /// The floor every window in a column is packed against. Heights that would
 /// starve a sibling below it make [`binpack_heights`] fall back to averaging.
@@ -55,10 +100,7 @@ type StripPlacements<'w, 's> = Query<
     ),
 >;
 
-/// Displays paired with the Dock's current edge, which is what turns a display's
-/// raw bounds into the usable viewport.
-pub(crate) type DisplayViewports<'w, 's> =
-    Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>;
+pub(crate) use crate::ecs::params::DisplayViewports;
 
 /// Query data for removing windows from a [`LayoutStrip`] while keeping the
 /// focused window stationary on screen when a column to its left disappears.
@@ -332,10 +374,7 @@ impl RemovableStripItem<'_, '_> {
             .flatten();
         if let Some(removed_width) =
             remove_left_column_width(&mut self.strip, entity, effective_focused, windows)
-            && let Some(viewport_min_x) = self
-                .child_of
-                .and_then(|parent| displays.get(parent.parent()).ok())
-                .map(|(display, dock)| display.actual_display_bounds(dock, config).min.x)
+            && let Some(viewport) = displays.viewport_of(self.child_of, config)
         {
             compensate_left_removal(
                 removed_width,
@@ -343,7 +382,7 @@ impl RemovableStripItem<'_, '_> {
                 self.reposition.as_deref_mut(),
                 self.scrolling.as_deref_mut(),
                 self.has_manual_offset,
-                viewport_min_x,
+                viewport.min.x,
                 config,
             );
         }
@@ -1038,130 +1077,70 @@ impl LayoutStrip {
             .is_ok_and(|index| matches!(self.columns.get(index), Some(Column::Stack(_))))
     }
 
-    pub fn stack(&mut self, entity: Entity) -> Result<()> {
-        let index = self.index_of(entity)?;
-        if index == 0 {
-            // Can not stack to the left if left most window already.
-            return Ok(());
+    /// Merges adjacent columns `left_index` and `left_index + 1` into a single
+    /// `Column::Stack` at `left_index`, keeping `left_index`'s items on top and
+    /// preserving its `tabbed_stacks` state. No-op if either column is
+    /// `Column::Fullscren` or out of bounds.
+    fn merge_adjacent_columns(&mut self, left_index: usize) {
+        if left_index + 1 >= self.columns.len() {
+            return;
         }
-        // A native full-screen window keeps its column to itself: checked
-        // before either column is taken out, so neither is lost.
-        if [index, index - 1]
-            .iter()
-            .any(|&at| matches!(self.columns.get(at), Some(Column::Fullscren(_))))
+        // Check both columns before removing either so a Fullscreen column is
+        // never silently dropped from the strip.
+        if matches!(self.columns.get(left_index), Some(Column::Fullscren(_)))
+            || matches!(self.columns.get(left_index + 1), Some(Column::Fullscren(_)))
         {
-            return Ok(());
+            return;
         }
 
-        let column_to_stack = self.columns.remove(index).unwrap();
-        let items_to_stack = match column_to_stack {
-            Column::Fullscren(_) => unreachable!("checked above"),
+        let to_items = |column: Column| match column {
             Column::Single(id) => vec![StackItem::Single(id)],
             Column::Tabs(tabs) => vec![StackItem::Tabs(tabs)],
             Column::Stack(items) => items,
+            Column::Fullscren(_) => unreachable!("checked above"),
         };
 
-        let target_column = self.columns.remove(index - 1).unwrap();
-        // If the column being merged into is already a tabbed display, the
-        // newly-joined items must join `tabbed_stacks` too, mapped to the
-        // same active tab — otherwise the merged Stack would end up with a
-        // mix of tabbed and split members, which `relative_positions`'s
-        // tabbed-column geometry branch isn't designed to represent.
-        if let Column::Stack(items) = &target_column
-            && let Some(active) = items
-                .iter()
-                .flat_map(StackItem::window_iter)
-                .find_map(|e| self.tabbed_stacks.get(&e).copied())
+        let left_column = self.columns.remove(left_index).expect("checked above");
+        let right_column = self.columns.remove(left_index).expect("checked above");
+        let mut left_items = to_items(left_column);
+        let right_items = to_items(right_column);
+
+        // If the surviving column is already a tabbed display, the newly-joined
+        // items must join `tabbed_stacks` mapped to the same active tab so the
+        // merged Stack never mixes tabbed and split members.
+        if let Some(active) = left_items
+            .iter()
+            .flat_map(StackItem::window_iter)
+            .find_map(|e| self.tabbed_stacks.get(&e).copied())
         {
-            for member in items_to_stack.iter().flat_map(StackItem::window_iter) {
+            for member in right_items.iter().flat_map(StackItem::window_iter) {
                 self.tabbed_stacks.insert(member, active);
             }
         } else {
-            for member in items_to_stack.iter().flat_map(StackItem::window_iter) {
+            for member in right_items.iter().flat_map(StackItem::window_iter) {
                 self.tabbed_stacks.remove(&member);
             }
         }
-        let new_column = match target_column {
-            Column::Fullscren(_) => unreachable!("checked above"),
-            Column::Single(id) => {
-                Column::Stack([vec![StackItem::Single(id)], items_to_stack].concat())
-            }
-            Column::Tabs(tabs) => {
-                Column::Stack([vec![StackItem::Tabs(tabs)], items_to_stack].concat())
-            }
-            Column::Stack(items) => Column::Stack([items, items_to_stack].concat()),
-        };
 
-        self.columns.insert(index - 1, new_column);
+        left_items.extend(right_items);
+        self.columns.insert(left_index, Column::Stack(left_items));
+    }
+
+    pub fn stack(&mut self, entity: Entity) -> Result<()> {
+        let index = self.index_of(entity)?;
+        if index > 0 {
+            self.merge_adjacent_columns(index - 1);
+        }
         Ok(())
     }
 
     /// Consumes the column to the right of `entity`'s column into it. The
     /// column survives at its own position; its own item(s) stay on top,
     /// the consumed column's item(s) join the bottom. No-op if there is no
-    /// column to the right, or if either column is a `Column::Fullscren` —
-    /// checked *before* anything is removed from `self.columns`, unlike
-    /// `stack`'s equivalent guards, so a Fullscreen column can never be
-    /// silently dropped from the strip.
-    ///
-    /// # Arguments
-    ///
-    /// * `entity` - Entity of the window whose column should consume its
-    ///   right neighbor.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` if consuming succeeded or wasn't needed, otherwise
-    /// `Err(Error)` if the window is not found.
+    /// column to the right, or if either column is a `Column::Fullscren`.
     pub fn consume(&mut self, entity: Entity) -> Result<()> {
         let index = self.index_of(entity)?;
-        if index + 1 >= self.columns.len() {
-            // Nothing to the right to consume.
-            return Ok(());
-        }
-        if matches!(self.columns.get(index), Some(Column::Fullscren(_)))
-            || matches!(self.columns.get(index + 1), Some(Column::Fullscren(_)))
-        {
-            return Ok(());
-        }
-
-        let own_column = self.columns.remove(index).unwrap();
-        // After removing `index`, whatever was at `index + 1` has shifted
-        // down to `index`.
-        let neighbor_column = self.columns.remove(index).unwrap();
-
-        let own_items = match own_column {
-            Column::Single(id) => vec![StackItem::Single(id)],
-            Column::Tabs(tabs) => vec![StackItem::Tabs(tabs)],
-            Column::Stack(items) => items,
-            Column::Fullscren(_) => unreachable!("guarded above"),
-        };
-        let neighbor_items = match neighbor_column {
-            Column::Single(id) => vec![StackItem::Single(id)],
-            Column::Tabs(tabs) => vec![StackItem::Tabs(tabs)],
-            Column::Stack(items) => items,
-            Column::Fullscren(_) => unreachable!("guarded above"),
-        };
-
-        // Same `tabbed_stacks` bookkeeping `stack` does for its own merge,
-        // checked against the surviving (own) column instead of the target —
-        // see `stack`'s equivalent comment above.
-        if let Some(active) = own_items
-            .iter()
-            .flat_map(StackItem::window_iter)
-            .find_map(|e| self.tabbed_stacks.get(&e).copied())
-        {
-            for member in neighbor_items.iter().flat_map(StackItem::window_iter) {
-                self.tabbed_stacks.insert(member, active);
-            }
-        } else {
-            for member in neighbor_items.iter().flat_map(StackItem::window_iter) {
-                self.tabbed_stacks.remove(&member);
-            }
-        }
-
-        self.columns
-            .insert(index, Column::Stack([own_items, neighbor_items].concat()));
+        self.merge_adjacent_columns(index);
         Ok(())
     }
 
@@ -1246,12 +1225,29 @@ impl LayoutStrip {
             .collect()
     }
 
+    /// Sort key for selecting the preferred strip on a native Space:
+    /// selected virtual workspace first, then lowest `virtual_index`.
+    #[must_use]
+    pub(crate) fn priority_key(&self, selected: bool) -> (bool, u32) {
+        (!selected, self.virtual_index)
+    }
+
     pub fn id(&self) -> WorkspaceId {
         self.id
     }
 
     pub fn columns(&self) -> impl DoubleEndedIterator<Item = &Column> {
         self.columns.iter()
+    }
+
+    /// Right edge of the strip's rightmost live column (its total logical width).
+    pub(crate) fn total_width(
+        &self,
+        mut right_edge: impl FnMut(Entity) -> Option<i32>,
+    ) -> Option<i32> {
+        self.columns()
+            .rev()
+            .find_map(|column| self.resolve_column(column, &mut right_edge))
     }
 
     /// Resolves a value for `column` by preferring its landing entity (the
@@ -1786,38 +1782,13 @@ pub(super) fn layout_sizes_changed(
     changed_entities.clear();
     changed_entities.extend(changed_sizes.iter());
     workspaces.into_iter().for_each(|mut strip| {
-        if strip_has_changed_window(&strip, &changed_entities) {
+        if strip
+            .window_iter()
+            .any(|entity| changed_entities.contains(&entity))
+        {
             strip.set_changed();
         }
     });
-}
-
-fn strip_has_changed_window(strip: &LayoutStrip, changed_entities: &EntityHashSet) -> bool {
-    strip
-        .columns
-        .iter()
-        .any(|column| column_has_changed_window(column, changed_entities))
-}
-
-fn column_has_changed_window(column: &Column, changed_entities: &EntityHashSet) -> bool {
-    match column {
-        Column::Single(entity) | Column::Fullscren(entity) => changed_entities.contains(entity),
-        Column::Stack(stack) => stack
-            .iter()
-            .any(|item| stack_item_has_changed_window(item, changed_entities)),
-        Column::Tabs(entities) => entities
-            .iter()
-            .any(|entity| changed_entities.contains(entity)),
-    }
-}
-
-fn stack_item_has_changed_window(item: &StackItem, changed_entities: &EntityHashSet) -> bool {
-    match item {
-        StackItem::Single(entity) => changed_entities.contains(entity),
-        StackItem::Tabs(entities) => entities
-            .iter()
-            .any(|entity| changed_entities.contains(entity)),
-    }
 }
 
 /// Watches for changes to `LayoutStrip` (i.e. a window added or window order changed) and
@@ -1842,9 +1813,8 @@ pub(super) fn layout_strip_changed(
 
     changed.clear();
     for (layout_strip, child_of) in changed_strips {
-        if let Ok((display, dock)) = displays.get(child_of.parent()) {
-            let height = display.actual_display_bounds(dock, &config).height();
-            changed.extend(layout_strip.relative_positions(height, &get_window_frame));
+        if let Some(viewport) = displays.viewport(child_of.parent(), &config) {
+            changed.extend(layout_strip.relative_positions(viewport.height(), &get_window_frame));
         }
     }
 
@@ -1894,7 +1864,8 @@ fn resolve_strip_scroll_context<'a>(
         strip_scrolling,
         has_previous_position,
     ) = strips.into_iter().find(|strip| strip.0.contains(entity))?;
-    let (display, dock) = displays.get(child.parent()).ok()?;
+    let (raw_display_bounds, display_bounds) =
+        displays.bounds_and_viewport(child.parent(), config)?;
     let mut strip_target = strip_reposition.map_or(strip_position.0, |reposition| reposition.0);
     if strip_reposition.is_none()
         && let Some(end) = strip_scrolling.and_then(Scrolling::past_end)
@@ -1907,8 +1878,8 @@ fn resolve_strip_scroll_context<'a>(
         strip_origin: strip_position.0,
         strip_target,
         strip_repositioning: strip_reposition.is_some(),
-        display_bounds: display.actual_display_bounds(dock, config),
-        raw_display_bounds: display.bounds(),
+        display_bounds,
+        raw_display_bounds,
         // A strip with `PreviousStripPosition` is either parked off-screen or
         // on the first tick of activation (before `show_active_workspace`
         // removes the component), so layout reshuffles must not pull it onto
@@ -2010,16 +1981,12 @@ pub(super) fn reshuffle_layout_strip(
         };
         let edge_clamp_width = (!config.auto_center() && !config.continuous_swipe())
             .then(|| {
-                let column_right_edge = |entity| {
+                ctx.strip.total_width(|entity| {
                     windows
                         .layout_position(entity)
                         .zip(windows.moving_frame(entity))
                         .map(|(position, frame)| position.0.x + frame.width())
-                };
-                ctx.strip
-                    .columns()
-                    .rev()
-                    .find_map(|column| ctx.strip.resolve_column(column, column_right_edge))
+                })
             })
             .flatten();
         let strip_position = strip_origin_for_window(
@@ -2247,10 +2214,9 @@ fn position_layout_windows(
         let Some(context) = strip_contexts.get(&entity) else {
             continue;
         };
-        let Ok((display, dock)) = displays.get(context.display_entity) else {
+        let Some(viewport) = displays.viewport(context.display_entity, &config) else {
             continue;
         };
-        let viewport = display.actual_display_bounds(dock, &config);
         // Gets 80% of the display height as threshold.
         let Ok(vertical_move_threshold) = u32::try_from(viewport.height() * 8 / 10) else {
             continue;
@@ -2669,7 +2635,7 @@ mod tests {
     }
 
     #[test]
-    fn strip_has_changed_window_matches_nested_entities() {
+    fn window_iter_matches_nested_entities() {
         let (mut world, mut strip, entities) = setup_world_and_strip();
         strip.stack(entities[1]).unwrap();
         strip.convert_to_tabs(entities[0], entities[1]).unwrap();
@@ -2677,12 +2643,12 @@ mod tests {
         let mut changed = EntityHashSet::default();
         changed.insert(entities[1]);
 
-        assert!(strip_has_changed_window(&strip, &changed));
+        assert!(strip.window_iter().any(|entity| changed.contains(&entity)));
 
         changed.clear();
         changed.insert(world.spawn_empty().id());
 
-        assert!(!strip_has_changed_window(&strip, &changed));
+        assert!(!strip.window_iter().any(|entity| changed.contains(&entity)));
     }
 
     #[test]

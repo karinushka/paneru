@@ -429,6 +429,128 @@ fn apply_fit_stage<K>(panel: &mut Panel, fit: &DisplayLayout<K>) {
     }
 }
 
+struct ZoomLayerFrames {
+    /// Current interpolated frame at `(zoom_t, open_from)`.
+    mid: Rect,
+    /// Target open frame in the Normal stage (`zoom_t = 0.0`).
+    normal: Rect,
+    /// Target open frame in the Fit-All stage (`zoom_t = 1.0`).
+    fit: Rect,
+    /// Rest frame to close back to (`label` closes in place to `mid`).
+    close_to: Rect,
+    /// True for static full-screen chrome (`backdrop`, `tint`, `bar`) whose
+    /// frame only depends on `open_from` and needs no zoom tween once open.
+    open_only: bool,
+    /// True for row labels whose `rest` tracks the settled target label rect.
+    is_label: bool,
+}
+
+impl ZoomLayerFrames {
+    fn open_only(layer: &Animated, eff_p: f64) -> Self {
+        Self {
+            mid: layer.frame(eff_p),
+            normal: layer.overview,
+            fit: layer.overview,
+            close_to: layer.rest,
+            open_only: true,
+            is_label: false,
+        }
+    }
+
+    fn zoomed(
+        layer: &Animated,
+        rest: &Rect,
+        normal: Rect,
+        fit: Rect,
+        open_from: f64,
+        zoom_t: f64,
+    ) -> Self {
+        Self {
+            mid: safe_lerp(&zoom_start(rest, &normal, open_from), &fit, zoom_t),
+            normal,
+            fit,
+            close_to: layer.rest,
+            open_only: false,
+            is_label: false,
+        }
+    }
+
+    fn label(normal: Rect, fit: Rect, zoom_t: f64) -> Self {
+        let mid = safe_lerp(&normal, &fit, zoom_t);
+        Self {
+            mid,
+            normal,
+            fit,
+            close_to: mid,
+            open_only: false,
+            is_label: true,
+        }
+    }
+}
+
+fn for_each_zoom_layer_mut<K>(
+    panel: &mut Panel,
+    normal: &DisplayLayout<K>,
+    fit: &DisplayLayout<K>,
+    zoom_t: f64,
+    open_from: f64,
+    mut visit: impl FnMut(&mut Animated, ZoomLayerFrames),
+) {
+    let eff_p = effective_open_progress(open_from, zoom_t);
+    for layer in [&mut panel.backdrop, &mut panel.tint] {
+        let frames = ZoomLayerFrames::open_only(layer, eff_p);
+        visit(layer, frames);
+    }
+
+    let (c_rest, c_a) = container_frames(normal);
+    let c_b = container_frames(fit).1;
+    let frames = ZoomLayerFrames::zoomed(&panel.container, &c_rest, c_a, c_b, open_from, zoom_t);
+    visit(&mut panel.container, frames);
+
+    for (row, (s_a, s_b)) in panel
+        .rows
+        .iter_mut()
+        .zip(normal.strips.iter().zip(&fit.strips))
+    {
+        let frames = ZoomLayerFrames::zoomed(
+            &row.viewport,
+            &s_a.viewport_rest,
+            s_a.viewport_overview,
+            s_b.viewport_overview,
+            open_from,
+            zoom_t,
+        );
+        visit(&mut row.viewport, frames);
+        if let Some(bar) = &mut row.bar {
+            let frames = ZoomLayerFrames::open_only(bar, eff_p);
+            visit(bar, frames);
+        }
+        let (p_rest, p_a) = pan_frames(normal.size, s_a.shown_pan());
+        let p_b = pan_frames(fit.size, s_b.shown_pan()).1;
+        let frames = ZoomLayerFrames::zoomed(&row.pan, &p_rest, p_a, p_b, open_from, zoom_t);
+        visit(&mut row.pan, frames);
+        let l_a = row_label_rect(&s_a.label, row.label.base);
+        let l_b = row_label_rect(&s_b.label, row.label.base);
+        visit(&mut row.label, ZoomLayerFrames::label(l_a, l_b, zoom_t));
+    }
+
+    for (card, ((w_a, ..), (w_b, ..))) in panel
+        .cards
+        .iter_mut()
+        .zip(cards_of(normal).zip(cards_of(fit)))
+    {
+        let frames = ZoomLayerFrames::zoomed(
+            &card.animated,
+            &w_a.rest,
+            w_a.overview,
+            w_b.overview,
+            open_from,
+            zoom_t,
+        );
+        visit(&mut card.animated, frames);
+    }
+}
+
 fn animate_panel_zoom<K>(
     panel: &mut Panel,
     normal: &DisplayLayout<K>,
@@ -440,100 +562,27 @@ fn animate_panel_zoom<K>(
     let target_fit = spring.to >= 0.5;
     let from_t = spring.from;
     let from_p = effective_open_progress(open_from, from_t);
-    if from_p < 1.0 {
-        for layer in [&mut panel.backdrop, &mut panel.tint] {
-            let from = layer.frame(from_p);
-            let to = layer.overview;
-            layer.animate_between(&from, &to, to, from_p, spring, shown);
-        }
-    }
-    let (c_rest, c_a) = container_frames(normal);
-    let c_b = container_frames(fit).1;
-    let c_target = if target_fit { c_b } else { c_a };
-    panel.container.animate_between(
-        &safe_lerp(&zoom_start(&c_rest, &c_a, open_from), &c_b, from_t),
-        &c_target,
-        c_target,
-        from_p,
-        spring,
-        shown,
-    );
-    for (row, (s_a, s_b)) in panel
-        .rows
-        .iter_mut()
-        .zip(normal.strips.iter().zip(&fit.strips))
-    {
-        let v_a = s_a.viewport_overview;
-        let v_b = s_b.viewport_overview;
-        let v_target = if target_fit { v_b } else { v_a };
-        row.viewport.animate_between(
-            &safe_lerp(
-                &zoom_start(&s_a.viewport_rest, &v_a, open_from),
-                &v_b,
-                from_t,
-            ),
-            &v_target,
-            v_target,
-            from_p,
-            spring,
-            shown,
-        );
-        if from_p < 1.0
-            && let Some(bar) = &mut row.bar
-        {
-            let bar_from = bar.frame(from_p);
-            let bar_to = bar.overview;
-            bar.animate_between(&bar_from, &bar_to, bar_to, from_p, spring, shown);
-        }
-        let (p_rest, p_a) = pan_frames(normal.size, s_a.shown_pan());
-        let p_b = pan_frames(fit.size, s_b.shown_pan()).1;
-        let p_target = if target_fit { p_b } else { p_a };
-        row.pan.animate_between(
-            &safe_lerp(&zoom_start(&p_rest, &p_a, open_from), &p_b, from_t),
-            &p_target,
-            p_target,
-            from_p,
-            spring,
-            shown,
-        );
-        let l_a = row_label_rect(&s_a.label, row.label.base);
-        let l_b = row_label_rect(&s_b.label, row.label.base);
-        let l_target = if target_fit { l_b } else { l_a };
-        row.label.rest = l_target;
-        row.label.animate_between(
-            &safe_lerp(&l_a, &l_b, from_t),
-            &l_target,
-            l_target,
-            from_p,
-            spring,
-            shown,
-        );
-    }
-    for (card, ((w_a, _, best_a, rank_a), (w_b, _, best_b, rank_b))) in panel
+    for (card, ((_, _, best_a, rank_a), (_, _, best_b, rank_b))) in panel
         .cards
         .iter_mut()
         .zip(cards_of(normal).zip(cards_of(fit)))
     {
-        let (w_target, best, rank) = if target_fit {
-            (w_b.overview, best_b, rank_b)
+        (card.best, card.rank) = if target_fit {
+            (best_b, rank_b)
         } else {
-            (w_a.overview, best_a, rank_a)
+            (best_a, rank_a)
         };
-        card.best = best;
-        card.rank = rank;
-        card.animated.animate_between(
-            &safe_lerp(
-                &zoom_start(&w_a.rest, &w_a.overview, open_from),
-                &w_b.overview,
-                from_t,
-            ),
-            &w_target,
-            w_target,
-            from_p,
-            spring,
-            shown,
-        );
     }
+    for_each_zoom_layer_mut(panel, normal, fit, from_t, open_from, |layer, f| {
+        if f.open_only && from_p >= 1.0 {
+            return;
+        }
+        let target = if target_fit { f.fit } else { f.normal };
+        if f.is_label {
+            layer.rest = target;
+        }
+        layer.animate_between(&f.mid, &target, target, from_p, spring, shown);
+    });
     panel.root.removeAnimationForKey(fade_key());
 }
 
@@ -1533,86 +1582,16 @@ impl OverviewManager {
         let update_decorations = open_from < 1.0 || clear_animations;
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        for (panel, (normal, fit)) in self.panels.iter().zip(normal.iter().zip(fit.iter())) {
-            if open_from < 1.0 {
-                panel.backdrop.set_rect_at_progress(
-                    &panel.backdrop.frame(eff_p),
-                    eff_p,
-                    clear_animations,
-                    update_decorations,
-                );
-                panel.tint.set_rect_at_progress(
-                    &panel.tint.frame(eff_p),
-                    eff_p,
-                    clear_animations,
-                    update_decorations,
-                );
-            } else if clear_animations {
-                panel.backdrop.stop_animations();
-                panel.tint.stop_animations();
-            }
-            let (c_rest, c_a) = container_frames(normal);
-            let c_b = container_frames(fit).1;
-            panel.container.set_rect_at_progress(
-                &safe_lerp(&zoom_start(&c_rest, &c_a, open_from), &c_b, t),
-                eff_p,
-                clear_animations,
-                update_decorations,
-            );
-            for (row, (s_a, s_b)) in panel.rows.iter().zip(normal.strips.iter().zip(&fit.strips)) {
-                row.viewport.set_rect_at_progress(
-                    &safe_lerp(
-                        &zoom_start(&s_a.viewport_rest, &s_a.viewport_overview, open_from),
-                        &s_b.viewport_overview,
-                        t,
-                    ),
-                    eff_p,
-                    clear_animations,
-                    update_decorations,
-                );
-                if let Some(bar) = &row.bar {
-                    if open_from < 1.0 {
-                        bar.set_rect_at_progress(
-                            &bar.frame(eff_p),
-                            eff_p,
-                            clear_animations,
-                            update_decorations,
-                        );
-                    } else if clear_animations {
-                        bar.stop_animations();
+        for (panel, (normal, fit)) in self.panels.iter_mut().zip(normal.iter().zip(fit.iter())) {
+            for_each_zoom_layer_mut(panel, normal, fit, t, open_from, |layer, f| {
+                if f.open_only && open_from >= 1.0 {
+                    if clear_animations {
+                        layer.stop_animations();
                     }
+                    return;
                 }
-                let (p_rest, p_a) = pan_frames(normal.size, s_a.shown_pan());
-                let p_b = pan_frames(fit.size, s_b.shown_pan()).1;
-                row.pan.set_rect_at_progress(
-                    &safe_lerp(&zoom_start(&p_rest, &p_a, open_from), &p_b, t),
-                    eff_p,
-                    clear_animations,
-                    update_decorations,
-                );
-                let l_a = row_label_rect(&s_a.label, row.label.base);
-                let l_b = row_label_rect(&s_b.label, row.label.base);
-                row.label.set_rect_at_progress(
-                    &safe_lerp(&l_a, &l_b, t),
-                    eff_p,
-                    clear_animations,
-                    update_decorations,
-                );
-            }
-            for (card, ((w_a, ..), (w_b, ..))) in
-                panel.cards.iter().zip(cards_of(normal).zip(cards_of(fit)))
-            {
-                card.animated.set_rect_at_progress(
-                    &safe_lerp(
-                        &zoom_start(&w_a.rest, &w_a.overview, open_from),
-                        &w_b.overview,
-                        t,
-                    ),
-                    eff_p,
-                    clear_animations,
-                    update_decorations,
-                );
-            }
+                layer.set_rect_at_progress(&f.mid, eff_p, clear_animations, update_decorations);
+            });
             if clear_animations {
                 panel.root.removeAnimationForKey(fade_key());
             }
@@ -1655,71 +1634,10 @@ impl OverviewManager {
     ) -> u64 {
         let eff_p = effective_open_progress(open_from, zoom_t);
         self.run_transition(spring, |panels, shown| {
-            for (panel, (normal, fit)) in panels.iter().zip(normal.iter().zip(fit.iter())) {
-                panel.backdrop.animate_close_to(
-                    &panel.backdrop.frame(eff_p),
-                    &panel.backdrop.rest,
-                    eff_p,
-                    spring,
-                    shown,
-                );
-                panel.tint.animate_close_to(
-                    &panel.tint.frame(eff_p),
-                    &panel.tint.rest,
-                    eff_p,
-                    spring,
-                    shown,
-                );
-                let (c_rest, c_a) = container_frames(normal);
-                let c_b = container_frames(fit).1;
-                let c_mid = safe_lerp(&zoom_start(&c_rest, &c_a, open_from), &c_b, zoom_t);
-                panel.container.animate_close_to(
-                    &c_mid,
-                    &panel.container.rest,
-                    eff_p,
-                    spring,
-                    shown,
-                );
-                for (row, (s_a, s_b)) in
-                    panel.rows.iter().zip(normal.strips.iter().zip(&fit.strips))
-                {
-                    let v_mid = safe_lerp(
-                        &zoom_start(&s_a.viewport_rest, &s_a.viewport_overview, open_from),
-                        &s_b.viewport_overview,
-                        zoom_t,
-                    );
-                    row.viewport
-                        .animate_close_to(&v_mid, &row.viewport.rest, eff_p, spring, shown);
-                    if let Some(bar) = &row.bar {
-                        bar.animate_close_to(&bar.frame(eff_p), &bar.rest, eff_p, spring, shown);
-                    }
-                    let (p_rest, p_a) = pan_frames(normal.size, s_a.shown_pan());
-                    let p_b = pan_frames(fit.size, s_b.shown_pan()).1;
-                    let p_mid = safe_lerp(&zoom_start(&p_rest, &p_a, open_from), &p_b, zoom_t);
-                    row.pan
-                        .animate_close_to(&p_mid, &row.pan.rest, eff_p, spring, shown);
-                    let l_a = row_label_rect(&s_a.label, row.label.base);
-                    let l_b = row_label_rect(&s_b.label, row.label.base);
-                    let l_mid = safe_lerp(&l_a, &l_b, zoom_t);
-                    row.label
-                        .animate_close_to(&l_mid, &l_mid, eff_p, spring, shown);
-                }
-                for (card, ((w_a, ..), (w_b, ..))) in
-                    panel.cards.iter().zip(cards_of(normal).zip(cards_of(fit)))
-                {
-                    let w_mid = safe_lerp(
-                        &zoom_start(&w_a.rest, &w_a.overview, open_from),
-                        &w_b.overview,
-                        zoom_t,
-                    );
-                    card.animated.animate_close_to(
-                        &w_mid,
-                        &card.animated.rest,
-                        eff_p,
-                        spring,
-                        shown,
-                    );
-                }
+            for (panel, (normal, fit)) in panels.iter_mut().zip(normal.iter().zip(fit.iter())) {
+                for_each_zoom_layer_mut(panel, normal, fit, zoom_t, open_from, |layer, f| {
+                    layer.animate_close_to(&f.mid, &f.close_to, eff_p, spring, shown);
+                });
                 panel.root.removeAnimationForKey(fade_key());
                 fade_out_at_end(&panel.root, shown);
             }

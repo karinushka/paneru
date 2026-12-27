@@ -5,7 +5,6 @@ use core::ptr::NonNull;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::ops::Deref as _;
 use std::panic::AssertUnwindSafe;
 
 use objc2::rc::{Allocated, Retained, autoreleasepool};
@@ -26,13 +25,11 @@ use super::{
     AssignMode, DesktopBridgeApi, RawDisplaySpaces, STICKY_WINDOW_TAG, SpaceCensus, SpaceError,
     SpaceErrorKind, SpaceId, SpaceKind, WindowServerMeta, resolve_skylight_display_id,
 };
-use crate::manager::Display;
 use crate::manager::skylight::{
     SLSCopyAssociatedWindows, SLSCopyManagedDisplaySpaces, SLSCopySpacesForWindows,
     SLSCopyWindowsWithOptionsAndTags, SLSMainConnectionID, SLSManagedDisplayGetCurrentSpace,
-    SLSWindowIteratorAdvance, SLSWindowIteratorGetTags, SLSWindowIteratorGetWindowID,
-    SLSWindowQueryResultCopyWindows, SLSWindowQueryWindows,
 };
+use crate::manager::{Display, SlsWindowIter};
 use crate::platform::{ConnID, Pid, WinID, WorkspaceId};
 
 const ALL_USER_SPACES_MASK: i32 = 0x7;
@@ -451,37 +448,6 @@ fn all_window_meta() -> Option<HashMap<WinID, WindowServerMeta>> {
     Some(map)
 }
 
-struct SlsWindowIter(CFRetained<CFType>);
-
-impl SlsWindowIter {
-    fn query(cid: ConnID, windows: &[WinID]) -> Option<Self> {
-        let count = isize::try_from(windows.len()).ok()?;
-        if count == 0 {
-            return None;
-        }
-        let arr = win_ids_ns_array(windows);
-        let query_ptr =
-            NonNull::new(unsafe { SLSWindowQueryWindows(cid, as_cf_array(&arr), count) })?;
-        let query = unsafe { CFRetained::from_raw(query_ptr) };
-        let iter_ptr =
-            NonNull::new(unsafe { SLSWindowQueryResultCopyWindows(query.deref().into()) })?;
-        Some(Self(unsafe { CFRetained::from_raw(iter_ptr) }))
-    }
-}
-
-impl Iterator for SlsWindowIter {
-    type Item = (WinID, u64);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if !unsafe { SLSWindowIteratorAdvance(&raw const *self.0) } {
-            return None;
-        }
-        let wid = unsafe { SLSWindowIteratorGetWindowID(&raw const *self.0) };
-        let tags = unsafe { SLSWindowIteratorGetTags(&raw const *self.0) }.cast_unsigned();
-        Some((wid, tags))
-    }
-}
-
 #[derive(Default)]
 struct OperationCache {
     copy_values: OnceCell<Result<&'static AnyClass, SpaceError>>,
@@ -691,18 +657,27 @@ impl DesktopBridgeApi for DesktopBridgeOS {
     }
 
     fn window_is_sticky(&self, window_id: WinID) -> Option<bool> {
-        SlsWindowIter::query(self.cid, &[window_id])?
-            .find(|&(wid, _)| wid == window_id)
-            .map(|(_, tags)| (tags & STICKY_WINDOW_TAG) != 0)
+        let mut iter = SlsWindowIter::query(self.cid, &[window_id])?;
+        while iter.advance() {
+            if iter.window_id() == window_id {
+                return Some((iter.tags().cast_unsigned() & STICKY_WINDOW_TAG) != 0);
+            }
+        }
+        None
     }
 
     fn sticky_windows(&self, windows: &[WinID]) -> HashMap<WinID, bool> {
-        SlsWindowIter::query(self.cid, windows)
-            .map(|iter| {
-                iter.map(|(wid, tags)| (wid, (tags & STICKY_WINDOW_TAG) != 0))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(mut iter) = SlsWindowIter::query(self.cid, windows) else {
+            return HashMap::new();
+        };
+        let mut map = HashMap::with_capacity(windows.len());
+        while iter.advance() {
+            map.insert(
+                iter.window_id(),
+                (iter.tags().cast_unsigned() & STICKY_WINDOW_TAG) != 0,
+            );
+        }
+        map
     }
 
     fn associated_windows(&self, window_id: WinID) -> Result<Vec<WinID>, SpaceError> {

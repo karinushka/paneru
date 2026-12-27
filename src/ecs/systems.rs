@@ -28,11 +28,11 @@ use crate::config::{Config, decorations::BorderRadiusOption};
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, StackItem};
 use crate::ecs::params::{FrameActivity, LayoutMotion, Windows};
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, BruteforceWindows, CommitAfterWrite, DockPosition, FlashMessage,
-    FloatsWhenRestored, FocusedMarker, FullWidthMarker, Initializing, LowPowerMode,
-    MissionControlActive, ParkedTabMarker, PendingPositionWrite, Position, ReadDisplayProperties,
-    RecheckFrameEvent, RecheckPosition, RecheckSize, RestoreWindowState, Scrolling,
-    SendMessageTrigger, SpawnCommandsExt, SystemTheme, Unmanaged, WidthRatio, WindowProperties,
+    ActiveWorkspaceMarker, Bounds, BruteforceWindows, CommitAfterWrite, FlashMessage,
+    FloatsWhenRestored, FocusedMarker, Initializing, LowPowerMode, MissionControlActive,
+    ParkedTabMarker, PendingPositionWrite, Position, ReadDisplayProperties, RecheckFrameEvent,
+    RecheckPosition, RecheckSize, RestoreWindowState, Scrolling, SendMessageTrigger,
+    SpawnCommandsExt, SystemTheme, Unmanaged, WidthRatio, WindowProperties,
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
@@ -266,7 +266,7 @@ type ResizableWindows<'w, 's> = Query<
     Without<LayoutStrip>,
 >;
 
-const ANIAMTE_SNAP_THRESHOLD: f32 = 5.0;
+const ANIMATE_SNAP_THRESHOLD: f32 = 5.0;
 const LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS: u32 = 16;
 const LOOP_MAX_TIMEOUT_LOWPOWER_MS: u32 = 2000;
 // Real events (input, IPC, workspace changes, ...) wake the pump immediately
@@ -361,8 +361,8 @@ pub fn initialise_workspaces(
         if strip.virtual_index != 0 || !seen.insert((strip.id(), child_of.parent())) {
             continue;
         }
-        if let Ok((display, dock)) = displays.get(child_of.parent()) {
-            let viewport_min = display.actual_display_bounds(dock, &config).min;
+        if let Some(viewport) = displays.viewport(child_of.parent(), &config) {
+            let viewport_min = viewport.min;
             if origin.0 != viewport_min {
                 origin.0 = viewport_min;
             }
@@ -998,7 +998,7 @@ impl AnimationProgress {
             self.precise = current.as_vec2();
         }
         self.precise = self.precise.lerp(target.as_vec2(), t);
-        let finished = (target.as_vec2() - self.precise).length() <= ANIAMTE_SNAP_THRESHOLD;
+        let finished = (target.as_vec2() - self.precise).length() <= ANIMATE_SNAP_THRESHOLD;
         self.written = if finished {
             target
         } else {
@@ -1021,18 +1021,32 @@ fn ease_out_factor(rate: f64, delta: f64) -> f32 {
     (1.0 - (-rate * delta).exp()).clamp(0.0, 1.0) as f32
 }
 
-/// This is a Bevy system that runs on `Update`. It smoothly moves windows to their target
-/// positions, as indicated by the `RepositionMarker` component.
-/// Animation speed is controlled by the `animation_speed` in the `Config`.
-/// When a window reaches its target position, the `RepositionMarker` is removed.
-///
-/// # Arguments
-///
-/// * `windows` - A `Populated` query for `(&mut Window, Entity, &RepositionMarker)` components.
-/// * `displays` - A query for all `Display` entities, used to get display bounds and menubar height.
-/// * `time` - The Bevy `Time` resource for calculating delta time.
-/// * `config` - The `Config` resource, used for animation speed.
-/// * `commands` - Bevy commands to remove the `RepositionMarker` when animation is complete.
+fn step_animated_property<Marker: bevy::ecs::component::Component>(
+    entity: Entity,
+    current: &mut IVec2,
+    target: IVec2,
+    reset: bool,
+    t: f32,
+    progress: &mut EntityHashMap<AnimationProgress>,
+    commands: &mut Commands,
+) {
+    let (next, finished) = progress
+        .entry(entity)
+        .or_default()
+        .step(*current, target, t, reset);
+    trace!("entity {entity} source {current} dest {target} t {t:.3} -> {next}");
+    if *current != next {
+        *current = next;
+    }
+    if finished {
+        progress.remove(&entity);
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<Marker>();
+        }
+    }
+}
+
+/// Smoothly moves entities toward their [`RepositionMarker`] target positions.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn animate_entities(
     animate: Populated<(
@@ -1050,42 +1064,20 @@ pub(super) fn animate_entities(
     // `animation_speed` is the decay rate (per second); higher = snappier.
     let t = ease_out_factor(config.animation_speed(), time.delta_secs_f64());
 
-    animate
-        .into_iter()
-        .for_each(|(mut position, entity, marker)| {
-            let origin = &marker.0;
-            let (new_pos, finished) =
-                progress
-                    .entry(entity)
-                    .or_default()
-                    .step(position.0, *origin, t, marker.is_added());
-
-            trace!(
-                "entity {entity} source {} dest {origin} t {t:.3} moving to {new_pos}",
-                position.0,
-            );
-            if position.0 != new_pos {
-                position.0 = new_pos;
-            }
-            if finished {
-                progress.remove(&entity);
-                if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                    entity_commands.try_remove::<RepositionMarker>();
-                }
-            }
-        });
+    for (mut position, entity, marker) in animate {
+        step_animated_property::<RepositionMarker>(
+            entity,
+            &mut position.0,
+            marker.0,
+            marker.is_added(),
+            t,
+            &mut progress,
+            &mut commands,
+        );
+    }
 }
 
-/// Animates window resizing.
-/// This is a Bevy system that runs on `Update`. It resizes windows to their target
-/// dimensions, as indicated by the `ResizeMarker` component.
-/// When a window reaches its target size, the `ResizeMarker` is removed.
-///
-/// # Arguments
-///
-/// * `windows` - A `Populated` query for `(&mut Window, Entity, &ResizeMarker)` components.
-/// * `active_display` - An `ActiveDisplay` system parameter providing immutable access to the active display.
-/// * `commands` - Bevy commands to remove the `ResizeMarker` when resizing is complete.
+/// Smoothly resizes entities toward their [`ResizeMarker`] target dimensions.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn animate_resize_entities(
     animate: Populated<(
@@ -1099,33 +1091,19 @@ pub(super) fn animate_resize_entities(
     mut progress: Local<EntityHashMap<AnimationProgress>>,
 ) {
     progress.retain(|entity, _| animate.contains(*entity));
-    // Matches animate_entities: exponential ease-out, frame-rate independent.
     let t = ease_out_factor(config.animation_speed(), time.delta_secs_f64());
 
-    animate
-        .into_iter()
-        .for_each(|(mut bounds, entity, marker)| {
-            let size = &marker.0;
-            let (new_size, finished) =
-                progress
-                    .entry(entity)
-                    .or_default()
-                    .step(bounds.0, *size, t, marker.is_added());
-
-            trace!(
-                "entity {entity} source {} dest {size} t {t:.3} resizing to {new_size}",
-                bounds.0,
-            );
-            if bounds.0 != new_size {
-                bounds.0 = new_size;
-            }
-            if finished {
-                progress.remove(&entity);
-                if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                    entity_commands.try_remove::<ResizeMarker>();
-                }
-            }
-        });
+    for (mut bounds, entity, marker) in animate {
+        step_animated_property::<ResizeMarker>(
+            entity,
+            &mut bounds.0,
+            marker.0,
+            marker.is_added(),
+            t,
+            &mut progress,
+            &mut commands,
+        );
+    }
 }
 
 /// Republishes the pointer, gesture, and overview events onto [`InputEvent`]
@@ -1278,7 +1256,7 @@ pub(crate) fn window_resized_update_frame(
     mut rechecks: MessageReader<RecheckFrameEvent>,
     mut windows: ResizableWindows,
     mut workspaces: Query<(&LayoutStrip, &mut Position, Option<&ChildOf>)>,
-    displays: Query<(&Display, Option<&DockPosition>)>,
+    displays: DisplayViewports,
     drag: Res<crate::ecs::drag::WindowDrag>,
     time: Res<Time>,
     config: Res<Config>,
@@ -1349,16 +1327,13 @@ pub(crate) fn window_resized_update_frame(
             // the window, an app's own among them, don't replace the share.
             if old_frame.width() != new_frame.width()
                 && drag.resizing_by_hand(entity, time.elapsed())
-                && let Some((strip, _, Some(parent))) = active_strip.as_ref()
-                && let Ok((display, dock)) = displays.get(parent.parent())
+                && let Some((strip, _, parent)) = active_strip.as_ref()
+                && let Some(viewport) = displays.viewport_of(*parent, &config)
             {
-                let viewport = display.actual_display_bounds(dock, &config).width();
-                let share = f64::from(new_frame.width()) / f64::from(viewport);
+                let share = f64::from(new_frame.width()) / f64::from(viewport.width());
                 for member in strip.column_members(entity) {
                     commands.set_width_share(member, share);
-                    if let Ok(mut entity_commands) = commands.get_entity(member) {
-                        entity_commands.try_remove::<FullWidthMarker>();
-                    }
+                    commands.clear_full_width(member);
                 }
             }
         }
@@ -1891,17 +1866,10 @@ pub(super) fn update_overlays(
     }
 
     // Find the focused managed window's absolute CG frame.
-    let frame = window.frame();
-    let (h_pad, v_pad) = (window.horizontal_padding(), window.vertical_padding());
+    let frame = window.visual_frame();
     let focused_abs_cg = Some(NSRect::new(
-        NSPoint::new(
-            f64::from(frame.min.x + h_pad),
-            f64::from(frame.min.y + v_pad),
-        ),
-        NSSize::new(
-            f64::from(frame.width() - 2 * h_pad),
-            f64::from(frame.height() - 2 * v_pad),
-        ),
+        NSPoint::new(f64::from(frame.min.x), f64::from(frame.min.y)),
+        NSSize::new(f64::from(frame.width()), f64::from(frame.height())),
     ));
 
     let border_params = if border_enabled {
@@ -1948,7 +1916,7 @@ pub(super) fn update_overlays(
 /// display's active workspace.
 pub(super) fn update_tab_indicators(
     active_strips: Query<(Has<Scrolling>, &LayoutStrip, &ChildOf), With<ActiveWorkspaceMarker>>,
-    displays: Query<(&Display, Option<&crate::ecs::DockPosition>)>,
+    displays: DisplayViewports,
     windows: Windows,
     tab_indicator_mgr: Option<NonSendMut<TabIndicatorManager>>,
     mission_control_active: Res<MissionControlActive>,
@@ -1979,10 +1947,9 @@ pub(super) fn update_tab_indicators(
         if swiping || !strip.has_tabbed_stacks() || strip.is_fullscreen() {
             continue;
         }
-        let Ok((display, dock)) = displays.get(child_of.parent()) else {
+        let Some(viewport) = displays.viewport_of(Some(child_of), &config) else {
             continue;
         };
-        let viewport = display.actual_display_bounds(dock, &config);
         for column in strip.columns() {
             let Column::Stack(items) = column else {
                 continue;
@@ -1999,13 +1966,7 @@ pub(super) fn update_tab_indicators(
 
             // `Window::frame()` includes padding; strip it as `update_overlays`
             // does, or the indicator drifts toward the neighboring column.
-            let frame = active_window.frame();
-            let h_pad = active_window.horizontal_padding();
-            let v_pad = active_window.vertical_padding();
-            let column_rect = IRect::from_corners(
-                frame.min + Origin::new(h_pad, v_pad),
-                frame.max - Origin::new(h_pad, v_pad),
-            );
+            let column_rect = active_window.visual_frame();
 
             // Skip columns scrolled out of the viewport (beyond the
             // off-screen sliver).
@@ -2056,6 +2017,44 @@ type ShrinkingWindows<'w, 's> = Populated<
     ),
 >;
 
+/// Runs `action` inside an `autoreleasepool` for every entity in `selected` —
+/// inline when there is a single target (avoiding task-pool overhead) and in
+/// 1-window-per-task parallel batches when multiple AX IPC calls must overlap.
+fn commit_selected_windows<D, F>(
+    query: &mut Populated<D, F>,
+    selected: &EntityHashSet,
+    entity_of: impl Fn(&D::Item<'_, '_>) -> Entity + Sync,
+    action: impl Fn(D::Item<'_, '_>) + Sync,
+) where
+    D: bevy::ecs::query::QueryData + bevy::ecs::query::IterQueryData,
+    F: bevy::ecs::query::QueryFilter,
+{
+    match selected.len() {
+        0 => {}
+        1 => {
+            if let Some(&entity) = selected.iter().next()
+                && let Ok(item) = query.get_mut(entity)
+            {
+                objc2::rc::autoreleasepool(|_| action(item));
+            }
+        }
+        _ => {
+            // `par_iter_mut` runs on `ComputeTaskPool` worker threads, which have
+            // no `CFRunLoop` to drain autorelease pools. Force 1 window per task:
+            // each AX call is I/O-bound (0.5-50 ms), so coarse batching would
+            // serialize fast apps behind a slow app in the same batch.
+            query
+                .par_iter_mut()
+                .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
+                .for_each(|item| {
+                    if selected.contains(&entity_of(&item)) {
+                        objc2::rc::autoreleasepool(|_| action(item));
+                    }
+                });
+        }
+    }
+}
+
 /// Shrinks any axis getting smaller before [`commit_window_position`] moves a
 /// window whose `Position` and `Bounds` both changed on the same tick.
 ///
@@ -2069,10 +2068,9 @@ type ShrinkingWindows<'w, 's> = Populated<
 pub(super) fn commit_window_shrink(
     drag: Res<crate::ecs::drag::WindowDrag>,
     mut shrinking_windows: ShrinkingWindows,
-    mut to_shrink: Local<Vec<(Entity, Size)>>,
-    mut targets: Local<EntityHashMap<Size>>,
+    mut selected: Local<EntityHashSet>,
 ) {
-    to_shrink.clear();
+    selected.clear();
     for (entity, window, bounds) in &shrinking_windows {
         if drag.holds(entity) {
             continue;
@@ -2080,30 +2078,18 @@ pub(super) fn commit_window_shrink(
         let current = window.frame().size();
         let pre_size = current.min(bounds.0);
         if pre_size != current && pre_size.x > 0 && pre_size.y > 0 {
-            to_shrink.push((entity, pre_size));
+            selected.insert(entity);
         }
     }
-    match to_shrink.as_slice() {
-        [] => {}
-        &[(entity, pre_size)] => {
-            if let Ok((_, mut window, _)) = shrinking_windows.get_mut(entity) {
-                objc2::rc::autoreleasepool(|_| window.resize(pre_size));
-            }
-        }
-        _ => {
-            targets.clear();
-            targets.extend(to_shrink.drain(..));
-            let targets = &*targets;
-            shrinking_windows
-                .par_iter_mut()
-                .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-                .for_each(|(entity, mut window, _)| {
-                    if let Some(&pre_size) = targets.get(&entity) {
-                        objc2::rc::autoreleasepool(|_| window.resize(pre_size));
-                    }
-                });
-        }
-    }
+    commit_selected_windows(
+        &mut shrinking_windows,
+        &selected,
+        |&(entity, ..)| entity,
+        |(_, mut window, bounds)| {
+            let pre_size = window.frame().size().min(bounds.0);
+            window.resize(pre_size);
+        },
+    );
 }
 
 type MovedWindows<'w, 's> = Populated<
@@ -2181,31 +2167,12 @@ pub(super) fn commit_window_position(
             entity_commands.try_insert(PendingPositionWrite);
         }
     }
-    if resizing.is_empty() {
-        return;
-    }
-    if resizing.len() == 1
-        && let Some(&entity) = resizing.iter().next()
-        && let Ok((_, mut window, position, ..)) = moved_windows.get_mut(entity)
-    {
-        objc2::rc::autoreleasepool(|_| window.reposition(position.0));
-        return;
-    }
-
-    // `par_iter_mut` runs on `ComputeTaskPool` worker threads, which have no
-    // `CFRunLoop` of their own to drain thread-local autorelease pools.
-    // Force 1 window per task: each `reposition` is an I/O-bound cross-process
-    // AX IPC call (0.5-50 ms), so Bevy's default coarse batching would serialize
-    // fast apps behind a slow app in the same batch.
-    let resizing = &*resizing;
-    moved_windows
-        .par_iter_mut()
-        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-        .for_each(|(entity, mut window, position, ..)| {
-            if resizing.contains(&entity) {
-                objc2::rc::autoreleasepool(|_| window.reposition(position.0));
-            }
-        });
+    commit_selected_windows(
+        &mut moved_windows,
+        &resizing,
+        |&(entity, ..)| entity,
+        |(_, mut window, position, ..)| window.reposition(position.0),
+    );
 }
 
 /// Drops [`CommitAfterWrite`] once the commits above have acted on it.
@@ -2379,25 +2346,12 @@ pub(super) fn commit_window_size(
             to_resize.insert(entity);
         }
     }
-    if to_resize.is_empty() {
-        return;
-    }
-    if to_resize.len() == 1
-        && let Some(&entity) = to_resize.iter().next()
-        && let Ok((_, mut window, size, ..)) = resized_windows.get_mut(entity)
-    {
-        objc2::rc::autoreleasepool(|_| window.resize(size.0));
-        return;
-    }
-    let to_resize = &*to_resize;
-    resized_windows
-        .par_iter_mut()
-        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-        .for_each(|(entity, mut window, size, ..)| {
-            if to_resize.contains(&entity) {
-                objc2::rc::autoreleasepool(|_| window.resize(size.0));
-            }
-        });
+    commit_selected_windows(
+        &mut resized_windows,
+        &to_resize,
+        |&(entity, ..)| entity,
+        |(_, mut window, size, ..)| window.resize(size.0),
+    );
 }
 
 /// Re-enables `AXEnhancedUserInterface` on apps whose windows stopped moving.
@@ -2738,10 +2692,7 @@ pub(crate) fn regroup_stray_native_tabs(
     let Some((mut strip, parent)) = workspaces.iter_mut().next() else {
         return;
     };
-    let Some(viewport) = parent
-        .and_then(|parent| displays.get(parent.parent()).ok())
-        .map(|(display, dock)| display.actual_display_bounds(dock, &config))
-    else {
+    let Some(viewport) = displays.viewport_of(parent, &config) else {
         return;
     };
 

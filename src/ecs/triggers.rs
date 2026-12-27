@@ -731,42 +731,25 @@ pub(super) fn dispatch_application_messages(
     for event in messages.read() {
         match &event {
             Event::WindowMinimized { window_id } => {
-                if let Some((_, entity)) = find_window(*window_id)
-                    && let Ok(mut entity_commands) = commands.get_entity(entity)
-                {
-                    // A repeated notification keeps the marker. A floating
-                    // window remembers to float on restore; a hidden window
-                    // keeps whatever restore state it already carried; a tiled
-                    // window clears any stale marker.
-                    match unmanaged_of(entity) {
-                        Some(Unmanaged::Minimized) => {}
-                        Some(Unmanaged::Floating) => {
-                            entity_commands.try_insert((Unmanaged::Minimized, FloatsWhenRestored));
-                        }
-                        Some(Unmanaged::Hidden) => {
-                            entity_commands.try_insert(Unmanaged::Minimized);
-                        }
-                        None => {
-                            entity_commands
-                                .try_remove::<FloatsWhenRestored>()
-                                .try_insert(Unmanaged::Minimized);
-                        }
-                    }
+                if let Some((_, entity)) = find_window(*window_id) {
+                    suspend_window_management(
+                        entity,
+                        Unmanaged::Minimized,
+                        unmanaged_of(entity),
+                        &mut commands,
+                    );
                 }
             }
 
             Event::WindowDeminimized { window_id } => {
-                if let Some((_, entity)) = find_window(*window_id)
-                    && matches!(unmanaged_of(entity), Some(Unmanaged::Minimized))
-                    && let Ok(mut entity_commands) = commands.get_entity(entity)
-                {
-                    if floats_when_restored.contains(entity) {
-                        entity_commands
-                            .try_remove::<FloatsWhenRestored>()
-                            .try_insert(Unmanaged::Floating);
-                    } else {
-                        entity_commands.try_remove::<Unmanaged>();
-                    }
+                if let Some((_, entity)) = find_window(*window_id) {
+                    restore_unmanaged_window(
+                        entity,
+                        Unmanaged::Minimized,
+                        unmanaged_of(entity),
+                        &floats_when_restored,
+                        &mut commands,
+                    );
                 }
             }
 
@@ -776,20 +759,13 @@ pub(super) fn dispatch_application_messages(
                     warn!("Unable to find with pid {pid}");
                     continue;
                 };
-                for entity in children {
-                    if let Ok(mut entity_commands) = commands.get_entity(*entity) {
-                        match unmanaged_of(*entity) {
-                            Some(Unmanaged::Hidden | Unmanaged::Minimized) => {}
-                            Some(Unmanaged::Floating) => {
-                                entity_commands.try_insert((Unmanaged::Hidden, FloatsWhenRestored));
-                            }
-                            None => {
-                                entity_commands
-                                    .try_remove::<FloatsWhenRestored>()
-                                    .try_insert(Unmanaged::Hidden);
-                            }
-                        }
-                    }
+                for &entity in children {
+                    suspend_window_management(
+                        entity,
+                        Unmanaged::Hidden,
+                        unmanaged_of(entity),
+                        &mut commands,
+                    );
                 }
             }
 
@@ -799,25 +775,84 @@ pub(super) fn dispatch_application_messages(
                     warn!("Unable to find application with pid {pid}");
                     continue;
                 };
-                for entity in children {
+                for &entity in children {
                     // Only restore windows that were hidden by the app hide/show cycle.
                     // Preserve Minimized states and restore Floating windows as floating.
-                    if matches!(unmanaged_of(*entity), Some(Unmanaged::Hidden))
-                        && let Ok(mut entity_commands) = commands.get_entity(*entity)
-                    {
-                        if floats_when_restored.contains(*entity) {
-                            entity_commands
-                                .try_remove::<FloatsWhenRestored>()
-                                .try_insert(Unmanaged::Floating);
-                        } else {
-                            entity_commands.try_remove::<Unmanaged>();
-                        }
-                    }
+                    restore_unmanaged_window(
+                        entity,
+                        Unmanaged::Hidden,
+                        unmanaged_of(entity),
+                        &floats_when_restored,
+                        &mut commands,
+                    );
                 }
             }
             _ => (),
         }
     }
+}
+
+/// Transitions `entity` into `target` (`Unmanaged::Minimized` or
+/// `Unmanaged::Hidden`), preserving [`FloatsWhenRestored`] when floating (or
+/// when transitioning from hidden to minimized) and clearing stale markers when
+/// tiled.
+fn suspend_window_management(
+    entity: Entity,
+    target: Unmanaged,
+    current: Option<&Unmanaged>,
+    commands: &mut Commands,
+) {
+    let Ok(mut entity_commands) = commands.get_entity(entity) else {
+        return;
+    };
+    match (current, target) {
+        (Some(cur), _) if *cur == target => {}
+        (Some(Unmanaged::Floating), _) => {
+            entity_commands.try_insert((target, FloatsWhenRestored));
+        }
+        (Some(Unmanaged::Hidden), Unmanaged::Minimized) => {
+            entity_commands.try_insert(target);
+        }
+        (None, _) => {
+            entity_commands
+                .try_remove::<FloatsWhenRestored>()
+                .try_insert(target);
+        }
+        // Preserve `Unmanaged::Minimized` when the owning app hides.
+        _ => {}
+    }
+}
+
+/// Restores `entity` when its current [`Unmanaged`] state matches `expected`,
+/// returning it to [`Unmanaged::Floating`] if [`FloatsWhenRestored`] was set.
+fn restore_unmanaged_window(
+    entity: Entity,
+    expected: Unmanaged,
+    current: Option<&Unmanaged>,
+    floats_when_restored: &Query<(), With<FloatsWhenRestored>>,
+    commands: &mut Commands,
+) {
+    if current == Some(&expected)
+        && let Ok(mut entity_commands) = commands.get_entity(entity)
+    {
+        if floats_when_restored.contains(entity) {
+            entity_commands
+                .try_remove::<FloatsWhenRestored>()
+                .try_insert(Unmanaged::Floating);
+        } else {
+            entity_commands.try_remove::<Unmanaged>();
+        }
+    }
+}
+
+/// Computes `(origin, size)` for a floating window rule's `grid` ratios within
+/// `bounds`.
+fn grid_rect(bounds: IRect, (rx, ry, rw, rh): (f64, f64, f64, f64)) -> (Origin, Size) {
+    let x = bounds.min.x + round_px(f64::from(bounds.width()) * rx);
+    let y = bounds.min.y + round_px(f64::from(bounds.height()) * ry);
+    let w = round_px(f64::from(bounds.width()) * rw);
+    let h = round_px(f64::from(bounds.height()) * rh);
+    (Origin::new(x, y), Size::new(w, h))
 }
 
 fn clamp_origin_to_bounds(origin: IRect, size: Size, bounds: IRect) -> IRect {
@@ -924,13 +959,10 @@ pub(super) fn window_unmanaged_trigger(
     // removal below still has to run.
     if parked_out_of_view {
         debug!("Entity {entity} is floating on a hidden virtual row, keeping its frame.");
-    } else if let Some((rx, ry, rw, rh)) = properties.grid_ratios() {
-        let x = display_bounds.min.x + round_px(f64::from(display_bounds.width()) * rx);
-        let y = display_bounds.min.y + round_px(f64::from(display_bounds.height()) * ry);
-        let w = round_px(f64::from(display_bounds.width()) * rw);
-        let h = round_px(f64::from(display_bounds.height()) * rh);
-        ctx.commands.reposition_entity(entity, Origin::new(x, y));
-        ctx.commands.resize_entity(entity, Size::new(w, h));
+    } else if let Some(ratios) = properties.grid_ratios() {
+        let (origin, size) = grid_rect(display_bounds, ratios);
+        ctx.commands.reposition_entity(entity, origin);
+        ctx.commands.resize_entity(entity, size);
     } else if initializing.is_none() && !properties.floating(window) {
         let max_width = display_bounds.width() * UNMANAGED_MAX_SCREEN_RATIO_NUM
             / UNMANAGED_MAX_SCREEN_RATIO_DEN;
@@ -1453,13 +1485,8 @@ pub(super) fn spawn_window_trigger(
         let role = window.role().ok();
         let subrole = window.subrole().ok();
         let app_name = app.name().to_string();
-        let bundle_id = app.bundle_id().unwrap_or_default().clone();
-        let window_frame = crate::types::state::Frame {
-            x: frame.min.x,
-            y: frame.min.y,
-            width: frame.width(),
-            height: frame.height(),
-        };
+        let bundle_id = app.bundle_id().unwrap_or_default();
+        let window_frame = crate::util::frame_from_irect(frame);
 
         // Insert the window into the internal Bevy state.
         // This insertion triggers window attributes observer.
@@ -1548,14 +1575,10 @@ pub(super) fn apply_window_defaults(
         // Do not add padding to floating windows.
         if properties.floating(window) {
             // Skip grid_ratios during init: we don't know this window's display.
-            if !initializing && let Some((rx, ry, rw, rh)) = properties.grid_ratios() {
-                let bounds = active_display.actual_bounds(&config);
-                let x = bounds.min.x + round_px(f64::from(bounds.width()) * rx);
-                let y = bounds.min.y + round_px(f64::from(bounds.height()) * ry);
-                let w = round_px(f64::from(bounds.width()) * rw);
-                let h = round_px(f64::from(bounds.height()) * rh);
-                window.reposition(Origin::new(x, y));
-                window.resize(Size::new(w, h));
+            if !initializing && let Some(ratios) = properties.grid_ratios() {
+                let (origin, size) = grid_rect(active_display.actual_bounds(&config), ratios);
+                window.reposition(origin);
+                window.resize(size);
             }
             continue;
         }
@@ -1628,7 +1651,7 @@ fn home_strip(
         let target = strips
             .iter()
             .filter(|(_, other, _, _)| other.id() == strip.id() && !other.is_fullscreen())
-            .min_by_key(|(_, other, _, selected)| (!selected, other.virtual_index))
+            .min_by_key(|(_, other, _, selected)| other.priority_key(*selected))
             .map(|(entity, _, _, _)| entity);
         if let Some(entity) = target {
             return Some((*entity, false));

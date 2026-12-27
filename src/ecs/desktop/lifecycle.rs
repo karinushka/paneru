@@ -1,6 +1,5 @@
 //! Native Desktop lifecycle operations (`Create`, `Destroy`, `Reorder`, `Swap`).
 
-use bevy::ecs::entity::Entity;
 use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{debug, warn};
 
@@ -10,10 +9,9 @@ use super::ops::{
 };
 use super::{
     ConfirmCondition, PendingDesktopOp, PostConfirmAction, flash_unavailable_once,
-    refresh_census_from_bridge, select_desktop_strip, spawn_desktop_strip,
+    migrate_space_strips, refresh_census_from_bridge,
 };
 use crate::commands::DesktopTarget;
-use crate::ecs::layout::LayoutStrip;
 use crate::manager::spaces::{
     DesktopBridge, DisplaySpaces, SpaceCensus, SpaceErrorKind, SpaceId, SpaceRecord,
 };
@@ -113,59 +111,6 @@ fn inspect_space_windows_for_destroy(
         }
     }
     Ok(app_windows)
-}
-
-/// Drains all tiled columns from `source_space`'s strips (in `virtual_index`
-/// order) and appends them onto `survivor_space`'s selected strip.
-fn migrate_strips_to_survivor(
-    source_space: SpaceId,
-    survivor_space: SpaceId,
-    display_id: CGDirectDisplayID,
-    world: &mut DesktopOpWorld,
-) -> Option<Entity> {
-    let raw_src = source_space.get();
-    let raw_dst = survivor_space.get();
-    let mut source_entities: Vec<(u32, Entity)> = world
-        .strips
-        .iter()
-        .filter(|(_, s, _, _, _)| s.id() == raw_src && s.len() > 0)
-        .map(|(entity, s, _, _, _)| (s.virtual_index, entity))
-        .collect();
-    if source_entities.is_empty() {
-        return None;
-    }
-    source_entities.sort_unstable_by_key(|(v, _)| *v);
-
-    let mut combined = LayoutStrip::new(raw_dst, 0);
-    for (_, src_entity) in source_entities {
-        if let Ok((_, mut src_strip, _, _, _)) = world.strips.get_mut(src_entity) {
-            combined.append_strip(&mut src_strip);
-        }
-    }
-    let migrated_first = combined.first();
-    if combined.len() == 0 {
-        return None;
-    }
-
-    let existing_dest = select_desktop_strip(
-        world.strips.iter().map(|(e, s, _, _, sel)| (e, s, sel)),
-        raw_dst,
-    );
-    if let Some(dest_entity) = existing_dest {
-        if let Ok((_, mut dest_strip, _, _, _)) = world.strips.get_mut(dest_entity) {
-            dest_strip.append_strip(&mut combined);
-        }
-    } else {
-        spawn_desktop_strip(
-            combined,
-            display_id,
-            &world.displays,
-            &world.config,
-            false,
-            &mut world.commands,
-        );
-    }
-    migrated_first
 }
 
 /// Destroys an ordinary Desktop (`type == 0`, §5.5). When targeting the active
@@ -295,7 +240,15 @@ fn destroy_inactive_desktop(
         .map(|s| s.id)
         .or_else(|| adjacent_desktop(disp, dest.id).map(|s| s.id));
     if let Some(survivor_id) = survivor {
-        migrate_strips_to_survivor(dest.id, survivor_id, disp.display_id, world);
+        migrate_space_strips(
+            dest.id,
+            survivor_id,
+            disp.display_id,
+            &mut world.strips,
+            &world.displays,
+            &world.config,
+            &mut world.commands,
+        );
     }
     world.pending.push(PendingDesktopOp::new(
         format!("destroy desktop {}", dest.id),

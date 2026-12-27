@@ -23,6 +23,38 @@ use crate::{
     platform::{OSStatus, WinID},
 };
 
+/// Writes `value` as pretty-printed JSON to `path` via a sibling `.json.tmp`
+/// file and atomic rename so a crash mid-save never truncates the previous file.
+pub fn write_json_atomic<T: serde::Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, json)?;
+    std::fs::rename(tmp_path, path)
+}
+
+/// Half-open point-in-rect containment (`min <= point < max` on both axes).
+#[must_use]
+pub fn rect_contains(rect: bevy::math::IRect, point: crate::manager::Origin) -> bool {
+    (rect.min.x..rect.max.x).contains(&point.x) && (rect.min.y..rect.max.y).contains(&point.y)
+}
+
+/// Converts an ECS [`bevy::math::IRect`] to the wire/query [`crate::types::state::Frame`].
+#[must_use]
+pub fn frame_from_irect(rect: bevy::math::IRect) -> crate::types::state::Frame {
+    crate::types::state::Frame {
+        x: rect.min.x,
+        y: rect.min.y,
+        width: rect.width(),
+        height: rect.height(),
+    }
+}
+
 /// Converts a floating-point pixel measurement into whole pixels.
 ///
 /// Rounds rather than truncates, since truncating biases every derived

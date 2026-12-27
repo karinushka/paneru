@@ -131,7 +131,7 @@ pub struct SavedWindow {
 // These wire-format types live in the shared `paneru_shared_types` crate;
 // aliased here to the names the rest of the daemon already uses.
 pub use crate::types::state::{
-    ActiveState as PaneruActiveState, DesktopKindState, DesktopState as PaneruDesktopState, Frame,
+    ActiveState as PaneruActiveState, DesktopKindState, DesktopState as PaneruDesktopState,
     QueryState as PaneruQueryState, StateEvent, StateQueryKind,
     VirtualWorkspaceState as PaneruVirtualWorkspaceState, WindowState as PaneruWindowState,
 };
@@ -346,17 +346,7 @@ impl PaneruState {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), std::io::Error> {
-        let json = serde_json::to_string_pretty(self).map_err(|e| {
-            error!("Failed to serialize state: {e}");
-            std::io::Error::other(e)
-        })?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, json)?;
-        fs::rename(tmp_path, path)?;
-        Ok(())
+        crate::util::write_json_atomic(path, self)
     }
 
     pub fn load_from_file(path: &Path) -> Option<Self> {
@@ -452,11 +442,8 @@ impl QueryStateParams<'_, '_> {
     }
 
     /// Builds the state document from the current world.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the window manager cannot enumerate a workspace.
-    pub fn extract(&self) -> crate::errors::Result<PaneruQueryState> {
+    #[must_use]
+    pub fn extract(&self) -> PaneruQueryState {
         let mut doc = PaneruQueryState::extract(
             &self.workspaces,
             &self.displays,
@@ -464,7 +451,7 @@ impl QueryStateParams<'_, '_> {
             &self.apps,
             &self.window_manager,
             &self.config,
-        )?;
+        );
         if let Some(census) = self.desktop_census.as_deref() {
             doc.active.desktop_number = doc
                 .active
@@ -472,7 +459,7 @@ impl QueryStateParams<'_, '_> {
                 .and_then(|ws| census.desktop_number(ws));
             doc.desktops = extract_desktop_states(&census.0);
         }
-        Ok(doc)
+        doc
     }
 }
 
@@ -504,8 +491,8 @@ fn extract_desktop_states(census: &crate::manager::spaces::SpaceCensus) -> Vec<P
 /// windows, this keeps the strip's column structure — needed for `ws:swap`,
 /// `ws:east`, `ws:stack` and friends to know what is beside what.
 impl QueryStateParams<'_, '_> {
-    #[allow(clippy::unnecessary_wraps)]
-    pub fn extract_window_set(&self) -> crate::errors::Result<WindowSet> {
+    #[must_use]
+    pub fn extract_window_set(&self) -> WindowSet {
         use crate::types::windowset::{ColumnSet, DisplaySet, WorkspaceSet};
 
         let focused_entity = self.windows.focused().map(|(_, entity)| entity);
@@ -602,12 +589,7 @@ impl QueryStateParams<'_, '_> {
                 workspaces.sort_by_key(|workspace| workspace.number);
                 DisplaySet {
                     id: display.id(),
-                    frame: Frame {
-                        x: bounds.min.x,
-                        y: bounds.min.y,
-                        width: bounds.width(),
-                        height: bounds.height(),
-                    },
+                    frame: crate::util::frame_from_irect(bounds),
                     active,
                     workspaces: std::sync::Arc::new(workspaces),
                 }
@@ -617,7 +599,7 @@ impl QueryStateParams<'_, '_> {
         let focused = focused_entity
             .and_then(|entity| self.windows.get(entity))
             .map(|window| window.id());
-        Ok(WindowSet::new(displays, focused))
+        WindowSet::new(displays, focused)
     }
 
     /// One window, as a script sees it. `None` for an entity that is no longer
@@ -646,12 +628,7 @@ impl QueryStateParams<'_, '_> {
             title: window.title().unwrap_or_default(),
             role: window.role().ok(),
             subrole: window.subrole().ok(),
-            frame: frame.map(|frame| Frame {
-                x: frame.min.x,
-                y: frame.min.y,
-                width: frame.width(),
-                height: frame.height(),
-            }),
+            frame: frame.map(crate::util::frame_from_irect),
             floating: matches!(unmanaged, Some(Unmanaged::Floating)),
             managed: unmanaged.is_none(),
             visible,
@@ -707,7 +684,7 @@ pub trait QueryState: std::marker::Sized {
         apps: &Query<&Application>,
         window_manager: &WindowManager,
         config: &Config,
-    ) -> crate::errors::Result<Self>;
+    ) -> Self;
 }
 
 /// Builds the query/subscribe state document from the ECS world.
@@ -715,7 +692,7 @@ pub trait QueryState: std::marker::Sized {
 /// A free function rather than an inherent method because [`PaneruQueryState`]
 /// belongs to the shared protocol crate, which knows nothing about the ECS.
 impl QueryState for PaneruQueryState {
-    #[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+    #[allow(clippy::too_many_lines)]
     fn extract(
         workspaces: &Query<(
             &ChildOf,
@@ -728,7 +705,7 @@ impl QueryState for PaneruQueryState {
         apps: &Query<&Application>,
         window_manager: &WindowManager,
         config: &Config,
-    ) -> crate::errors::Result<Self> {
+    ) -> Self {
         let focused_entity = windows.focused().map(|(_, entity)| entity);
         let sliver_width = config.sliver_width();
 
@@ -805,12 +782,7 @@ impl QueryState for PaneruQueryState {
                         focused: focused_entity == Some(entity),
                         floating,
                         display_id: visibility.map(|(display_id, _)| display_id),
-                        frame: frame.map(|frame| Frame {
-                            x: frame.min.x,
-                            y: frame.min.y,
-                            width: frame.width(),
-                            height: frame.height(),
-                        }),
+                        frame: frame.map(crate::util::frame_from_irect),
                         visible: visibility.is_some_and(|(_, visible)| visible),
                         column,
                         row,
@@ -878,13 +850,13 @@ impl QueryState for PaneruQueryState {
         virtual_workspaces
             .sort_by_key(|workspace| (workspace.native_workspace_id, workspace.number));
 
-        Ok(PaneruQueryState {
+        PaneruQueryState {
             version: 1,
             timestamp: now_timestamp(),
             active,
             virtual_workspaces,
             desktops: Vec::new(),
-        })
+        }
     }
 }
 

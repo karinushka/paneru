@@ -20,13 +20,14 @@ use crate::commands::{Command, MoveFocus, Operation, schedule_cross_display_resi
 use crate::config::Config;
 use crate::ecs::drag::ColumnInTransit;
 use crate::ecs::layout::{
-    Column, DisplayViewports, PARKED_STRIP_SLIVER, RemovableStrips, compensate_left_removal,
+    Column, DisplayViewports, PARKED_STRIP_SLIVER, RemovableStrips, adopt_column_width_share,
+    compensate_left_removal, resize_column_width,
 };
 use crate::ecs::params::{LayoutMotion, Windows};
 use crate::ecs::workspace::{PreviousStripPosition, VirtualMoveMarker};
 use crate::ecs::{
-    FocusedMarker, FullWidthMarker, RepositionMarker, ReshuffleAroundMarker, ResizeAnchor,
-    Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Unmanaged,
+    FocusedMarker, RepositionMarker, ReshuffleAroundMarker, ResizeAnchor, Scrolling,
+    SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Unmanaged,
 };
 use crate::events::{Event, Reply};
 use crate::manager::{Origin, Size, WindowManager};
@@ -394,25 +395,19 @@ fn apply(
             }));
         }
 
-        LayoutOp::SetFloating { floating, .. } => {
-            let entity = entity.expect("SetFloating names a window");
+        LayoutOp::SetFloating { .. } | LayoutOp::SetManaged { .. } => {
+            let floating = match *op {
+                LayoutOp::SetFloating { floating, .. } => floating,
+                LayoutOp::SetManaged { managed, .. } => !managed,
+                _ => unreachable!(),
+            };
+            let entity = entity.expect("SetFloating/SetManaged names a window");
             if floating {
                 batch.floated.insert(entity);
             } else {
                 batch.floated.remove(&entity);
             }
             set_floating(entity, floating, workspaces, commands);
-            batch.notify_subscribers = true;
-        }
-
-        LayoutOp::SetManaged { managed, .. } => {
-            let entity = entity.expect("SetManaged names a window");
-            if managed {
-                batch.floated.remove(&entity);
-            } else {
-                batch.floated.insert(entity);
-            }
-            set_floating(entity, !managed, workspaces, commands);
             batch.notify_subscribers = true;
         }
 
@@ -455,26 +450,11 @@ fn apply(
             }
             // Any other window is resized here, against the usable width of
             // the display its strip is on, and given that share.
-            let Some(viewport) = item
-                .child_of
-                .and_then(|parent| displays.viewports.get(parent.parent()).ok())
-                .map(|(display, dock)| display.actual_display_bounds(dock, config))
-            else {
+            let Some(viewport) = displays.viewports.viewport_of(item.child_of, config) else {
                 return Err("the strip is on no display".into());
             };
             let width = round_px(ratio * f64::from(viewport.width()));
-            // Stacked siblings share a column, and so its width.
-            for member in item.strip.column_members(entity) {
-                if let Some(size) = windows.size(member) {
-                    commands.resize_entity(member, size.with_x(width));
-                }
-                commands.set_width_share(member, ratio);
-            }
-            if windows.full_width(entity).is_some()
-                && let Ok(mut entity_commands) = commands.get_entity(entity)
-            {
-                entity_commands.try_remove::<FullWidthMarker>();
-            }
+            resize_column_width(item.strip, entity, width, ratio, windows, commands);
             commands.reshuffle_around(entity);
             batch.notify_subscribers = true;
         }
@@ -574,11 +554,8 @@ fn apply(
             if strip.stack(entity).is_err() {
                 return Err("the layout refused the stack".into());
             }
-            if let Ok(column) = strip.get(index)
-                && let Some(master) = column.top()
-                && let Some(share) = windows.width_ratio(master)
-            {
-                commands.set_width_share(entity, share);
+            if let Some(column) = strip.column(index) {
+                adopt_column_width_share(column, [entity], windows, commands);
             }
             if tabs != strip.is_tabbed_display(entity) {
                 let active = windows
@@ -590,11 +567,7 @@ fn apply(
             }
             // As `window stack` does: a full-width window would keep its width
             // in a column it now shares.
-            if windows.full_width(entity).is_some()
-                && let Ok(mut entity_commands) = commands.get_entity(entity)
-            {
-                entity_commands.try_remove::<FullWidthMarker>();
-            }
+            commands.clear_full_width(entity);
             commands.reshuffle_around(entity);
             batch.notify_subscribers = true;
         }

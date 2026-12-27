@@ -619,20 +619,79 @@ impl WindowManagerApi for WindowManagerOS {
 /// # Returns
 ///
 /// `Ok(Vec<WinID>)` containing the list of window IDs if successful, otherwise `Err(Error)`.
+/// RAII wrapper around a `SkyLight` `SLSWindowQueryWindows` window iterator.
+pub(crate) struct SlsWindowIter(CFRetained<CFType>);
+
+impl SlsWindowIter {
+    pub(crate) fn from_cf_array(
+        cid: ConnID,
+        windows: &objc2_core_foundation::CFArray,
+        count: isize,
+    ) -> Option<Self> {
+        if count <= 0 {
+            return None;
+        }
+        let query_ptr =
+            NonNull::new(unsafe { SLSWindowQueryWindows(cid, &raw const *windows, count) })?;
+        let query = unsafe { CFRetained::from_raw(query_ptr) };
+        let iter_ptr =
+            NonNull::new(unsafe { SLSWindowQueryResultCopyWindows(query.deref().into()) })?;
+        Some(Self(unsafe { CFRetained::from_raw(iter_ptr) }))
+    }
+
+    pub(crate) fn query(cid: ConnID, windows: &[WinID]) -> Option<Self> {
+        let count = isize::try_from(windows.len()).ok()?;
+        if count == 0 {
+            return None;
+        }
+        let array = create_array(windows, CFNumberType::SInt32Type).ok()?;
+        Self::from_cf_array(cid, array.as_opaque(), count)
+    }
+
+    pub(crate) fn for_id(window_id: WinID) -> Option<Self> {
+        let cid = unsafe { SLSMainConnectionID() };
+        Self::query(cid, &[window_id])
+    }
+
+    pub(crate) fn advance(&mut self) -> bool {
+        unsafe { SLSWindowIteratorAdvance(&raw const *self.0) }
+    }
+
+    pub(crate) fn window_id(&self) -> WinID {
+        unsafe { SLSWindowIteratorGetWindowID(&raw const *self.0) }
+    }
+
+    pub(crate) fn parent_id(&self) -> WinID {
+        unsafe { SLSWindowIteratorGetParentID(&raw const *self.0) }
+    }
+
+    pub(crate) fn tags(&self) -> i64 {
+        unsafe { SLSWindowIteratorGetTags(&raw const *self.0) }
+    }
+
+    pub(crate) fn attributes(&self) -> i64 {
+        unsafe { SLSWindowIteratorGetAttributes(&raw const *self.0) }
+    }
+
+    pub(crate) fn as_raw(&self) -> *const CFType {
+        &raw const *self.0
+    }
+}
+
 fn space_window_list_for_connection(
     main_cid: ConnID,
     spaces: &[WorkspaceId],
     cid: Option<ConnID>,
     also_minimized: bool,
 ) -> Result<Vec<WinID>> {
-    let iterator = window_iterator_for_connection(main_cid, spaces, cid, also_minimized)?;
+    let mut iterator = window_iterator_for_connection(main_cid, spaces, cid, also_minimized)?;
     let count = spaces.len();
     let mut window_list = Vec::with_capacity(count);
-    while unsafe { SLSWindowIteratorAdvance(&raw const *iterator) } {
-        let tags = unsafe { SLSWindowIteratorGetTags(&raw const *iterator) };
-        let attributes = unsafe { SLSWindowIteratorGetAttributes(&raw const *iterator) };
-        let parent_wid: WinID = unsafe { SLSWindowIteratorGetParentID(&raw const *iterator) };
-        let window_id: WinID = unsafe { SLSWindowIteratorGetWindowID(&raw const *iterator) };
+    while iterator.advance() {
+        let tags = iterator.tags();
+        let attributes = iterator.attributes();
+        let parent_wid = iterator.parent_id();
+        let window_id = iterator.window_id();
 
         trace!(
             "id: {window_id} parent: {parent_wid} tags: 0x{tags:x} attributes: 0x{attributes:x}",
@@ -649,7 +708,7 @@ fn window_iterator_for_connection(
     spaces: &[WorkspaceId],
     cid: Option<ConnID>,
     also_minimized: bool,
-) -> Result<CFRetained<CFType>> {
+) -> Result<SlsWindowIter> {
     let space_list_ref = create_array(spaces, CFNumberType::SInt64Type)?;
 
     let mut set_tags = 0i64;
@@ -681,33 +740,12 @@ fn window_iterator_for_connection(
         )));
     }
 
-    let query_ptr = NonNull::new(unsafe {
-        SLSWindowQueryWindows(main_cid, &raw const *window_list_ref, count)
+    SlsWindowIter::from_cf_array(main_cid, &window_list_ref, count).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "{}: nullptr returned from SLSWindowQueryWindows/CopyWindows.",
+            function_name!()
+        ))
     })
-    .ok_or_else(|| {
-        Error::InvalidInput(format!(
-            "{}: nullptr returned from SLSWindowQueryWindows.",
-            function_name!()
-        ))
-    })?;
-    let query = unsafe { CFRetained::from_raw(query_ptr) };
-    let iter_ptr = NonNull::new(unsafe { SLSWindowQueryResultCopyWindows(query.deref().into()) })
-        .ok_or_else(|| {
-        Error::InvalidInput(format!(
-            "{}: nullptr returned from SLSWindowQueryResultCopyWindows.",
-            function_name!()
-        ))
-    })?;
-    Ok(unsafe { CFRetained::from_raw(iter_ptr) })
-}
-
-pub fn window_iterator_for_id(window_id: WinID) -> Option<CFRetained<CFType>> {
-    let cid = unsafe { SLSMainConnectionID() };
-    let windows = create_array(&[window_id], CFNumberType::SInt32Type).ok()?;
-    let query_ptr = NonNull::new(unsafe { SLSWindowQueryWindows(cid, &raw const *windows, 1) })?;
-    let query = unsafe { CFRetained::from_raw(query_ptr) };
-    let iter_ptr = NonNull::new(unsafe { SLSWindowQueryResultCopyWindows(query.deref().into()) })?;
-    Some(unsafe { CFRetained::from_raw(iter_ptr) })
 }
 
 /// Determines if a window is valid based on its parent ID, attributes, and tags.

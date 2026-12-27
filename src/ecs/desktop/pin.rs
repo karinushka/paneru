@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 use super::ops::{DesktopOpWorld, read_active_census, resolve_desktop_target};
 use super::{
     ConfirmCondition, DesktopBridgeState, DesktopCensus, PendingDesktopOp, PendingDesktopOps,
-    StickyWindowMarker, join_window_to_desktops, refresh_census_from_bridge,
+    StickyWindowMarker, join_all_desktops, join_window_to_desktops, refresh_census_from_bridge,
     validate_desktop_memberships,
 };
 use crate::commands::DesktopPinTarget;
@@ -169,30 +169,20 @@ fn pin_window_to_all_desktops(
     let Some(disp) = census.display(disp_id) else {
         return;
     };
-    let (added, partial_failure, may_have_applied) = join_window_to_desktops(
+    let Some((pin_marker, expected)) = join_all_desktops(
         wid,
+        disp_id,
         disp,
-        &memberships,
+        memberships,
         bridge,
+        &mut world.census,
         &mut world.bridge_state,
         Some(&mut world.commands),
         "desktop pin all",
-    );
-    if may_have_applied {
-        refresh_census_from_bridge(bridge, &mut world.census);
-    }
-    if partial_failure && added.is_empty() && memberships.len() <= 1 {
+    ) else {
         return;
-    }
-    let pin_marker = if partial_failure {
-        PinnedDesktopWindow::SpecificDesktops
-    } else {
-        PinnedDesktopWindow::AllDesktops {
-            display_id: disp_id,
-        }
     };
     detach_and_float_window(focused_entity, Some(pin_marker), world);
-    let expected: HashSet<SpaceId> = memberships.into_iter().chain(added).collect();
     world.pending.push(PendingDesktopOp::new(
         format!("pin window {wid} to all desktops on display {disp_id}"),
         ConfirmCondition::WindowMemberships {

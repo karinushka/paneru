@@ -711,7 +711,7 @@ pub struct FullWidthMarker {
 pub struct ParkedTabMarker;
 
 /// Enum component indicating the unmanaged state of a window.
-#[derive(Component, Debug)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unmanaged {
     /// The window is floating and not part of the tiling layout.
     Floating,
@@ -995,6 +995,9 @@ pub trait SpawnCommandsExt {
     /// Records the width `entity` was given. See [`WidthRatio`].
     fn set_width_share(&mut self, entity: Entity, share: f64);
 
+    /// Removes [`FullWidthMarker`] from `entity` if present.
+    fn clear_full_width(&mut self, entity: Entity);
+
     fn reshuffle_around(&mut self, entity: Entity);
 
     fn ensure_visible(&mut self, entity: Entity);
@@ -1054,6 +1057,13 @@ impl SpawnCommandsExt for Commands<'_, '_> {
         }
         if let Ok(mut entity_commands) = self.get_entity(entity) {
             entity_commands.try_insert(WidthRatio(share));
+        }
+    }
+
+    #[instrument(level = Level::TRACE, skip(self))]
+    fn clear_full_width(&mut self, entity: Entity) {
+        if let Ok(mut entity_commands) = self.get_entity(entity) {
+            entity_commands.try_remove::<FullWidthMarker>();
         }
     }
 

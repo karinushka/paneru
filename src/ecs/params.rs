@@ -22,6 +22,46 @@ use crate::{
     platform::{ProcessSerialNumber, WinID},
 };
 
+/// Displays paired with their Dock edge, turning raw display bounds into the
+/// usable viewport on demand.
+#[derive(SystemParam)]
+pub(crate) struct DisplayViewports<'w, 's> {
+    query: Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>,
+}
+
+impl DisplayViewports<'_, '_> {
+    pub(crate) fn get(
+        &self,
+        display_entity: Entity,
+    ) -> Result<(&Display, Option<&DockPosition>), bevy::ecs::query::QueryEntityError> {
+        self.query.get(display_entity)
+    }
+
+    pub(crate) fn viewport(&self, display_entity: Entity, config: &Config) -> Option<IRect> {
+        self.query
+            .get(display_entity)
+            .ok()
+            .map(|(display, dock)| display.actual_display_bounds(dock, config))
+    }
+
+    pub(crate) fn viewport_of(&self, child: Option<&ChildOf>, config: &Config) -> Option<IRect> {
+        self.viewport(child?.parent(), config)
+    }
+
+    pub(crate) fn bounds_and_viewport(
+        &self,
+        display_entity: Entity,
+        config: &Config,
+    ) -> Option<(IRect, IRect)> {
+        self.query.get(display_entity).ok().map(|(display, dock)| {
+            (
+                display.bounds(),
+                display.actual_display_bounds(dock, config),
+            )
+        })
+    }
+}
+
 /// A Bevy `SystemParam` that provides access to the application's configuration and related state.
 /// It allows systems to query various configuration options and modify flags like `FocusFollowsMouse` or `SkipReshuffle`.
 #[derive(SystemParam)]

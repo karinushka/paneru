@@ -22,7 +22,7 @@ use crate::types::script_state::{ScriptStateWrite, WriteOutcome};
 
 use super::convert::LuaEvent;
 use super::runtime::{
-    HandlerEntry, Outbox, SharedRegistry, from_lua_value, store_error, to_lua_value,
+    BindHandler, HandlerEntry, Outbox, SharedRegistry, from_lua_value, store_error, to_lua_value,
 };
 use super::world::DispatchWorld;
 use crate::commands::Command;
@@ -405,20 +405,30 @@ pub(super) fn install(
 /// modifiers)`, and records it for publishing to the event tap. Shared by
 /// `paneru.bind` and the `bindings` sub-table of `paneru.setup`.
 fn register_bind(registry: &SharedRegistry, chord: &str, handler: Value) -> mlua::Result<()> {
-    match &handler {
-        Value::Function(_) | Value::String(_) => {}
+    let bind = match handler {
+        Value::Function(func) => BindHandler::Function(func),
+        Value::String(command) => {
+            let command_str = command.to_string_lossy();
+            let argv: Vec<&str> = command_str.split_whitespace().collect();
+            let parsed = crate::config::parse_command(&argv).map_err(|err| {
+                mlua::Error::RuntimeError(format!(
+                    "paneru.bind: invalid command '{command_str}': {err}"
+                ))
+            })?;
+            BindHandler::Command(parsed)
+        }
         other => {
             return Err(mlua::Error::RuntimeError(format!(
                 "paneru.bind: handler must be a function or command string, got {}",
                 other.type_name()
             )));
         }
-    }
+    };
     let (code, modifiers) = resolve_chord(chord)
         .map_err(|err| mlua::Error::RuntimeError(format!("paneru.bind: {err}")))?;
 
     let mut registry = registry.borrow_mut();
-    registry.binds.push(handler);
+    registry.binds.push(bind);
     let id = u32::try_from(registry.binds.len())
         .map_err(|_| mlua::Error::RuntimeError("paneru.bind: too many binds".into()))?;
     registry.keybinds.push((code, modifiers, id));

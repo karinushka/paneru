@@ -17,7 +17,7 @@ use crate::ecs::drag::WindowDrag;
 use crate::ecs::layout_ops::LayoutOpsProcessed;
 use crate::ecs::params::LayoutMotion;
 use crate::ecs::state::{
-    Frame, PaneruActiveState, PaneruDesktopState, PaneruQueryState, PaneruVirtualWorkspaceState,
+    PaneruActiveState, PaneruDesktopState, PaneruQueryState, PaneruVirtualWorkspaceState,
     PaneruWindowState, QueryStateParams, StateEvent, StateQueryKind,
 };
 use crate::ecs::{ActiveWorkspaceMarker, FocusedMarker, Unmanaged};
@@ -391,8 +391,8 @@ fn state_query_handler(mut messages: MessageReader<Event>, state: QueryStatePara
     /// Sends an answer without ever waiting for it to be taken. The reply
     /// channel holds one message and exactly one is sent, so this cannot fill;
     /// a client that hung up in the meantime is simply gone.
-    fn reply(respond_to: &crate::events::Reply, answer: Result<Response, String>) {
-        _ = respond_to.try_send(answer.unwrap_or_else(Response::Error));
+    fn reply(respond_to: &crate::events::Reply, answer: Response) {
+        _ = respond_to.try_send(answer);
     }
 
     for event in messages.read() {
@@ -402,23 +402,15 @@ fn state_query_handler(mut messages: MessageReader<Event>, state: QueryStatePara
                 respond_to,
             } => reply(
                 respond_to,
-                Ok(Response::Query(wire::QueryPayload::Desktops(
-                    state.extract_desktops(),
-                ))),
+                Response::Query(wire::QueryPayload::Desktops(state.extract_desktops())),
             ),
             Event::StateQuery { kind, respond_to } => reply(
                 respond_to,
-                state
-                    .extract()
-                    .map_err(|err| err.to_string())
-                    .map(|state| Response::Query(state.into_query_payload(*kind))),
+                Response::Query(state.extract().into_query_payload(*kind)),
             ),
             Event::WindowSetQuery { respond_to } => reply(
                 respond_to,
-                state
-                    .extract_window_set()
-                    .map_err(|err| err.to_string())
-                    .map(|set| Response::WindowSet(Box::new(set))),
+                Response::WindowSet(Box::new(state.extract_window_set())),
             ),
             _ => {}
         }
@@ -613,12 +605,7 @@ fn state_event_broadcast_handler(
                 &mut subscribers,
                 std::slice::from_ref(&StateEvent::WindowDragged {
                     window_id,
-                    landing: Some(Frame {
-                        x: frame.min.x,
-                        y: frame.min.y,
-                        width: frame.width(),
-                        height: frame.height(),
-                    }),
+                    landing: Some(crate::util::frame_from_irect(frame)),
                 }),
             );
         }
@@ -645,7 +632,6 @@ fn state_event_broadcast_handler(
                 .is_some_and(|(_, _, unmanaged)| matches!(unmanaged, Some(Unmanaged::Floating)))
         });
     let in_motion = motion.is_moving();
-    let flushed_pending = !in_motion && cache.pending_on_screen;
     if defer_geometry_intent(&mut intent, in_motion, &mut cache.pending_on_screen) {
         return;
     }
@@ -653,18 +639,7 @@ fn state_event_broadcast_handler(
         return;
     }
 
-    let document = if intent.requires_state() {
-        match state.extract() {
-            Ok(document) => Some(document),
-            Err(err) => {
-                cache.pending_on_screen |= flushed_pending;
-                warn!("extracting query state for broadcast: {err}");
-                return;
-            }
-        }
-    } else {
-        None
-    };
+    let document = intent.requires_state().then(|| state.extract());
     let outgoing =
         collect_state_broadcast_events_for_intent(&intent, document, &mut cache, |window_id| {
             state
@@ -721,8 +696,9 @@ fn send(subscribers: &mut StateSubscribers, events: &[StateEvent]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ecs::state::{Frame, PaneruVirtualWorkspaceState, PaneruWindowState};
+    use crate::ecs::state::{PaneruVirtualWorkspaceState, PaneruWindowState};
     use crate::events::Event as PaneruEvent;
+    use crate::types::state::Frame;
 
     fn query_state_with_active_window(
         window_id: WinID,
@@ -1045,7 +1021,7 @@ mod tests {
 
         let world = harness.world();
         let mut query = SystemState::<QueryStateParams>::new(world);
-        let snapshot = query.get(world).unwrap().extract().unwrap();
+        let snapshot = query.get(world).unwrap().extract();
         let (tx, rx) = std::sync::mpsc::channel();
         *world.resource_mut::<StateBroadcastCache>() = StateBroadcastCache {
             workspace: Some(WorkspaceBroadcastSnapshot::from(&snapshot.active)),
@@ -1135,7 +1111,7 @@ mod tests {
         assert_eq!(processed, 1, "nonempty batches share one broadcast check");
 
         let mut query = SystemState::<QueryStateParams>::new(harness.world());
-        let after = query.get(harness.world()).unwrap().extract().unwrap();
+        let after = query.get(harness.world()).unwrap().extract();
         assert_eq!(
             hidden_row(&after),
             vec![original_order[1], original_order[0]]

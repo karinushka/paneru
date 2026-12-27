@@ -17,8 +17,8 @@ use crate::ecs::focus::{PendingFocusLayout, PromoteFloatingLayer};
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::{
-    ActiveWorkspaceMarker, DockPosition, FullWidthMarker, MissionControlActive, Position,
-    RepositionMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, UpdateSet,
+    ActiveWorkspaceMarker, DockPosition, MissionControlActive, Position, RepositionMarker,
+    Scrolling, SelectedVirtualMarker, SpawnCommandsExt, UpdateSet,
 };
 use bevy::ecs::schedule::common_conditions::on_message;
 
@@ -26,7 +26,7 @@ use crate::ecs::drag::{self, WindowDrag};
 use crate::events::{Event, InputEvent, MouseButton};
 use crate::manager::{Display, Origin, WindowManager, origin_from};
 use crate::platform::WinID;
-use crate::util::round_px;
+use crate::util::{rect_contains, round_px};
 
 /// Bottom-right corner region (`NxN` pixels) where focus events are suppressed.
 /// Sized to a representative macOS title bar height — see karinushka/paneru#233:
@@ -511,20 +511,13 @@ fn mouse_resize_trigger(
             frame.max.x += dx;
         }
         commands.resize_entity(entity, frame.size());
-        if windows.full_width(entity).is_some()
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
-            entity_commands.try_remove::<FullWidthMarker>();
-        }
+        commands.clear_full_width(entity);
         let viewport = active_display.actual_bounds(&config).width();
         let share = f64::from(frame.width()) / f64::from(viewport);
         for member in strip.column_members(entity) {
             commands.set_width_share(member, share);
-            if member != entity
-                && windows.full_width(member).is_some()
-                && let Ok(mut entity_commands) = commands.get_entity(member)
-            {
-                entity_commands.try_remove::<FullWidthMarker>();
+            if member != entity {
+                commands.clear_full_width(member);
             }
         }
     }
@@ -534,10 +527,6 @@ fn mouse_resize_trigger(
 pub(super) struct WarpVelocityState {
     last: Option<(Origin, Instant)>,
     cached_desk: Option<(i16, bool, Option<WarpDesk>)>,
-}
-
-fn rect_contains(rect: IRect, point: Origin) -> bool {
-    (rect.min.x..rect.max.x).contains(&point.x) && (rect.min.y..rect.max.y).contains(&point.y)
 }
 
 #[derive(Clone, Copy)]

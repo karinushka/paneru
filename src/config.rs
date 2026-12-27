@@ -78,10 +78,7 @@ pub(crate) const SWIPE_SENSITIVITY_CALIBRATION: f64 = 5.0;
 // to a stronger per-second decay rate while keeping the control linear.
 const SWIPE_DECELERATION_CALIBRATION: f64 = 2.0;
 
-fn default_configuration_file() -> std::io::Result<PathBuf> {
-    if let Some(path) = explicit_configuration_file() {
-        return Ok(path);
-    }
+fn default_config_dir() -> std::io::Result<PathBuf> {
     let config_home = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
@@ -92,7 +89,14 @@ fn default_configuration_file() -> std::io::Result<PathBuf> {
             )
         })?;
 
-    Ok(config_home.join("paneru").join("paneru.toml"))
+    Ok(config_home.join("paneru"))
+}
+
+fn default_configuration_file() -> std::io::Result<PathBuf> {
+    if let Some(path) = explicit_configuration_file() {
+        return Ok(path);
+    }
+    Ok(default_config_dir()?.join("paneru.toml"))
 }
 
 fn create_default_configuration_file() -> std::io::Result<PathBuf> {
@@ -103,9 +107,12 @@ fn create_default_configuration_file() -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-fn create_configuration_file_at(path: &Path) -> std::io::Result<bool> {
+fn create_default_file_at(path: &Path, contents: &str, label: &str) -> std::io::Result<bool> {
     let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(ErrorKind::InvalidInput, "configuration path has no parent")
+        std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{label} path has no parent"),
+        )
     })?;
     if !parent.as_os_str().is_empty() {
         create_dir_all(parent)?;
@@ -113,7 +120,7 @@ fn create_configuration_file_at(path: &Path) -> std::io::Result<bool> {
 
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => {
-            file.write_all(DEFAULT_CONFIGURATION.as_bytes())?;
+            file.write_all(contents.as_bytes())?;
             Ok(true)
         }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
@@ -121,10 +128,25 @@ fn create_configuration_file_at(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+fn create_configuration_file_at(path: &Path) -> std::io::Result<bool> {
+    create_default_file_at(path, DEFAULT_CONFIGURATION, "configuration")
+}
+
 fn explicit_configuration_file() -> Option<PathBuf> {
     env::var_os("PANERU_CONFIG")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
+}
+
+fn discover_xdg_config_file(home_filenames: &[&str], xdg_filename: &str) -> Option<PathBuf> {
+    let home = env::var("HOME").ok().map(PathBuf::from);
+    let home_paths = home_filenames
+        .iter()
+        .filter_map(|name| home.as_ref().map(|dir| dir.join(name)));
+    let xdg_dirs = xdg::BaseDirectories::with_prefix("paneru");
+    home_paths
+        .chain(xdg_dirs.find_config_files(xdg_filename))
+        .find(|path| path.exists())
 }
 
 /// Finds the first existing configuration file from supported locations.
@@ -135,23 +157,7 @@ pub fn discover_configuration_file() -> Option<PathBuf> {
         return path.exists().then_some(path);
     }
 
-    let standard_paths = [
-        env::var("HOME")
-            .ok()
-            .map(|h| PathBuf::from(h).join(".paneru")),
-        env::var("HOME")
-            .ok()
-            .map(|h| PathBuf::from(h).join(".paneru.toml")),
-    ];
-
-    let xdg_dirs = xdg::BaseDirectories::with_prefix("paneru");
-    let xdg_config_paths = xdg_dirs.find_config_files("paneru.toml");
-
-    standard_paths
-        .into_iter()
-        .flatten()
-        .chain(xdg_config_paths)
-        .find(|path| path.exists())
+    discover_xdg_config_file(&[".paneru", ".paneru.toml"], "paneru.toml")
 }
 
 /// The default Lua init script, written on first launch when no script exists so the
@@ -177,17 +183,7 @@ const DEFAULT_LUA_SCRIPT: &str = "\
 /// Returns the default location for the Lua init script (`<config>/paneru/init.lua`).
 #[cfg(feature = "lua")]
 fn default_lua_file() -> std::io::Result<PathBuf> {
-    let config_home = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                ErrorKind::NotFound,
-                "neither XDG_CONFIG_HOME nor HOME is set",
-            )
-        })?;
-
-    Ok(config_home.join("paneru").join("init.lua"))
+    Ok(default_config_dir()?.join("init.lua"))
 }
 
 /// Finds the first existing Lua init script from supported locations.
@@ -207,18 +203,7 @@ pub fn discover_lua_file() -> Option<PathBuf> {
         );
     }
 
-    let standard_paths = [env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(".paneru.lua"))];
-
-    let xdg_dirs = xdg::BaseDirectories::with_prefix("paneru");
-    let xdg_paths = xdg_dirs.find_config_files("init.lua");
-
-    standard_paths
-        .into_iter()
-        .flatten()
-        .chain(xdg_paths)
-        .find(|path| path.exists())
+    discover_xdg_config_file(&[".paneru.lua"], "init.lua")
 }
 
 /// Returns the path to the Lua init script, creating a default one at the XDG
@@ -241,29 +226,10 @@ pub fn ensure_lua_file() -> std::io::Result<Option<PathBuf>> {
         return Ok(None);
     }
     let path = default_lua_file()?;
-    if create_lua_file_at(&path)? {
+    if create_default_file_at(&path, DEFAULT_LUA_SCRIPT, "Lua script")? {
         info!("Created default Lua script at {}", path.display());
     }
     Ok(Some(path))
-}
-
-#[cfg(feature = "lua")]
-fn create_lua_file_at(path: &Path) -> std::io::Result<bool> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(ErrorKind::InvalidInput, "Lua script path has no parent")
-    })?;
-    if !parent.as_os_str().is_empty() {
-        create_dir_all(parent)?;
-    }
-
-    match OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(mut file) => {
-            file.write_all(DEFAULT_LUA_SCRIPT.as_bytes())?;
-            Ok(true)
-        }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error),
-    }
 }
 
 /// Returns the list of deprecated top-level `[options]` keys present in a TOML config.
@@ -437,7 +403,7 @@ impl Config {
         min_fingers: usize,
     ) -> (Option<usize>, Option<usize>) {
         let config = self.inner();
-        let gesture = config.swipe.as_ref().and_then(|s| s.gesture.as_ref());
+        let gesture = config.swipe_gesture();
         let swipe_fingers = gesture
             .and_then(|g| g.fingers_count)
             .or(config.options.swipe_gesture_fingers);
@@ -584,9 +550,7 @@ impl Config {
     pub fn swipe_gesture_direction(&self) -> SwipeGestureDirection {
         let config = self.inner();
         config
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.gesture.as_ref())
+            .swipe_gesture()
             .and_then(|gesture| gesture.direction)
             .or(config.options.swipe_gesture_direction)
             .unwrap_or(SwipeGestureDirection::Natural)
@@ -595,18 +559,14 @@ impl Config {
     pub fn swipe_gesture_fingers(&self) -> Option<usize> {
         let config = self.inner();
         config
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.gesture.as_ref())
+            .swipe_gesture()
             .and_then(|gesture| gesture.fingers_count)
             .or(config.options.swipe_gesture_fingers)
     }
 
     pub fn swipe_gesture_paging(&self) -> bool {
         self.inner()
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.gesture.as_ref())
+            .swipe_gesture()
             .and_then(|gesture| gesture.paging)
             .unwrap_or(false)
     }
@@ -614,27 +574,21 @@ impl Config {
     #[cfg(any(feature = "lua", test))]
     pub fn swipe_gesture_page_distance_cm(&self) -> f64 {
         self.inner()
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.gesture.as_ref())
+            .swipe_gesture()
             .and_then(|gesture| gesture.page_distance_cm)
             .unwrap_or(2.0)
     }
 
     pub fn swipe_gesture_haptics(&self) -> bool {
         self.inner()
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.gesture.as_ref())
+            .swipe_gesture()
             .and_then(|gesture| gesture.haptics)
             .unwrap_or(true)
     }
 
     pub fn swipe_gesture_rubber_band(&self) -> bool {
         self.inner()
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.gesture.as_ref())
+            .swipe_gesture()
             .and_then(|gesture| gesture.rubber_band)
             .unwrap_or(true)
     }
@@ -643,10 +597,7 @@ impl Config {
         &self,
     ) -> (bool, Option<usize>, SwipeGestureDirection, f64, bool) {
         let config = self.inner();
-        let gesture = config
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.gesture.as_ref());
+        let gesture = config.swipe_gesture();
         let paging = gesture.and_then(|g| g.paging).unwrap_or(false);
         let fingers = gesture
             .and_then(|g| g.fingers_count)
@@ -664,10 +615,7 @@ impl Config {
     /// the window-swipe count.
     pub fn overview_gesture_fingers(&self) -> Option<usize> {
         let config = self.inner();
-        let gesture = config
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.gesture.as_ref());
+        let gesture = config.swipe_gesture();
         let swipe_fingers = gesture
             .and_then(|g| g.fingers_count)
             .or(config.options.swipe_gesture_fingers);
@@ -728,45 +676,24 @@ impl Config {
     }
 
     pub fn swipe_vertical(&self) -> bool {
-        let config = self.inner();
-        config
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.gesture.as_ref())
+        self.inner()
+            .swipe_gesture()
             .and_then(|gesture| gesture.vertical)
             // Enabled by default
             .is_none_or(|vertical| vertical)
     }
 
     pub fn has_dim_inactive_color(&self) -> bool {
-        let config = self.inner();
-        config
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.inactive.as_ref())
-            .and_then(|inactive| inactive.dim.as_ref())
-            .and_then(|dim| dim.color.as_ref())
-            .is_some()
-            || config.options.dim_inactive_color.is_some()
+        self.inner().dim_inactive_color_str().is_some()
     }
 
     pub fn dim_inactive_opacity(&self) -> f32 {
         let config = self.inner();
-        let color = config
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.inactive.as_ref())
-            .and_then(|inactive| inactive.dim.as_ref())
-            .and_then(|dim| dim.color.as_ref())
-            .or(config.options.dim_inactive_color.as_ref());
-        if color.is_none() {
+        if config.dim_inactive_color_str().is_none() {
             return 0.0;
         }
         config
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.inactive.as_ref())
-            .and_then(|inactive| inactive.dim.as_ref())
+            .inactive_dim()
             .and_then(|dim| dim.opacity)
             .or(config.options.dim_inactive_windows)
             .unwrap_or(0.0)
@@ -774,24 +701,15 @@ impl Config {
     }
 
     pub fn dim_inactive_color(&self) -> (f64, f64, f64) {
-        let config = self.inner();
-        config
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.inactive.as_ref())
-            .and_then(|inactive| inactive.dim.as_ref())
-            .and_then(|dim| dim.color.as_deref())
-            .or(config.options.dim_inactive_color.as_deref())
+        self.inner()
+            .dim_inactive_color_str()
             .map_or((0.0, 0.0, 0.0), parse_hex_color)
     }
 
     pub fn border_active_window(&self) -> bool {
         let config = self.inner();
         config
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.active.as_ref())
-            .and_then(|active| active.border.as_ref())
+            .active_border()
             .and_then(|border| border.enabled)
             .or(config.options.border_active_window)
             .unwrap_or(false)
@@ -799,11 +717,7 @@ impl Config {
 
     pub fn border_color(&self, is_dark: bool) -> (f64, f64, f64) {
         let config = self.inner();
-        let border = config
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.active.as_ref())
-            .and_then(|active| active.border.as_ref());
+        let border = config.active_border();
         border
             .filter(|_| is_dark)
             .and_then(|border| border.color_night.as_deref())
@@ -815,10 +729,7 @@ impl Config {
     pub fn border_opacity(&self) -> f64 {
         let config = self.inner();
         config
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.active.as_ref())
-            .and_then(|active| active.border.as_ref())
+            .active_border()
             .and_then(|border| border.opacity)
             .or(config.options.border_opacity)
             .unwrap_or(1.0)
@@ -828,10 +739,7 @@ impl Config {
     pub fn border_width(&self) -> f64 {
         let config = self.inner();
         config
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.active.as_ref())
-            .and_then(|active| active.border.as_ref())
+            .active_border()
             .and_then(|border| border.width)
             .or(config.options.border_width)
             .unwrap_or(2.0)
@@ -841,10 +749,7 @@ impl Config {
     pub fn border_radius(&self) -> BorderRadiusOption {
         let config = self.inner();
         match config
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.active.as_ref())
-            .and_then(|active| active.border.as_ref())
+            .active_border()
             .and_then(|border| border.radius.clone())
             .or(config.options.border_radius.clone())
             .unwrap_or(BorderRadiusOption::Auto)
@@ -861,27 +766,21 @@ impl Config {
 
     pub fn tab_indicator_enabled(&self) -> bool {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .tab_indicator()
             .and_then(|tab_indicator| tab_indicator.enabled)
             .unwrap_or(true)
     }
 
     pub fn tab_indicator_position(&self) -> TabIndicatorPosition {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .tab_indicator()
             .and_then(|tab_indicator| tab_indicator.position)
             .unwrap_or_default()
     }
 
     pub fn tab_indicator_width(&self) -> f64 {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .tab_indicator()
             .and_then(|tab_indicator| tab_indicator.width)
             .unwrap_or(6.0)
             .max(0.0)
@@ -889,9 +788,7 @@ impl Config {
 
     pub fn tab_indicator_gap(&self) -> f64 {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .tab_indicator()
             .and_then(|tab_indicator| tab_indicator.gap)
             .unwrap_or(4.0)
             .max(0.0)
@@ -899,9 +796,7 @@ impl Config {
 
     pub fn tab_indicator_segment_gap(&self) -> f64 {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .tab_indicator()
             .and_then(|tab_indicator| tab_indicator.segment_gap)
             .unwrap_or(2.0)
             .max(0.0)
@@ -909,18 +804,14 @@ impl Config {
 
     pub fn tab_indicator_active_color(&self) -> (f64, f64, f64) {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .tab_indicator()
             .and_then(|tab_indicator| tab_indicator.active_color.as_deref())
             .map_or((0.353, 0.784, 0.980), parse_hex_color)
     }
 
     pub fn tab_indicator_inactive_color(&self) -> (f64, f64, f64) {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .tab_indicator()
             .and_then(|tab_indicator| tab_indicator.inactive_color.as_deref())
             .map_or((0.4, 0.4, 0.4), parse_hex_color)
     }
@@ -1001,53 +892,33 @@ impl Config {
     }
 
     pub fn swipe_scroll_modifier(&self) -> Modifiers {
-        let config = self.inner();
-        config
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.scroll.as_ref())
+        self.inner()
+            .swipe_scroll()
             .and_then(|scroll| scroll.modifier)
             .unwrap_or(Modifiers::ALT)
     }
 
     pub fn swipe_scroll_vertical_modifier(&self) -> Option<Modifiers> {
-        let config = self.inner();
-        config
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.scroll.as_ref())
+        self.inner()
+            .swipe_scroll()
             .and_then(|scroll| scroll.vertical_modifier)
     }
 
     pub fn swipe_scroll_window_step(&self) -> bool {
         self.inner()
-            .swipe
-            .as_ref()
-            .and_then(|swipe| swipe.scroll.as_ref())
+            .swipe_scroll()
             .and_then(|scroll| scroll.window_step)
             .unwrap_or(false)
     }
 
     pub fn window_dim_ratio(&self, is_dark: bool) -> Option<f32> {
         let config = self.inner();
-        if config
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.inactive.as_ref())
-            .and_then(|inactive| inactive.dim.as_ref())
-            .and_then(|dim| dim.color.as_ref())
-            .is_some()
-            || config.options.dim_inactive_color.is_some()
-        {
+        if config.dim_inactive_color_str().is_some() {
             // This is not our dimming - it's the color one.
             return None;
         }
 
-        let dim = config
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.inactive.as_ref())
-            .and_then(|inactive| inactive.dim.as_ref());
+        let dim = config.inactive_dim();
 
         if is_dark {
             dim.and_then(|d| d.opacity_night)
@@ -1201,25 +1072,19 @@ impl Config {
     }
     pub fn menubar_enabled(&self) -> bool {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
+            .menubar()
             .and_then(|menubar| menubar.enabled)
             .is_none_or(|enabled| enabled)
     }
     pub fn menubar_orientation(&self) -> MenubarOrientation {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
+            .menubar()
             .and_then(|menubar| menubar.orientation)
             .unwrap_or(MenubarOrientation::Default)
     }
     pub fn menubar_gradient(&self) -> Vec<(f64, f64, f64)> {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
+            .menubar()
             .and_then(|menubar| menubar.colors.as_ref())
             .into_iter()
             .flatten()
@@ -1229,60 +1094,44 @@ impl Config {
     /// True when at least one menubar colour is an explicit hex stop rather than
     /// the empty-string system-appearance sentinel.
     pub fn menubar_has_external_gradient(&self) -> bool {
-        self.menubar_gradient()
-            .iter()
-            .any(|(red, _, _)| !red.is_nan())
+        self.inner()
+            .menubar()
+            .and_then(|menubar| menubar.colors.as_ref())
+            .is_some_and(|colors| colors.iter().any(|hex| !hex.is_empty()))
     }
     pub fn menubar_gradient_angle(&self) -> f64 {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
+            .menubar()
             .and_then(|menubar| menubar.angle)
             .unwrap_or(90.0)
     }
     pub fn menubar_descriptor_style(&self) -> DescriptorStyle {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
-            .and_then(|menubar| menubar.descriptor.as_ref())
+            .menubar_descriptor()
             .and_then(|descriptor_options| descriptor_options.style)
             .unwrap_or(DescriptorStyle::Symbol)
     }
     pub fn menubar_descriptor_text(&self) -> String {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
-            .and_then(|menubar| menubar.descriptor.as_ref())
+            .menubar_descriptor()
             .and_then(|descriptor_options| descriptor_options.text.clone())
-            .unwrap_or(String::from("VW"))
+            .unwrap_or_else(|| String::from("VW"))
     }
     pub fn menubar_descriptor_symbol(&self) -> String {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
-            .and_then(|menubar| menubar.descriptor.as_ref())
+            .menubar_descriptor()
             .and_then(|descriptor_options| descriptor_options.symbol.clone())
-            .unwrap_or(String::from("fish.fill"))
+            .unwrap_or_else(|| String::from("fish.fill"))
     }
     pub fn menubar_indicator_style(&self) -> IndicatorStyle {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
-            .and_then(|menubar| menubar.indicator.as_ref())
+            .menubar_indicator()
             .and_then(|indicator| indicator.style)
             .unwrap_or(IndicatorStyle::Mono)
     }
     pub fn menubar_indicator_format(&self) -> IndicatorFormat {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
-            .and_then(|menubar| menubar.indicator.as_ref())
+            .menubar_indicator()
             .and_then(|indicator| indicator.format)
             .unwrap_or(IndicatorFormat::Default)
     }
@@ -1291,10 +1140,7 @@ impl Config {
         const MIN_FONT_SIZE: f64 = 1.0;
         const MAX_FONT_SIZE: f64 = 24.0;
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
-            .and_then(|menubar| menubar.indicator.as_ref())
+            .menubar_indicator()
             .and_then(|indicator| indicator.font_size)
             .filter(|font_size| font_size.is_finite())
             .unwrap_or(DEFAULT_FONT_SIZE)
@@ -1302,19 +1148,13 @@ impl Config {
     }
     pub fn menubar_indicator_active_character(&self) -> char {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
-            .and_then(|menubar| menubar.indicator.as_ref())
+            .menubar_indicator()
             .and_then(|indicator| indicator.active_character)
             .unwrap_or('☉')
     }
     pub fn menubar_indicator_inactive_character(&self) -> char {
         self.inner()
-            .decorations
-            .as_ref()
-            .and_then(|decorations| decorations.menu.as_ref())
-            .and_then(|menubar| menubar.indicator.as_ref())
+            .menubar_indicator()
             .and_then(|indicator| indicator.inactive_character)
             .unwrap_or('○')
     }
@@ -1462,6 +1302,56 @@ impl InnerConfig {
         InnerConfig::parse_config(input)
     }
 
+    fn swipe_gesture(&self) -> Option<&swipe::GestureOptions> {
+        self.swipe.as_ref().and_then(|swipe| swipe.gesture.as_ref())
+    }
+
+    fn swipe_scroll(&self) -> Option<&swipe::ScrollOptions> {
+        self.swipe.as_ref().and_then(|swipe| swipe.scroll.as_ref())
+    }
+
+    fn inactive_dim(&self) -> Option<&decorations::GeneralDimOptions> {
+        self.decorations
+            .as_ref()
+            .and_then(|decorations| decorations.inactive.as_ref())
+            .and_then(|inactive| inactive.dim.as_ref())
+    }
+
+    fn dim_inactive_color_str(&self) -> Option<&str> {
+        self.inactive_dim()
+            .and_then(|dim| dim.color.as_deref())
+            .or(self.options.dim_inactive_color.as_deref())
+    }
+
+    fn active_border(&self) -> Option<&decorations::GeneralBorderOptions> {
+        self.decorations
+            .as_ref()
+            .and_then(|decorations| decorations.active.as_ref())
+            .and_then(|active| active.border.as_ref())
+    }
+
+    fn tab_indicator(&self) -> Option<&decorations::TabIndicatorOptions> {
+        self.decorations
+            .as_ref()
+            .and_then(|decorations| decorations.tab_indicator.as_ref())
+    }
+
+    fn menubar(&self) -> Option<&decorations::MenubarOptions> {
+        self.decorations
+            .as_ref()
+            .and_then(|decorations| decorations.menu.as_ref())
+    }
+
+    fn menubar_descriptor(&self) -> Option<&decorations::MenubarDescriptorOptions> {
+        self.menubar()
+            .and_then(|menubar| menubar.descriptor.as_ref())
+    }
+
+    fn menubar_indicator(&self) -> Option<&decorations::MenubarIndicatorOptions> {
+        self.menubar()
+            .and_then(|menubar| menubar.indicator.as_ref())
+    }
+
     /// Parses the configuration from a string `input`.
     /// It populates the `code` and `command` fields of `Keybinding` by looking up virtual keys and literal keycodes.
     ///
@@ -1473,22 +1363,26 @@ impl InnerConfig {
     ///
     /// `Ok(InnerConfig)` if the parsing is successful, otherwise `Err(Error)` with an error message.
     fn parse_config(input: &str) -> Result<InnerConfig> {
-        let config: InnerConfig = toml::from_str(input)?;
-        if !config.needs_virtual_keys() {
-            return Ok(config);
+        let mut config: InnerConfig = toml::from_str(input)?;
+        if config.needs_virtual_keys() {
+            let virtual_keys = keymap_for_config_parsing();
+            config.resolve_virtual_keys(&virtual_keys)?;
         }
-
-        let virtual_keys = keymap_for_config_parsing();
-        Self::parse_config_with_virtual_keys(input, &virtual_keys)
+        Ok(config)
     }
 
+    #[cfg(test)]
     fn parse_config_with_virtual_keys(
         input: &str,
         virtual_keys: &[(String, u8)],
     ) -> Result<InnerConfig> {
         let mut config: InnerConfig = toml::from_str(input)?;
+        config.resolve_virtual_keys(virtual_keys)?;
+        Ok(config)
+    }
 
-        for (command, bindings) in &mut config.bindings {
+    fn resolve_virtual_keys(&mut self, virtual_keys: &[(String, u8)]) -> Result<()> {
+        for (command, bindings) in &mut self.bindings {
             let argv = command.split('_').collect::<Vec<_>>();
             let parsed = parse_command(&argv)?;
             let fn_name = function_name!();
@@ -1506,21 +1400,22 @@ impl InnerConfig {
                 }
             });
         }
-        config.rebuild_binding_index();
+        self.rebuild_binding_index();
+        self.resolve_passthrough_bindings(virtual_keys, "passthrough");
+        Ok(())
+    }
 
-        // Resolve passthrough keybinding strings into (keycode, modifiers) pairs.
-        if let Some(windows) = &mut config.windows {
+    fn resolve_passthrough_bindings(&mut self, virtual_keys: &[(String, u8)], log_prefix: &str) {
+        if let Some(windows) = &mut self.windows {
             for params in windows.values_mut() {
                 for input in &params.bindings_passthrough {
                     match resolve_keybinding_str(input, virtual_keys) {
                         Ok(pair) => params.parsed_passthrough.push(pair),
-                        Err(err) => error!("passthrough: {err}"),
+                        Err(err) => error!("{log_prefix}: {err}"),
                     }
                 }
             }
         }
-
-        Ok(config)
     }
 
     fn rebuild_binding_index(&mut self) {
@@ -1537,13 +1432,16 @@ impl InnerConfig {
         }
     }
 
+    fn has_passthrough_bindings(&self) -> bool {
+        self.windows.as_ref().is_some_and(|windows| {
+            windows
+                .values()
+                .any(|params| !params.bindings_passthrough.is_empty())
+        })
+    }
+
     fn needs_virtual_keys(&self) -> bool {
-        !self.bindings.is_empty()
-            || self.windows.as_ref().is_some_and(|windows| {
-                windows
-                    .values()
-                    .any(|params| !params.bindings_passthrough.is_empty())
-            })
+        !self.bindings.is_empty() || self.has_passthrough_bindings()
     }
 }
 
@@ -1716,20 +1614,10 @@ impl<'de> Deserialize<'de> for Keybinding {
         D: Deserializer<'de>,
     {
         let input = String::deserialize(deserializer)?;
-        let mut parts = input.split('-').map(str::trim).collect::<Vec<_>>();
-        let key = parts.pop();
-
-        if parts.len() > 1 || key.is_none() {
-            return Err(de::Error::custom(format!("Too many dashes: {input:?}")));
-        }
-
-        let modifiers = match parts.pop() {
-            Some(modifiers) => parse_modifiers(modifiers).map_err(de::Error::custom)?,
-            None => Modifiers::empty(),
-        };
+        let (key, modifiers) = parse_keybinding_chord(&input).map_err(de::Error::custom)?;
 
         Ok(Keybinding {
-            key: key.unwrap().to_string(),
+            key: key.to_string(),
             code: 0,
             modifiers,
             command: Command::Quit,
@@ -2070,25 +1958,10 @@ pub(crate) fn config_from_lua(lua: &mlua::Lua, value: mlua::Value) -> mlua::Resu
 
     // Resolve window passthrough chords into keycodes, mirroring the TOML
     // second pass. `parsed_passthrough` is `#[serde(skip)]`, so it starts empty.
-    let needs_keys = inner.windows.as_ref().is_some_and(|windows| {
-        windows
-            .values()
-            .any(|params| !params.bindings_passthrough.is_empty())
-    });
-    if needs_keys {
+    if inner.has_passthrough_bindings() {
         // The primed keymap, not a fresh one: this runs on the Lua worker, and
         // generating it goes through Carbon/TIS. See [`prime_virtual_keymap`].
-        let virtual_keys = virtual_keymap();
-        if let Some(windows) = &mut inner.windows {
-            for params in windows.values_mut() {
-                for chord in &params.bindings_passthrough {
-                    match resolve_keybinding_str(chord, virtual_keys) {
-                        Ok(pair) => params.parsed_passthrough.push(pair),
-                        Err(err) => error!("paneru.setup passthrough: {err}"),
-                    }
-                }
-            }
-        }
+        inner.resolve_passthrough_bindings(virtual_keymap(), "paneru.setup passthrough");
     }
 
     Ok(Config {
@@ -2144,24 +2017,26 @@ fn keymap_for_config_parsing() -> Vec<(String, u8)> {
     test_virtual_keymap()
 }
 
-/// Resolves a keybinding string like `"ctrl+alt-h"` into a `(keycode, Modifiers)` pair.
-fn resolve_keybinding_str(input: &str, virtual_keys: &[(String, u8)]) -> Result<(u8, Modifiers)> {
-    let mut parts: Vec<&str> = input.split('-').map(str::trim).collect();
-    let key = parts
-        .pop()
-        .ok_or_else(|| Error::InvalidConfig("Empty keybinding string".to_string()))?;
-
-    let modifiers = match parts.pop() {
-        Some(mods) => parse_modifiers(mods)?,
-        None => Modifiers::empty(),
-    };
-
-    if !parts.is_empty() {
+/// Splits a keybinding chord like `"ctrl+alt-h"` into `(key_name, Modifiers)`.
+fn parse_keybinding_chord(input: &str) -> Result<(&str, Modifiers)> {
+    let mut parts = input.split('-').map(str::trim);
+    let first = parts.next().unwrap_or("");
+    let second = parts.next();
+    if parts.next().is_some() {
         return Err(Error::InvalidConfig(format!(
             "Too many dashes in keybinding: {input:?}"
         )));
     }
+    let (modifiers, key) = match second {
+        Some(key) => (parse_modifiers(first)?, key),
+        None => (Modifiers::empty(), first),
+    };
+    Ok((key, modifiers))
+}
 
+/// Resolves a keybinding string like `"ctrl+alt-h"` into a `(keycode, Modifiers)` pair.
+fn resolve_keybinding_str(input: &str, virtual_keys: &[(String, u8)]) -> Result<(u8, Modifiers)> {
+    let (key, modifiers) = parse_keybinding_chord(input)?;
     let code = keycode_for_key_name(key, virtual_keys).ok_or_else(|| {
         Error::InvalidConfig(format!("Unknown key '{key}' in keybinding: {input:?}"))
     })?;
@@ -2200,9 +2075,8 @@ fn is_keypad(code: u8) -> bool {
 fn parse_modifiers(input: &str) -> Result<Modifiers> {
     let mut out = Modifiers::empty();
 
-    let modifiers = input.split('+').map(str::trim).collect::<Vec<_>>();
-    for modifier in &modifiers {
-        out |= match *modifier {
+    for modifier in input.split('+').map(str::trim) {
+        out |= match modifier {
             "alt" => Modifiers::ALT,
             "lalt" => Modifiers::LALT,
             "ralt" => Modifiers::RALT,

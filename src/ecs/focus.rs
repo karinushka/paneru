@@ -1087,10 +1087,9 @@ fn raise_window_trigger(
         && let Ok((strip, strip_position, strip_reposition, child)) = active_strip.single()
     {
         let strip_target = strip_reposition.map_or(strip_position.0, |target| target.0);
-        if let Ok((display, dock)) = displays.get(child.parent()) {
-            let display_bounds = display.bounds();
-            let viewport = display.actual_display_bounds(dock, &config);
-
+        if let Some((display_bounds, viewport)) =
+            displays.bounds_and_viewport(child.parent(), &config)
+        {
             // Project each window's frame from the strip's target origin +
             // `LayoutPosition` rather than reading its `Position`: when a
             // virtual workspace is shown in `UpdateSet::Workspace`, window

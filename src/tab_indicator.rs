@@ -132,16 +132,12 @@ pub fn tab_segments(indicator: IRect, tab_count: usize, layout: &TabIndicatorLay
     }
 }
 
-fn rect_contains(rect: IRect, point: Origin) -> bool {
-    (rect.min.x..rect.max.x).contains(&point.x) && (rect.min.y..rect.max.y).contains(&point.y)
-}
-
 /// Which segment (if any) a click at `point` lands on. `point` and
 /// `segments` must be in the same coordinate space.
 pub fn hit_test(point: Origin, segments: &[IRect]) -> Option<usize> {
     segments
         .iter()
-        .position(|segment| rect_contains(*segment, point))
+        .position(|segment| crate::util::rect_contains(*segment, point))
 }
 
 /// Whether `column_rect` is visibly inside `viewport`, so the indicator is
@@ -156,6 +152,7 @@ pub fn column_is_visible(column_rect: IRect, viewport: IRect, sliver_width: i32)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::rect_contains;
 
     fn layout(position: TabIndicatorPosition) -> TabIndicatorLayout {
         TabIndicatorLayout {

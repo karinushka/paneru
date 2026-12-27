@@ -9,7 +9,7 @@ use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::system::{Commands, ParamSet, Query, Res, ResMut, SystemParam};
-use bevy::math::{IRect, IVec2};
+use bevy::math::IRect;
 use bevy::time::Time;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -338,16 +338,9 @@ type ScrolledWindows<'w, 's> = Query<
 >;
 
 fn strip_span(strip: &LayoutStrip, windows: &ScrolledWindows) -> Option<i32> {
-    strip.columns().rev().find_map(|column| {
-        strip
-            .resolve_column(column, |entity| {
-                let (_, _, layout, bounds, resize) = windows.get(entity).ok()?;
-                Some((
-                    layout.0.x,
-                    layout.0.x + resize.map_or(bounds.0, |resize| resize.0).x,
-                ))
-            })
-            .map(|(_, end)| end)
+    strip.total_width(|entity| {
+        let (_, _, layout, bounds, resize) = windows.get(entity).ok()?;
+        Some(layout.0.x + resize.map_or(bounds.0, |resize| resize.0).x)
     })
 }
 
@@ -900,7 +893,7 @@ fn destination(
                 && !parked
                 && !strip.is_fullscreen()
         })
-        .min_by_key(|(strip, _, _, _, _, _, selected, _)| (!*selected, strip.virtual_index))
+        .min_by_key(|(strip, _, _, _, _, _, selected, _)| strip.priority_key(*selected))
         .map(|(.., strip_entity)| strip_entity)
 }
 
@@ -1040,10 +1033,10 @@ fn report_landing(
                 .find(|(strip, ..)| strip.contains(press.window))?;
             let origin = layout_position.0 + reposition.map_or(position.0, |target| target.0);
             let size = resize.map_or(bounds.0, |resize| resize.0);
-            let padding = IVec2::new(window.horizontal_padding(), window.vertical_padding());
-            let min = origin + padding;
-            let max = (origin + size - padding).max(min);
-            Some((window.id(), IRect::from_corners(min, max)))
+            Some((
+                window.id(),
+                window.inset_frame(IRect::from_corners(origin, origin + size)),
+            ))
         });
     if drag.landing != landing {
         drag.landing = landing;

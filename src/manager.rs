@@ -383,7 +383,7 @@ impl WindowManagerApi for WindowManagerOS {
     }
 
     /// Centers the mouse cursor on the window if it's not already within the window's bounds.
-    #[instrument(level = Level::DEBUG, skip_all, fields(window))]
+    #[instrument(level = Level::DEBUG, skip_all, fields(?origin))]
     fn warp_mouse(&self, origin: Origin) {
         // Drop the local-event suppression interval to zero so HID mouse
         // events resume immediately after the warp. The default 250ms
@@ -870,13 +870,10 @@ pub fn bruteforce_windows(
     // Blocks until fewer than `MAX_CONCURRENT_BRUTEFORCE` apps are scanning.
     let _permit = BruteforceGate::get().acquire();
 
-    //
     // NOTE: MacOS API does not return AXUIElementRef of windows on inactive spaces. However,
     // we can just brute-force the element_id and create the AXUIElementRef ourselves.
     //  https://github.com/decodism
     //  https://github.com/lwouis/alt-tab-macos/issues/1324#issuecomment-2631035482
-    //
-
     let Some(data_ref) = CFMutableData::new(None, BUFSIZE) else {
         error!("error creating mutable data");
         return found_windows;

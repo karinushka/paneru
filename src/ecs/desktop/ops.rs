@@ -343,7 +343,6 @@ fn validate_window_move(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dispatch_focus_space(
     target: &SpaceRecord,
     census: &SpaceCensus,

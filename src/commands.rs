@@ -1807,9 +1807,13 @@ fn equalize_column(
     };
 
     if let Column::Stack(stack) = column {
-        #[allow(clippy::cast_precision_loss)]
-        let equal_height =
-            active_display.actual_bounds(&config).height() / i32::try_from(stack.len()).unwrap();
+        let Ok(count) = i32::try_from(stack.len()) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let equal_height = active_display.actual_bounds(&config).height() / count;
 
         for item in stack {
             for entity in item.window_iter() {

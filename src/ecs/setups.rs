@@ -165,7 +165,7 @@ fn note_layout_change(
     setups.changed_at = Some(time.elapsed());
 }
 
-#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+#[allow(clippy::too_many_arguments)]
 fn capture_setup(
     workspaces: Query<(Option<&ChildOf>, &LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
@@ -343,7 +343,6 @@ fn width_ops(snapshot: &PaneruState) -> Vec<LayoutOp> {
         .collect()
 }
 
-#[allow(clippy::needless_pass_by_value)]
 fn restore_setup(
     _: On<DisplaysSettled>,
     window_manager: Res<WindowManager>,

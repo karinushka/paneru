@@ -1831,7 +1831,7 @@ pub struct WindowParams {
 }
 
 impl WindowParams {
-    #![allow(unused)]
+    #[cfg(test)]
     pub fn new(title: &str, bundle_id: Option<String>) -> Self {
         Self {
             title: Regex::new(title).unwrap(),

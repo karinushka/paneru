@@ -625,7 +625,6 @@ pub(super) fn validate_desktop_memberships(
 /// Joins `wid` onto every ordinary Desktop on `disp` not already present in
 /// `memberships`, stopping on the first bridge error. Returns `(added, failed,
 /// may_have_applied)`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn join_window_to_desktops(
     wid: WinID,
     disp: &DisplaySpaces,

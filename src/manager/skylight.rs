@@ -37,67 +37,6 @@ unsafe extern "C" {
     /// Reports whether a window is currently ordered into the window list.
     pub fn SLSWindowIsOrderedIn(cid: ConnID, window_id: WinID, ordered_in: &mut u8) -> OSStatus;
 
-    /// Retrieves the bounding rectangle (`CGRect`) of a window.
-    ///
-    /// # Arguments
-    ///
-    /// * `cid` - The `ConnID` of the connection.
-    /// * `window_id` - The `WinID` of the window.
-    /// * `frame` - A mutable reference to a `CGRect` where the window bounds will be stored.
-    ///
-    /// # Returns
-    ///
-    /// A `CGError` indicating success or failure.
-    ///
-    /// # Original signature
-    /// extern `CGError` SLSGetWindowBounds(int cid, `uint32_t` wid, `CGRect` *frame);
-    // pub fn SLSGetWindowBounds(cid: ConnID, window_id: WinID, frame: &mut CGRect) -> CGError;
-
-    /// Moves a window to a new position at the compositor level (no IPC to the app).
-    ///
-    /// # Arguments
-    ///
-    /// * `cid` - The `ConnID` of the connection.
-    /// * `wid` - The `WinID` of the window to move.
-    /// * `point` - A pointer to a `CGPoint` with the new origin.
-    ///
-    /// # Returns
-    ///
-    /// A `CGError` indicating success or failure.
-    // pub fn SLSMoveWindow(cid: ConnID, wid: WinID, point: *const CGPoint) -> CGError;
-
-    /// Copies the managed display identifier for a given window.
-    /// This function returns a `CFStringRef` that identifies the display where the window is currently located.
-    ///
-    /// # Arguments
-    ///
-    /// * `cid` - The `ConnID` of the connection.
-    /// * `window_id` - The `WinID` of the window.
-    ///
-    /// # Returns
-    ///
-    /// A `CFStringRef` representing the display identifier, or `NULL` if not found.
-    ///
-    /// # Original signature
-    /// extern `CFStringRef` SLSCopyManagedDisplayForWindow(int cid, `uint32_t` wid);
-    // pub fn SLSCopyManagedDisplayForWindow(cid: ConnID, window_id: WinID) -> CFStringRef;
-
-    /// Copies the best managed display identifier for a given rectangle.
-    /// This function determines which display best contains or is intersected by the provided rectangle.
-    ///
-    /// # Arguments
-    ///
-    /// * `cid` - The `ConnID` of the connection.
-    /// * `frame` - The `CGRect` to find the best display for.
-    ///
-    /// # Returns
-    ///
-    /// A `CFStringRef` representing the best display identifier, or `NULL` if not found.
-    ///
-    /// # Original signature
-    /// extern `CFStringRef` SLSCopyBestManagedDisplayForRect(int cid, `CGRect` rect);
-    // pub fn SLSCopyBestManagedDisplayForRect(cid: ConnID, frame: CGRect) -> CFStringRef;
-
     /// Copies the managed space IDs (`u64` `CFNumber`s) hosting the given windows (`SInt32` `CFNumber`s).
     ///
     /// # Original signature

@@ -42,11 +42,6 @@
 //! host-specific extras differ (`paneru.on` / `paneru.bind` are embedded-only;
 //! `subscribe` and the socket-path helpers are client-only).
 
-#![allow(
-    clippy::needless_pass_by_value,
-    reason = "mlua callback signatures are by-value by contract"
-)]
-
 use std::rc::Rc;
 
 use mlua::{Function, Lua, LuaSerdeExt, Result, Table, Value};

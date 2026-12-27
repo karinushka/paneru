@@ -279,7 +279,7 @@ pub fn window_server_info() -> WindowServerInfo {
     // SAFETY: a CFArray of CFDictionary is toll-free bridged to NSArray.
     let array = unsafe { &*(&raw const *list).cast::<NSArray<AnyObject>>() };
     for entry in array {
-        let Some(id) = get(&entry, ns_string!("kCGWindowNumber")).map(|n| number(&n)) else {
+        let Some(id) = get(&entry, ns_string!("kCGWindowNumber")).map(|n| int(&n)) else {
             continue;
         };
         let Some(bounds) = get(&entry, ns_string!("kCGWindowBounds")) else {
@@ -292,8 +292,6 @@ pub fn window_server_info() -> WindowServerInfo {
             field(ns_string!("Width")),
             field(ns_string!("Height")),
         );
-        #[allow(clippy::cast_possible_truncation)]
-        let id = id as i32;
         let text = |key| get(&entry, key).and_then(|s| s.downcast::<NSString>().ok());
         let owner = text(ns_string!("kCGWindowOwnerName"));
         // `kCGWindowOwnerName` is localized (e.g. "程序坞" in zh-CN), so match Dock by bundle-ID PID.

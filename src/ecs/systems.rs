@@ -29,10 +29,10 @@ use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLI
 use crate::ecs::params::{FrameActivity, LayoutMotion, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, CommitAfterWrite, DockPosition, FlashMessage,
-    FloatsWhenRestored, FocusedMarker, Initializing, LowPowerMode, MissionControlActive,
-    ParkedTabMarker, PendingPositionWrite, Position, ReadDisplayProperties, RecheckFrameEvent,
-    RecheckPosition, RecheckSize, RestoreWindowState, Scrolling, SendMessageTrigger,
-    SpawnCommandsExt, SystemTheme, Unmanaged, WindowProperties,
+    FloatsWhenRestored, FocusedMarker, FullWidthMarker, Initializing, LowPowerMode,
+    MissionControlActive, ParkedTabMarker, PendingPositionWrite, Position, ReadDisplayProperties,
+    RecheckFrameEvent, RecheckPosition, RecheckSize, RestoreWindowState, Scrolling,
+    SendMessageTrigger, SpawnCommandsExt, SystemTheme, Unmanaged, WidthRatio, WindowProperties,
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
@@ -1270,6 +1270,7 @@ pub(crate) fn window_resized_update_frame(
     mut workspaces: Query<(&LayoutStrip, &mut Position, Option<&ChildOf>)>,
     displays: Query<(&Display, Option<&DockPosition>)>,
     drag: Res<crate::ecs::drag::WindowDrag>,
+    time: Res<Time>,
     config: Res<Config>,
     mut commands: Commands,
 ) {
@@ -1337,7 +1338,7 @@ pub(crate) fn window_resized_update_frame(
             // Dragging an edge is a deliberate width change. Other resizes of
             // the window, an app's own among them, don't replace the share.
             if old_frame.width() != new_frame.width()
-                && drag.resizing_by_hand(entity)
+                && drag.resizing_by_hand(entity, time.elapsed())
                 && let Some((strip, _, Some(parent))) = active_strip.as_ref()
                 && let Ok((display, dock)) = displays.get(parent.parent())
             {
@@ -1345,6 +1346,9 @@ pub(crate) fn window_resized_update_frame(
                 let share = f64::from(new_frame.width()) / f64::from(viewport);
                 for member in strip.column_members(entity) {
                     commands.set_width_share(member, share);
+                    if let Ok(mut entity_commands) = commands.get_entity(member) {
+                        entity_commands.try_remove::<FullWidthMarker>();
+                    }
                 }
             }
         }
@@ -2525,6 +2529,7 @@ type SettledWindows<'w, 's> = Query<
         &'static Position,
         &'static Bounds,
         &'static ChildOf,
+        Option<&'static WidthRatio>,
     ),
     (
         Without<Unmanaged>,
@@ -2599,7 +2604,7 @@ fn collect_onscreen_column_tops(
         .filter_map(|column| {
             let is_single = matches!(column, Column::Single(_));
             let entity = column.top()?;
-            let (_, window, Position(position), Bounds(bounds), child) =
+            let (_, window, Position(position), Bounds(bounds), child, _) =
                 windows.get(entity).ok()?;
             if is_offscreen_sliver(
                 *position,
@@ -2734,6 +2739,9 @@ pub(crate) fn regroup_stray_native_tabs(
             .inspect_err(|err| error!("Failed to convert to tabs: {err}"))
             .is_ok()
         {
+            if let Ok((_, _, _, _, _, Some(share))) = windows.get(leader) {
+                commands.set_width_share(hidden.entity, share.0);
+            }
             regrouped.push(hidden.entity);
         }
     }
@@ -2753,6 +2761,7 @@ type TabCandidateWindows<'w, 's> = Query<
         &'static Position,
         &'static Bounds,
         &'static ChildOf,
+        Option<&'static WidthRatio>,
         Has<FocusedMarker>,
     ),
 >;
@@ -2786,7 +2795,7 @@ pub(crate) fn detect_tabbed_windows(
         let mut same_size = workspace_entities
             .iter()
             .filter_map(|e| windows.get(*e).ok())
-            .filter(|(leader, _, _, Bounds(leader_bounds), child, _)| {
+            .filter(|(leader, _, _, Bounds(leader_bounds), child, _, _)| {
                 *leader != entity
                     && child.parent() == app_entity
                     && leader_bounds.chebyshev_distance(*bounds) <= 1
@@ -2808,21 +2817,34 @@ pub(crate) fn detect_tabbed_windows(
         let tabbed = same_size
             .iter()
             .find_map(
-                |(leader, window, Position(leader_position), _, _, leader_focused)| {
+                |(
+                    leader,
+                    window,
+                    Position(leader_position),
+                    _,
+                    _,
+                    leader_share,
+                    leader_focused,
+                )| {
                     // If the window has a positional match, it's tabbed! The hidden
                     // test belongs here rather than after the search: a group the
                     // app is already showing one member of would otherwise be
                     // picked and then rejected, hiding the sibling that matches.
                     (leader_position.chebyshev_distance(*position) <= 1
                         && hidden_leader(window.id()))
-                    .then_some((*leader, window.id(), *leader_focused))
+                    .then_some((
+                        *leader,
+                        window.id(),
+                        leader_share.map(|share| share.0),
+                        *leader_focused,
+                    ))
                 },
             )
             .or_else(|| {
                 // Otherwise if no windows were found by position, sort all the windows by distance
                 // and then pick the one which is currently offscreen.
                 // This heuristic relaxes the position matching, because the window is bumped into view.
-                same_size.sort_by_key(|(_, _, Position(candidate_position), _, _, _)| {
+                same_size.sort_by_key(|(_, _, Position(candidate_position), _, _, _, _)| {
                     position.x.abs_diff(candidate_position.x)
                 });
                 same_size.into_iter().find_map(
@@ -2832,16 +2854,22 @@ pub(crate) fn detect_tabbed_windows(
                         Position(leader_position),
                         Bounds(leader_bounds),
                         _,
+                        leader_share,
                         leader_focused,
                     )| {
                         let offscreen = !display_bounds.contains(*leader_position)
                             || !display_bounds.contains(*leader_position + leader_bounds);
-                        offscreen.then_some((leader, window.id(), leader_focused))
+                        offscreen.then_some((
+                            leader,
+                            window.id(),
+                            leader_share.map(|share| share.0),
+                            leader_focused,
+                        ))
                     },
                 )
             });
 
-        if let Some((leader, leader_id, leader_focused)) = tabbed
+        if let Some((leader, leader_id, leader_share, leader_focused)) = tabbed
             && hidden_leader(leader_id)
             && let Some((mut strip, _)) =
                 workspaces.iter_mut().find(|strip| strip.0.contains(leader))
@@ -2851,14 +2879,19 @@ pub(crate) fn detect_tabbed_windows(
                 .convert_to_tabs(leader, entity)
                 .inspect_err(|err| error!("Failed to convert to tabs: {err}"))
                 .is_ok()
-                && (leader_focused || app.is_frontmost())
-                && let Ok(mut entity_commands) = commands.get_entity(entity)
             {
-                // The app already switched its native tab group from `leader`
-                // to `entity`. Mirror the focus in ECS without sending a raw
-                // SkyLight deactivate to the hidden sibling tab, which leaves
-                // native-tabbed apps like Ghostty thinking the tab lost focus.
-                entity_commands.try_insert(FocusedMarker);
+                if let Some(share) = leader_share {
+                    commands.set_width_share(entity, share);
+                }
+                if (leader_focused || app.is_frontmost())
+                    && let Ok(mut entity_commands) = commands.get_entity(entity)
+                {
+                    // The app already switched its native tab group from `leader`
+                    // to `entity`. Mirror the focus in ECS without sending a raw
+                    // SkyLight deactivate to the hidden sibling tab, which leaves
+                    // native-tabbed apps like Ghostty thinking the tab lost focus.
+                    entity_commands.try_insert(FocusedMarker);
+                }
             }
         }
     }

@@ -1215,13 +1215,19 @@ fn resize_window(
                 && let Some(size) = windows.size(sibling)
             {
                 commands.resize_entity(sibling, size.with_x(new_width));
-                commands.set_width_share(sibling, next_ratio);
             }
         }
     }
 
     commands.resize_entity(entity, size);
-    commands.set_width_share(entity, next_ratio);
+    let members = strip.column_members(entity);
+    if members.is_empty() {
+        commands.set_width_share(entity, next_ratio);
+    } else {
+        for member in members {
+            commands.set_width_share(member, next_ratio);
+        }
+    }
     commands.reshuffle_around(entity);
     if matches!(operation, Operation::SetWidth(_)) {
         layout_ops_processed.write(crate::ecs::layout_ops::LayoutOpsProcessed);
@@ -1636,8 +1642,10 @@ fn to_next_display(
     );
     let center = other_bounds.center().x;
     // A window macOS filled covers its display, but its share is still the one
-    // it had before.
-    let filled = size.x >= active_display.bounds().width();
+    // it had before. Ignore shares already >= 1.0 (oversized columns) and
+    // widths wider than the display (e.g. a min-width clamp on a narrow display).
+    let filled = size.x == active_display.bounds().width()
+        && windows.width_ratio(entity).is_none_or(|share| share < 1.0);
     let width_ratio = filled.then_some(1.0);
     let dest = other_bounds.min.with_x(center - size.x / 2);
 

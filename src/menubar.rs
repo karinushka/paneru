@@ -35,6 +35,7 @@ use crate::ecs::layout::LayoutStrip;
 use crate::ecs::params::ActiveDisplay;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, FocusedMarker, Unmanaged,
+    WidthRatio,
 };
 use crate::events::{Event, EventSender};
 use crate::manager::Display;
@@ -1010,7 +1011,12 @@ impl Drop for MenuBarManager {
 
 type FocusedMenuChanges = (
     With<FocusedMarker>,
-    Or<(Added<FocusedMarker>, Changed<Bounds>, Changed<Unmanaged>)>,
+    Or<(
+        Added<FocusedMarker>,
+        Changed<Bounds>,
+        Changed<WidthRatio>,
+        Changed<Unmanaged>,
+    )>,
 );
 
 /// Position-only animation and swipe frames do not affect menu content.
@@ -1063,11 +1069,18 @@ fn selected_width_percentages(widths: &[i32], ratio: Option<f64>) -> Vec<i32> {
         .collect()
 }
 
+type FocusedMenuWindow<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Bounds, Option<&'static WidthRatio>, Has<Unmanaged>),
+    With<FocusedMarker>,
+>;
+
 #[allow(clippy::too_many_arguments)]
 pub fn update_menu_bar(
     active_display: ActiveDisplay,
     workspaces: Query<&LayoutStrip>,
-    focused: Query<(&Bounds, Has<Unmanaged>), With<FocusedMarker>>,
+    focused: FocusedMenuWindow,
     census: Option<Res<DesktopCensus>>,
     bridge_state: Option<Res<DesktopBridgeState>>,
     config: Res<Config>,
@@ -1096,8 +1109,13 @@ pub fn update_menu_bar(
     let viewport = active_display.actual_bounds(&config);
 
     let focused_window = focused.iter().next();
-    let focused_width_ratio = focused_window.and_then(|(bounds, unmanaged)| {
-        (!unmanaged).then(|| f64::from(bounds.0.x) / f64::from(viewport.width()))
+    let focused_width_ratio = focused_window.and_then(|(bounds, share, unmanaged)| {
+        (!unmanaged).then(|| {
+            share.map_or_else(
+                || f64::from(bounds.0.x) / f64::from(viewport.width()),
+                |share| share.0,
+            )
+        })
     });
     let desktops = menu_desktop_snapshot(
         census.as_deref(),
@@ -1396,7 +1414,9 @@ mod tests {
     #[test]
     fn menu_updates_ignore_position_animation_but_track_menu_inputs() {
         use crate::ecs::layout::LayoutStrip;
-        use crate::ecs::{ActiveWorkspaceMarker, Bounds, FocusedMarker, Position, Unmanaged};
+        use crate::ecs::{
+            ActiveWorkspaceMarker, Bounds, FocusedMarker, Position, Unmanaged, WidthRatio,
+        };
         use bevy::app::{App, PostUpdate};
         use bevy::ecs::{resource::Resource, schedule::IntoScheduleConfigs, system::ResMut};
         use bevy::math::IVec2;
@@ -1418,6 +1438,7 @@ mod tests {
             .spawn((
                 Bounds(IVec2::new(400, 600)),
                 Position(IVec2::ZERO),
+                WidthRatio(0.4),
                 FocusedMarker,
             ))
             .id();
@@ -1431,37 +1452,40 @@ mod tests {
         app.world_mut().get_mut::<Bounds>(window).unwrap().0.x = 500;
         app.update();
         assert_eq!(app.world().resource::<Updates>().0, 2);
+        app.world_mut().get_mut::<WidthRatio>(window).unwrap().0 = 0.3;
+        app.update();
+        assert_eq!(app.world().resource::<Updates>().0, 3);
         app.world_mut()
             .entity_mut(window)
             .insert(Unmanaged::Floating);
         app.update();
-        assert_eq!(app.world().resource::<Updates>().0, 3);
+        assert_eq!(app.world().resource::<Updates>().0, 4);
         app.world_mut().entity_mut(window).remove::<Unmanaged>();
         app.update();
-        assert_eq!(app.world().resource::<Updates>().0, 4);
+        assert_eq!(app.world().resource::<Updates>().0, 5);
         app.world_mut().entity_mut(window).remove::<FocusedMarker>();
         app.update();
-        assert_eq!(app.world().resource::<Updates>().0, 5);
+        assert_eq!(app.world().resource::<Updates>().0, 6);
         app.world_mut().get_mut::<Bounds>(window).unwrap().0.x = 600;
         app.update();
-        assert_eq!(app.world().resource::<Updates>().0, 5);
+        assert_eq!(app.world().resource::<Updates>().0, 6);
         app.world_mut().entity_mut(window).insert(FocusedMarker);
         app.update();
-        assert_eq!(app.world().resource::<Updates>().0, 6);
+        assert_eq!(app.world().resource::<Updates>().0, 7);
         app.world_mut()
             .get_mut::<LayoutStrip>(strip)
             .unwrap()
             .virtual_index = 1;
         app.update();
-        assert_eq!(app.world().resource::<Updates>().0, 7);
+        assert_eq!(app.world().resource::<Updates>().0, 8);
         let offscreen = app.world_mut().spawn(LayoutStrip::new(1, 2)).id();
         app.update();
-        assert_eq!(app.world().resource::<Updates>().0, 8);
+        assert_eq!(app.world().resource::<Updates>().0, 9);
         app.world_mut().despawn(offscreen);
         app.update();
-        assert_eq!(app.world().resource::<Updates>().0, 9);
+        assert_eq!(app.world().resource::<Updates>().0, 10);
         app.update();
-        assert_eq!(app.world().resource::<Updates>().0, 9);
+        assert_eq!(app.world().resource::<Updates>().0, 10);
     }
 
     #[test]

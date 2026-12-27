@@ -16,8 +16,8 @@ use crate::ecs::focus::{PendingFocusLayout, PromoteFloatingLayer};
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::{
-    ActiveWorkspaceMarker, DockPosition, MissionControlActive, Position, RepositionMarker,
-    Scrolling, SelectedVirtualMarker, SpawnCommandsExt, UpdateSet,
+    ActiveWorkspaceMarker, DockPosition, FullWidthMarker, MissionControlActive, Position,
+    RepositionMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, UpdateSet,
 };
 use bevy::ecs::schedule::common_conditions::on_message;
 
@@ -313,17 +313,20 @@ fn is_window_obscured_beyond_ratio(
 /// * `active_display` - A query for the active display.
 /// * `main_cid` - The main connection ID resource.
 /// * `commands` - Bevy commands to trigger a reshuffle.
+#[allow(clippy::too_many_arguments)]
 fn mouse_down_trigger(
     mut messages: MessageReader<InputEvent>,
     workspaces: ClickableWorkspaces,
     displays: Query<(&Display, Option<&DockPosition>)>,
     window_manager: Res<WindowManager>,
     stale_markers: StaleClickMarkers,
+    time: Res<Time>,
     mut ctx: WindowCtx,
     mut drag: ResMut<WindowDrag>,
 ) {
+    let now = time.elapsed();
     for InputEvent(event) in messages.read() {
-        drag.track(event);
+        drag.track(event, now);
         let Event::MouseDown { point, button, .. } = event else {
             continue;
         };
@@ -499,10 +502,21 @@ fn mouse_resize_trigger(
             frame.max.x += dx;
         }
         commands.resize_entity(entity, frame.size());
+        if windows.full_width(entity).is_some()
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_remove::<FullWidthMarker>();
+        }
         let viewport = active_display.actual_bounds(&config).width();
         let share = f64::from(frame.width()) / f64::from(viewport);
         for member in strip.column_members(entity) {
             commands.set_width_share(member, share);
+            if member != entity
+                && windows.full_width(member).is_some()
+                && let Ok(mut entity_commands) = commands.get_entity(member)
+            {
+                entity_commands.try_remove::<FullWidthMarker>();
+            }
         }
     }
 }

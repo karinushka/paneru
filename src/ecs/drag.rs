@@ -13,7 +13,7 @@ use bevy::math::{IRect, IVec2};
 use bevy::time::Time;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::debug;
 
 use crate::config::Config;
@@ -92,7 +92,7 @@ impl Drop for DragFlagGuard {
 struct Hand {
     window: Entity,
     moved: bool,
-    let_go: Option<Instant>,
+    let_go: Option<Duration>,
 }
 
 struct Press {
@@ -194,8 +194,10 @@ impl WindowDrag {
         });
     }
 
-    pub(super) fn track(&mut self, event: &Event) {
-        if let Some(hand) = self.hand.as_mut().filter(|hand| hand.let_go.is_none()) {
+    pub(super) fn track(&mut self, event: &Event, now: Duration) {
+        if matches!(event, Event::CancelDrag) {
+            self.hand = None;
+        } else if let Some(hand) = self.hand.as_mut().filter(|hand| hand.let_go.is_none()) {
             match event {
                 Event::MouseDragged {
                     button: MouseButton::Left,
@@ -205,7 +207,7 @@ impl WindowDrag {
                     button: MouseButton::Left,
                     ..
                 }
-                | Event::MouseMoved { .. } => hand.let_go = Some(Instant::now()),
+                | Event::MouseMoved { .. } => hand.let_go = Some(now),
                 _ => {}
             }
         }
@@ -237,14 +239,14 @@ impl WindowDrag {
     /// Whether a resize of `entity` is the pointer's, dragging its edge: it is
     /// pressed on the window and has moved, or was let go just now, and isn't
     /// carrying it.
-    pub(super) fn resizing_by_hand(&self, entity: Entity) -> bool {
+    pub(super) fn resizing_by_hand(&self, entity: Entity, now: Duration) -> bool {
         !self.holds(entity)
             && self.hand.as_ref().is_some_and(|hand| {
                 hand.window == entity
                     && hand.moved
                     && hand
                         .let_go
-                        .is_none_or(|let_go| let_go.elapsed() < HAND_RESIZE_GRACE)
+                        .is_none_or(|let_go| now.saturating_sub(let_go) < HAND_RESIZE_GRACE)
             })
     }
 

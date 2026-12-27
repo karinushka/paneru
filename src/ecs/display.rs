@@ -997,10 +997,14 @@ fn resize_to_shares(world: &mut World, windows: &[Entity], viewport_width: i32) 
         if world.get::<Unmanaged>(window).is_some() {
             continue;
         }
-        let Some(share) = world.get::<WidthRatio>(window) else {
+        let Some(share) = world
+            .get::<WidthRatio>(window)
+            .map(|share| share.0)
+            .filter(|share| share.is_finite() && *share > 0.0)
+        else {
             continue;
         };
-        let new_width = round_px(share.0 * f64::from(viewport_width));
+        let new_width = round_px(share * f64::from(viewport_width)).max(1);
         if let Some(mut resize) = world.get_mut::<ResizeMarker>(window) {
             if resize.0.x != new_width {
                 resize.0.x = new_width;

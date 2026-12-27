@@ -806,6 +806,7 @@ impl QueryState for PaneruQueryState {
                     let visibility = frame
                         .and_then(|frame| window_visibility(frame, displays, sliver_width))
                         .map(|(display_id, visible)| (display_id, visible && !hidden));
+                    let floating = matches!(unmanaged, Some(Unmanaged::Floating));
                     let (column, row) = positions
                         .get(&entity)
                         .map_or((None, None), |&(column, row)| (Some(column), Some(row)));
@@ -817,7 +818,7 @@ impl QueryState for PaneruQueryState {
                         role: window.role().ok(),
                         subrole: window.subrole().ok(),
                         focused: focused_entity == Some(entity),
-                        floating: matches!(unmanaged, Some(Unmanaged::Floating)),
+                        floating,
                         display_id: visibility.map(|(display_id, _)| display_id),
                         frame: frame.map(|frame| Frame {
                             x: frame.min.x,
@@ -829,8 +830,7 @@ impl QueryState for PaneruQueryState {
                         column,
                         row,
                         tabbed: strip.is_tabbed_display(entity),
-                        width_share: strip
-                            .contains(entity)
+                        width_share: (column.is_some() && !floating)
                             .then(|| windows.width_ratio(entity))
                             .flatten(),
                     })

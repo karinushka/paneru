@@ -431,13 +431,7 @@ fn apply(
             // explicit width ratio forward so the delayed cross-display resize
             // does not overwrite it with the pre-move ratio.
             if !batch.cross_display.is_empty() {
-                let members: Vec<Entity> = item
-                    .strip
-                    .index_of(entity)
-                    .ok()
-                    .and_then(|index| item.strip.get(index).ok())
-                    .map_or_else(|| vec![entity], |column| column.window_iter().collect());
-                for member in members {
+                for member in item.strip.column_members(entity) {
                     if let Some(initial) = batch.cross_display.get_mut(&member) {
                         initial.ratio = Some(ratio);
                     }
@@ -470,13 +464,7 @@ fn apply(
             };
             let width = round_px(ratio * f64::from(viewport.width()));
             // Stacked siblings share a column, and so its width.
-            let strip = item.strip;
-            let members: Vec<Entity> = strip
-                .index_of(entity)
-                .ok()
-                .and_then(|index| strip.get(index).ok())
-                .map_or_else(|| vec![entity], |column| column.window_iter().collect());
-            for member in members {
+            for member in item.strip.column_members(entity) {
                 if let Some(size) = windows.size(member) {
                     commands.resize_entity(member, size.with_x(width));
                 }

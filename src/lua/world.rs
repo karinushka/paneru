@@ -184,7 +184,7 @@ pub(super) struct DispatchWorld {
     window_set: SharedRead<WindowSet>,
     /// Unlike the other two caches, this survives the batch — the store only
     /// changes on a write, tracked by the revision stamp.
-    script_state: RefCell<Option<(u64, ScriptState)>>,
+    script_state: RefCell<Option<(u64, Arc<ScriptState>)>>,
 }
 
 impl DispatchWorld {
@@ -233,18 +233,17 @@ impl DispatchWorld {
     /// copy is stale. The stamp is taken *before* the read, so a write landing
     /// mid-read leaves the copy marked older than it is — re-read needlessly
     /// next time, which is the harmless direction to be wrong in.
-    pub(super) async fn script_state(&self) -> Result<ScriptState, String> {
+    pub(super) async fn script_state(&self) -> Result<Arc<ScriptState>, String> {
         self.available("paneru.state")?;
         let revision = self.access.revision.load(Ordering::Acquire);
-        let cached = self.script_state.borrow().clone();
-        match cached {
-            Some((stamp, state)) if stamp == revision => Ok(state),
-            _ => {
-                let fresh = self.access.script_state().await?;
-                *self.script_state.borrow_mut() = Some((revision, fresh.clone()));
-                Ok(fresh)
-            }
+        if let Some((stamp, state)) = self.script_state.borrow().as_ref()
+            && *stamp == revision
+        {
+            return Ok(Arc::clone(state));
         }
+        let fresh = Arc::new(self.access.script_state().await?);
+        *self.script_state.borrow_mut() = Some((revision, Arc::clone(&fresh)));
+        Ok(fresh)
     }
 
     /// Applies one write and reports what became of it. Unlike a command, this

@@ -7,7 +7,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_app_kit::NSFont;
-use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFRetained, CGAffineTransform, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage};
 use objc2_foundation::{NSArray, NSRange, NSSize, NSString, ns_string};
 use objc2_quartz_core::{
@@ -709,9 +709,21 @@ impl Animated {
     /// Sets the decorations for progress `p`, without animating.
     pub(super) fn decorate(&self, p: f64) {
         let p = p.clamp(0.0, 1.0);
-        self.for_each_decoration(|layer, key, start, grow| {
-            set_key_path(layer, key, start + grow * p);
-        });
+        let corner = self.corner * p;
+        self.layer.setCornerRadius(corner);
+        if let Some(clip) = &self.clip {
+            clip.setCornerRadius(corner);
+        }
+        if let Some(outline) = &self.outline {
+            let out = self.gap + self.ring;
+            outline.setBorderWidth(self.ring * p);
+            outline.setCornerRadius((self.corner + out) * p);
+            let grow = 2.0 * out * p;
+            outline.setBounds(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(self.base.0 + grow, self.base.1 + grow),
+            ));
+        }
     }
 
     /// Changes selection without disturbing the ring's geometry animation.
@@ -746,16 +758,14 @@ impl Animated {
 
     fn apply(&self, f: &Rect, opacity: f64) {
         self.layer.setPosition(centre(f));
-        set_key_path(
-            &self.layer,
-            ns_string!("transform.scale.x"),
-            f.w / self.base.0,
-        );
-        set_key_path(
-            &self.layer,
-            ns_string!("transform.scale.y"),
-            f.h / self.base.1,
-        );
+        self.layer.setAffineTransform(CGAffineTransform {
+            a: f.w / self.base.0,
+            b: 0.0,
+            c: 0.0,
+            d: f.h / self.base.1,
+            tx: 0.0,
+            ty: 0.0,
+        });
         #[allow(clippy::cast_possible_truncation)]
         self.layer.setOpacity(opacity as f32);
     }
@@ -765,12 +775,23 @@ impl Animated {
         self.decorate(p);
     }
 
-    /// Places a layer directly at `rect` with opacity and decorations at open
-    /// progress `p`, removing any in-flight animations.
-    pub(super) fn set_rect_at_progress(&self, rect: &Rect, p: f64) {
-        self.stop_animations();
+    /// Places a layer directly at `rect` with opacity and (optionally)
+    /// decorations at open progress `p`, removing in-flight animations when
+    /// `clear_animations` is set.
+    pub(super) fn set_rect_at_progress(
+        &self,
+        rect: &Rect,
+        p: f64,
+        clear_animations: bool,
+        update_decorations: bool,
+    ) {
+        if clear_animations {
+            self.stop_animations();
+        }
         self.apply(rect, self.opacity_at(p));
-        self.decorate(p);
+        if update_decorations {
+            self.decorate(p);
+        }
     }
 
     /// Springs a layer from `from` (at open progress `from_p`) to `to` (fully

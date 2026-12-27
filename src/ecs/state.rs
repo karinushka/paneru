@@ -136,28 +136,6 @@ pub use crate::types::state::{
     VirtualWorkspaceState as PaneruVirtualWorkspaceState, WindowState as PaneruWindowState,
 };
 
-/// Each tiled window's column in the strip and row within that column, both
-/// zero-based. Tabs share their row; a stack's tab group is one row of it.
-fn strip_positions(strip: &LayoutStrip) -> HashMap<Entity, (u32, u32)> {
-    let mut positions = HashMap::new();
-    for (column, windows) in (0u32..).zip(strip.columns()) {
-        match windows {
-            Column::Single(entity) | Column::Fullscren(entity) => {
-                positions.insert(*entity, (column, 0));
-            }
-            Column::Tabs(tabs) => {
-                positions.extend(tabs.iter().map(|&entity| (entity, (column, 0))));
-            }
-            Column::Stack(items) => {
-                for (row, item) in (0u32..).zip(items) {
-                    positions.extend(item.window_iter().map(|entity| (entity, (column, row))));
-                }
-            }
-        }
-    }
-    positions
-}
-
 /// Resolves which display a window frame is on and whether more than a sliver of
 /// it is showing there. Returns `None` when the frame misses every display.
 fn window_visibility(
@@ -539,7 +517,8 @@ impl QueryStateParams<'_, '_> {
 
         // Group the workspace strips by the display entity that owns them, so
         // each display can be built with its own workspaces in one pass.
-        let has_floating = has_floating_windows(&self.windows);
+        let floating_by_id = floating_windows_by_id(&self.windows);
+        let has_floating = !floating_by_id.is_empty();
         let mut strips_by_display: HashMap<Entity, Vec<WorkspaceSet>> = HashMap::new();
         for (child, strip, active_workspace, selected_workspace) in self.workspaces {
             // Only ask for floating windows on a workspace that's actually
@@ -596,10 +575,8 @@ impl QueryStateParams<'_, '_> {
                 floating_entities
                     .into_iter()
                     .filter_map(|window_id| {
-                        let (_, entity) = self.windows.find(window_id)?;
-                        let (_, _, unmanaged) = self.windows.get_managed(entity)?;
-                        (matches!(unmanaged, Some(Unmanaged::Floating)) && !strip.contains(entity))
-                            .then_some(entity)
+                        let &entity = floating_by_id.get(&window_id)?;
+                        (!strip.contains(entity)).then_some(entity)
                     })
                     .filter_map(|entity| self.window_record(entity, focused_entity, sliver_width)),
             );
@@ -665,7 +642,7 @@ impl QueryStateParams<'_, '_> {
         Some(crate::types::windowset::WindowRec {
             id: window.id(),
             app_name: app.name().to_string(),
-            bundle_id: app.bundle_id().unwrap_or_default().clone(),
+            bundle_id: app.bundle_id().unwrap_or_default(),
             title: window.title().unwrap_or_default(),
             role: window.role().ok(),
             subrole: window.subrole().ok(),
@@ -683,13 +660,11 @@ impl QueryStateParams<'_, '_> {
     }
 }
 
-fn has_floating_windows(windows: &Windows) -> bool {
-    windows.iter().any(|(_, entity)| {
-        matches!(
-            windows.get_managed(entity),
-            Some((_, _, Some(Unmanaged::Floating)))
-        )
-    })
+fn floating_windows_by_id(windows: &Windows) -> HashMap<WinID, Entity> {
+    windows
+        .floating_iter()
+        .map(|(window, entity)| (window.id(), entity))
+        .collect()
 }
 
 fn untracked_floating_in_space(
@@ -771,9 +746,9 @@ impl QueryState for PaneruQueryState {
             ..PaneruActiveState::default()
         };
 
-        let has_floating = has_floating_windows(windows);
+        let floating_by_id = floating_windows_by_id(windows);
+        let has_floating = !floating_by_id.is_empty();
         for (child, strip, active_workspace, selected_workspace) in workspaces {
-            let positions = strip_positions(strip);
             let query_space =
                 active_workspace || selected_workspace && active_workspace_id != Some(strip.id());
             let floating = untracked_floating_in_space(
@@ -783,19 +758,32 @@ impl QueryState for PaneruQueryState {
             )
             .into_iter()
             .filter_map(|window_id| {
-                let (_, entity) = windows.find(window_id)?;
-                let (_, _, unmanaged) = windows.get_managed(entity)?;
-                (matches!(unmanaged, Some(Unmanaged::Floating)) && !strip.contains(entity))
-                    .then_some(entity)
+                let &entity = floating_by_id.get(&window_id)?;
+                (!strip.contains(entity)).then_some((entity, None, None))
             });
-            let row_windows = strip
-                .window_iter()
+            let tiled = (0u32..).zip(strip.columns()).flat_map(|(col_idx, column)| {
+                let (single_row, stack_rows) = match column {
+                    Column::Single(entity) | Column::Fullscren(entity) => {
+                        (std::slice::from_ref(entity), &[][..])
+                    }
+                    Column::Tabs(tabs) => (tabs.as_slice(), &[][..]),
+                    Column::Stack(items) => (&[][..], items.as_slice()),
+                };
+                single_row
+                    .iter()
+                    .map(move |&entity| (entity, Some(col_idx), Some(0u32)))
+                    .chain((0u32..).zip(stack_rows).flat_map(move |(row_idx, item)| {
+                        item.window_iter()
+                            .map(move |entity| (entity, Some(col_idx), Some(row_idx)))
+                    }))
+            });
+            let row_windows = tiled
                 .chain(floating)
-                .filter_map(|entity| {
+                .filter_map(|(entity, column, row)| {
                     let (window, _, unmanaged) = windows.get_managed(entity)?;
                     let app_entity = windows.parent(entity)?;
                     let app = apps.get(app_entity).ok()?;
-                    let bundle_id = app.bundle_id().unwrap_or_default().clone();
+                    let bundle_id = app.bundle_id().unwrap_or_default();
                     let app_name = app.name().to_string();
                     let title = window.title().unwrap_or_default();
                     let frame = windows.frame(entity);
@@ -807,9 +795,6 @@ impl QueryState for PaneruQueryState {
                         .and_then(|frame| window_visibility(frame, displays, sliver_width))
                         .map(|(display_id, visible)| (display_id, visible && !hidden));
                     let floating = matches!(unmanaged, Some(Unmanaged::Floating));
-                    let (column, row) = positions
-                        .get(&entity)
-                        .map_or((None, None), |&(column, row)| (Some(column), Some(row)));
                     Some(PaneruWindowState {
                         window_id: window.id(),
                         bundle_id,

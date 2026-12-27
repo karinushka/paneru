@@ -271,10 +271,12 @@ impl WindowManagerOS {
     fn active_display_uuid(&self) -> Result<CFRetained<CFString>> {
         unsafe {
             let ptr = SLSCopyActiveMenuBarDisplayIdentifier(self.main_cid);
-            let ptr = NonNull::new(ptr.cast_mut()).ok_or(Error::NotFound(format!(
-                "can not find active display for connection {}.",
-                self.main_cid
-            )))?;
+            let ptr = NonNull::new(ptr.cast_mut()).ok_or_else(|| {
+                Error::NotFound(format!(
+                    "can not find active display for connection {}.",
+                    self.main_cid
+                ))
+            })?;
             Ok(CFRetained::from_raw(ptr))
         }
     }
@@ -663,10 +665,12 @@ fn window_iterator_for_connection(
             &mut clear_tags,
         )
     })
-    .ok_or(Error::InvalidInput(format!(
-        "{}: nullptr returned from SLSCopyWindowsWithOptionsAndTags.",
-        function_name!()
-    )))?;
+    .ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "{}: nullptr returned from SLSCopyWindowsWithOptionsAndTags.",
+            function_name!()
+        ))
+    })?;
     let window_list_ref = unsafe { CFRetained::from_raw(ptr) };
 
     let count = window_list_ref.count();

@@ -6,7 +6,7 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::query::{Changed, Has, Or, QueryData, With, Without};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{not, resource_exists};
-use bevy::ecs::system::{Commands, ParamSet, Populated, Query, Res};
+use bevy::ecs::system::{Commands, Local, ParamSet, Populated, Query, Res};
 use bevy::math::IRect;
 use std::collections::VecDeque;
 use stdext::function_name;
@@ -638,6 +638,15 @@ impl LayoutStrip {
         }
     }
 
+    /// Finds the index of a window within the pane without allocating an error.
+    pub fn position_of(&self, entity: Entity) -> Option<usize> {
+        self.columns.iter().position(|column| match column {
+            Column::Single(id) | Column::Fullscren(id) => *id == entity,
+            Column::Stack(stack) => stack.iter().any(|item| item.contains(entity)),
+            Column::Tabs(stack) => stack.contains(&entity),
+        })
+    }
+
     /// Finds the index of a window within the pane.
     /// If the window is part of a stack, it returns the index of the panel containing the stack.
     ///
@@ -649,26 +658,17 @@ impl LayoutStrip {
     ///
     /// `Ok(usize)` with the index if found, otherwise `Err(Error)`.
     pub fn index_of(&self, entity: Entity) -> Result<usize> {
-        self.columns
-            .iter()
-            .position(|column| match column {
-                Column::Single(id) | Column::Fullscren(id) => *id == entity,
-                Column::Stack(stack) => stack.iter().any(|item| item.contains(entity)),
-                Column::Tabs(stack) => stack.contains(&entity),
-            })
-            .ok_or(Error::NotFound(format!(
+        self.position_of(entity).ok_or_else(|| {
+            Error::NotFound(format!(
                 "{}: can not find window {entity} in the current pane.",
                 function_name!()
-            )))
+            ))
+        })
     }
 
     /// Returns `true` if the strip contains the given entity.
     pub fn contains(&self, entity: Entity) -> bool {
-        self.columns.iter().any(|column| match column {
-            Column::Single(id) | Column::Fullscren(id) => *id == entity,
-            Column::Stack(stack) => stack.iter().any(|item| item.contains(entity)),
-            Column::Tabs(stack) => stack.contains(&entity),
-        })
+        self.position_of(entity).is_some()
     }
 
     /// Inserts a window ID into the pane at a specified position.
@@ -911,6 +911,16 @@ impl LayoutStrip {
         }
     }
 
+    /// Borrows the `Column` at a specified index in the pane without cloning.
+    pub fn column(&self, at: usize) -> Option<&Column> {
+        self.columns.get(at)
+    }
+
+    /// Borrows the `Column` containing `entity` without cloning.
+    pub fn column_of(&self, entity: Entity) -> Option<&Column> {
+        self.position_of(entity).and_then(|at| self.column(at))
+    }
+
     /// Retrieves the `Panel` at a specified index in the pane.
     ///
     /// # Arguments
@@ -924,17 +934,14 @@ impl LayoutStrip {
         self.columns
             .get(at)
             .cloned()
-            .ok_or(Error::InvalidInput(format!(
-                "{}: {at} out of bounds",
-                function_name!()
-            )))
+            .ok_or_else(|| Error::InvalidInput(format!("{}: {at} out of bounds", function_name!())))
     }
 
     /// Every window in `entity`'s column, itself included, or none if it isn't
     /// in the strip.
     pub fn column_members(&self, entity: Entity) -> Vec<Entity> {
-        self.index_of(entity)
-            .and_then(|index| self.get(index))
+        self.position_of(entity)
+            .and_then(|index| self.column(index))
             .map(|column| column.window_iter().collect())
             .unwrap_or_default()
     }
@@ -1180,7 +1187,7 @@ impl LayoutStrip {
         let item_index = items
             .iter()
             .position(|item| item.contains(entity))
-            .ok_or(Error::NotFound(format!("Entity {entity} not in stack")))?;
+            .ok_or_else(|| Error::NotFound(format!("Entity {entity} not in stack")))?;
 
         let removed_item = items.remove(item_index);
 
@@ -1263,102 +1270,131 @@ impl LayoutStrip {
     }
 
     #[instrument(level = Level::TRACE, skip_all, fields(layout_strip_height))]
-    pub fn relative_positions<W>(
-        &self,
+    pub fn relative_positions<'a, W>(
+        &'a self,
         layout_strip_height: i32,
-        get_window_frame: &W,
-    ) -> impl Iterator<Item = (Entity, IRect)>
+        get_window_frame: &'a W,
+    ) -> impl Iterator<Item = (Entity, IRect)> + 'a
     where
         W: Fn(Entity) -> Option<IRect>,
     {
         self.column_positions(get_window_frame)
-            .filter_map(move |(column, position)| {
-                let items: Vec<StackItem> = match column {
-                    Column::Single(entity) | Column::Fullscren(entity) => {
-                        vec![StackItem::Single(*entity)]
-                    }
-                    Column::Stack(stack) => stack.clone(),
-                    Column::Tabs(tabs) => vec![StackItem::Tabs(tabs.clone())],
-                };
-
-                // A tabbed display gives every member the whole column's
-                // frame; `position_layout_windows` parks the inactive ones
-                // off-screen (hidden, not just occluded). This also
-                // sidesteps `binpack_heights`'s `MIN_WINDOW_HEIGHT` capacity
-                // limit entirely, since it isn't called for this branch.
-                let is_tabbed_column = matches!(column, Column::Stack(_))
-                    && items
-                        .first()
-                        .and_then(StackItem::top)
-                        .is_some_and(|e| self.tabbed_stacks.contains_key(&e));
-
-                let heights = if is_tabbed_column {
-                    vec![layout_strip_height; items.len()]
-                } else {
-                    let current_heights = items
-                        .iter()
-                        .filter_map(|item| item.top().and_then(get_window_frame))
-                        .map(|frame| frame.height())
-                        .collect::<Vec<_>>();
-                    // When binpack gives up, for example on a column too short
-                    // for every window's minimum, an even split still places
-                    // every window rather than leaving the column out.
-                    binpack_heights(&current_heights, MIN_WINDOW_HEIGHT, layout_strip_height)
-                        .unwrap_or_else(|| even_heights(current_heights.len(), layout_strip_height))
-                };
-
-                // Every window in a column shares one width, so a window
-                // stacked onto a master of a different width resizes to
-                // match it instead of keeping its own width. This also
-                // matches the column slot width from `column_positions`,
-                // which is the widest member.
-                //
-                // Tabbed displays use the widest member: macOS may only
-                // partially apply a resize to a parked (off-screen) member
-                // (`resize_staging_origin`), and that always undershoots.
-                let column_width = if is_tabbed_column {
-                    column.width(get_window_frame)?
-                } else {
-                    items
-                        .first()
-                        .and_then(StackItem::top)
-                        .and_then(get_window_frame)
-                        .map(|frame| frame.width())?
-                };
-
-                let mut next_y = 0;
-                let frames = items
-                    .into_iter()
-                    .zip(heights)
-                    .filter_map(|(item, height)| {
-                        let entity = item.top()?;
-                        let mut frame = get_window_frame(entity)?;
-                        frame.min.x = position;
-                        frame.max.x = frame.min.x + column_width;
-
-                        if is_tabbed_column {
-                            // `position_layout_windows` parks inactive
-                            // members to the side, not below.
-                            frame.min.y = 0;
-                        } else {
-                            frame.min.y = next_y;
-                        }
-                        frame.max.y = frame.min.y + height;
-
-                        if !is_tabbed_column {
-                            next_y = frame.max.y;
-                        }
-
-                        // Return ALL windows in the item with the same frame
-                        let results = item.window_iter().map(|e| (e, frame)).collect::<Vec<_>>();
-                        Some(results)
+            .filter_map(move |(column, position)| match column {
+                Column::Single(entity) | Column::Fullscren(entity) => {
+                    let mut frame = get_window_frame(*entity)?;
+                    let width = frame.width();
+                    frame.min.x = position;
+                    frame.max.x = position + width;
+                    frame.min.y = 0;
+                    frame.max.y = layout_strip_height;
+                    Some(ColumnFrames::Single(std::iter::once((*entity, frame))))
+                }
+                Column::Tabs(tabs) => {
+                    let top = *tabs.first()?;
+                    let mut frame = get_window_frame(top)?;
+                    let width = frame.width();
+                    frame.min.x = position;
+                    frame.max.x = position + width;
+                    frame.min.y = 0;
+                    frame.max.y = layout_strip_height;
+                    Some(ColumnFrames::Tabs {
+                        iter: tabs.iter(),
+                        frame,
                     })
-                    .flatten()
-                    .collect::<Vec<_>>();
-
-                Some(frames)
+                }
+                Column::Stack(stack) => self
+                    .stack_relative_positions(
+                        column,
+                        stack,
+                        position,
+                        layout_strip_height,
+                        get_window_frame,
+                    )
+                    .map(|frames| ColumnFrames::Stack(frames.into_iter())),
             })
             .flatten()
+    }
+
+    fn stack_relative_positions<W>(
+        &self,
+        column: &Column,
+        stack: &[StackItem],
+        position: i32,
+        layout_strip_height: i32,
+        get_window_frame: &W,
+    ) -> Option<Vec<(Entity, IRect)>>
+    where
+        W: Fn(Entity) -> Option<IRect>,
+    {
+        // A tabbed display gives every member the whole column's frame;
+        // `position_layout_windows` parks the inactive ones off-screen (hidden,
+        // not just occluded). This also sidesteps `binpack_heights`'s
+        // `MIN_WINDOW_HEIGHT` capacity limit entirely.
+        let is_tabbed_column = stack
+            .first()
+            .and_then(StackItem::top)
+            .is_some_and(|e| self.tabbed_stacks.contains_key(&e));
+
+        // Every window in a column shares one width, so a window stacked onto a
+        // master of a different width resizes to match it. Tabbed displays use
+        // the widest member because macOS may only partially apply a resize to
+        // a parked (off-screen) member, and that always undershoots.
+        let column_width = if is_tabbed_column {
+            column.width(get_window_frame)?
+        } else {
+            stack
+                .first()
+                .and_then(StackItem::top)
+                .and_then(get_window_frame)
+                .map(|frame| frame.width())?
+        };
+
+        let mut frames = Vec::with_capacity(stack.len());
+        if is_tabbed_column {
+            for item in stack {
+                let Some(entity) = item.top() else {
+                    continue;
+                };
+                let Some(mut frame) = get_window_frame(entity) else {
+                    continue;
+                };
+                frame.min.x = position;
+                frame.max.x = position + column_width;
+                // `position_layout_windows` parks inactive members to the side, not below.
+                frame.min.y = 0;
+                frame.max.y = layout_strip_height;
+                frames.extend(item.window_iter().map(|e| (e, frame)));
+            }
+            return Some(frames);
+        }
+
+        let current_heights = stack
+            .iter()
+            .filter_map(|item| item.top().and_then(get_window_frame))
+            .map(|frame| frame.height())
+            .collect::<Vec<_>>();
+        // When binpack gives up, for example on a column too short for every
+        // window's minimum, an even split still places every window rather than
+        // leaving the column out.
+        let heights = binpack_heights(&current_heights, MIN_WINDOW_HEIGHT, layout_strip_height)
+            .unwrap_or_else(|| even_heights(current_heights.len(), layout_strip_height));
+
+        let mut next_y = 0;
+        for (item, height) in stack.iter().zip(heights) {
+            let Some(entity) = item.top() else {
+                continue;
+            };
+            let Some(mut frame) = get_window_frame(entity) else {
+                continue;
+            };
+            frame.min.x = position;
+            frame.max.x = position + column_width;
+            frame.min.y = next_y;
+            frame.max.y = frame.min.y + height;
+            next_y = frame.max.y;
+            frames.extend(item.window_iter().map(|e| (e, frame)));
+        }
+        Some(frames)
     }
 
     #[instrument(level = Level::TRACE, skip_all)]
@@ -1385,8 +1421,8 @@ impl LayoutStrip {
     /// left; else the column to its right, or at the strip's right edge the
     /// one to its left.
     pub fn heir(&self, entity: Entity, opener: Option<Entity>) -> Option<Entity> {
-        let index = self.index_of(entity).ok()?;
-        if let Ok(Column::Stack(items)) = self.get(index)
+        let index = self.position_of(entity)?;
+        if let Some(Column::Stack(items)) = self.column(index)
             && let Some(pos) = items.iter().position(|item| item.contains(entity))
         {
             let mate = items
@@ -1398,7 +1434,7 @@ impl LayoutStrip {
             }
         }
         if let Some(opener) = opener
-            && self.index_of(opener).is_ok_and(|at| at + 1 == index)
+            && self.position_of(opener).is_some_and(|at| at + 1 == index)
         {
             return Some(self.landing_entity(opener));
         }
@@ -1410,9 +1446,8 @@ impl LayoutStrip {
         if self.is_tabbed_display(entity) {
             return None;
         }
-        let index = self.index_of(entity).ok()?;
-        let column = self.get(index).ok()?;
-        match column {
+        let index = self.position_of(entity)?;
+        match self.column(index)? {
             Column::Single(_) | Column::Tabs(_) | Column::Fullscren(_) => None,
             Column::Stack(items) => {
                 let pos = items.iter().position(|item| item.contains(entity))?;
@@ -1422,9 +1457,9 @@ impl LayoutStrip {
     }
 
     pub fn tabbed(&self, entity: Entity) -> bool {
-        self.index_of(entity)
-            .and_then(|idx| self.get(idx))
-            .map(|col| match col {
+        self.position_of(entity)
+            .and_then(|idx| self.column(idx))
+            .is_some_and(|col| match col {
                 Column::Tabs(tabs) => tabs.contains(&entity),
                 Column::Stack(items) => items.iter().any(|item| {
                     if let StackItem::Tabs(tabs) = item {
@@ -1435,7 +1470,6 @@ impl LayoutStrip {
                 }),
                 Column::Single(_) | Column::Fullscren(_) => false,
             })
-            .is_ok_and(|t| t)
     }
 
     pub fn tab_group(&self, entity: Entity) -> Option<Vec<Entity>> {
@@ -1464,8 +1498,8 @@ impl LayoutStrip {
     /// alone.
     pub fn relocation_group(&self, entity: Entity) -> Option<RelocationGroup> {
         if let Some(active) = self.active_tab(entity) {
-            let index = self.index_of(entity).ok()?;
-            let Column::Stack(items) = self.get(index).ok()? else {
+            let index = self.position_of(entity)?;
+            let Column::Stack(items) = self.column(index)? else {
                 return None;
             };
             let members = items.iter().flat_map(StackItem::window_iter).collect();
@@ -1645,6 +1679,27 @@ impl std::fmt::Display for LayoutStrip {
     }
 }
 
+enum ColumnFrames<'a> {
+    Single(std::iter::Once<(Entity, IRect)>),
+    Tabs {
+        iter: std::slice::Iter<'a, Entity>,
+        frame: IRect,
+    },
+    Stack(std::vec::IntoIter<(Entity, IRect)>),
+}
+
+impl Iterator for ColumnFrames<'_> {
+    type Item = (Entity, IRect);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(iter) => iter.next(),
+            Self::Tabs { iter, frame } => iter.next().map(|&entity| (entity, *frame)),
+            Self::Stack(iter) => iter.next(),
+        }
+    }
+}
+
 /// Deduplicates `entities`, preserving first-seen order.
 fn dedup_entities(entities: &[Entity]) -> Vec<Entity> {
     let mut seen = EntityHashSet::default();
@@ -1726,8 +1781,10 @@ fn even_heights(count: usize, total_height: i32) -> Vec<i32> {
 pub(super) fn layout_sizes_changed(
     changed_sizes: ResizedWindows,
     workspaces: Query<&mut LayoutStrip>,
+    mut changed_entities: Local<EntityHashSet>,
 ) {
-    let changed_entities = changed_sizes.iter().collect::<EntityHashSet>();
+    changed_entities.clear();
+    changed_entities.extend(changed_sizes.iter());
     workspaces.into_iter().for_each(|mut strip| {
         if strip_has_changed_window(&strip, &changed_entities) {
             strip.set_changed();
@@ -1771,6 +1828,7 @@ pub(super) fn layout_strip_changed(
     mut windows: WindowFrames,
     displays: DisplayViewports,
     config: Res<Config>,
+    mut changed: Local<Vec<(Entity, IRect)>>,
 ) {
     let get_window_frame = |entity| {
         windows
@@ -1782,21 +1840,15 @@ pub(super) fn layout_strip_changed(
             .ok()
     };
 
-    let changed = changed_strips
-        .into_iter()
-        .filter_map(|(layout_strip, child_of)| {
-            displays
-                .get(child_of.parent())
-                .map(|(display, dock)| {
-                    let height = display.actual_display_bounds(dock, &config).height();
-                    layout_strip.relative_positions(height, &get_window_frame)
-                })
-                .ok()
-        })
-        .flatten()
-        .collect::<Vec<_>>();
+    changed.clear();
+    for (layout_strip, child_of) in changed_strips {
+        if let Ok((display, dock)) = displays.get(child_of.parent()) {
+            let height = display.actual_display_bounds(dock, &config).height();
+            changed.extend(layout_strip.relative_positions(height, &get_window_frame));
+        }
+    }
 
-    for (entity, frame) in changed {
+    for &(entity, frame) in &*changed {
         if let Ok((_, mut bounds, mut layout_position, resize)) = windows.get_mut(entity) {
             if layout_position.0 == frame.min {
                 layout_position.set_changed();
@@ -2157,6 +2209,7 @@ fn insert_strip_window_contexts(
 /// Reacts to changes of logical window layout in the strip and any have been changed, reposition
 /// the layout strip against the current display viewport.
 #[instrument(level = Level::DEBUG, skip_all)]
+#[allow(clippy::too_many_arguments)]
 fn position_layout_windows(
     drag: Res<crate::ecs::drag::WindowDrag>,
     positioned_windows: RepositionedWindows,
@@ -2164,11 +2217,12 @@ fn position_layout_windows(
     snap_guards: Query<&SnapStripMarker>,
     displays: DisplayViewports,
     config: Res<Config>,
+    mut strip_contexts: Local<EntityHashMap<StripWindowContext>>,
     mut commands: Commands,
 ) {
     let offscreen_sliver_width = config.sliver_width();
     let (_, pad_right, _, pad_left) = config.edge_padding();
-    let mut strip_contexts = EntityHashMap::default();
+    strip_contexts.clear();
     for (strip_entity, layout_strip, Position(strip_position), reposition, swiping, child_of) in
         &workspaces
     {

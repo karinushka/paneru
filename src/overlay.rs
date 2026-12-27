@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use bevy::math::IRect;
@@ -640,9 +640,7 @@ pub struct TabIndicatorGroup {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct TabIndicatorWindowParams {
-    /// Size only, so a column that merely moves keeps its view.
-    size: NSSize,
+struct TabIndicatorState {
     /// Segment rects in the view's own local (flipped) coordinates.
     segments: Vec<IRect>,
     window_ids: Vec<WinID>,
@@ -651,13 +649,9 @@ struct TabIndicatorWindowParams {
     inactive_color: (f64, f64, f64),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct TabIndicatorViewIvars {
-    segments: Vec<IRect>,
-    window_ids: Vec<WinID>,
-    active_index: usize,
-    active_color: (f64, f64, f64),
-    inactive_color: (f64, f64, f64),
+    state: RefCell<TabIndicatorState>,
     events: EventSender,
 }
 
@@ -672,12 +666,12 @@ define_class!(
     impl TabIndicatorView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
-            let ivars = self.ivars();
-            for (index, segment) in ivars.segments.iter().enumerate() {
-                let (r, g, b) = if index == ivars.active_index {
-                    ivars.active_color
+            let state = self.ivars().state.borrow();
+            for (index, segment) in state.segments.iter().enumerate() {
+                let (r, g, b) = if index == state.active_index {
+                    state.active_color
                 } else {
-                    ivars.inactive_color
+                    state.inactive_color
                 };
                 let color = NSColor::colorWithSRGBRed_green_blue_alpha(
                     r as CGFloat,
@@ -707,12 +701,13 @@ define_class!(
                 msg_send![self, convertPoint: point_in_window, fromView: Option::<&NSView>::None]
             };
             let ivars = self.ivars();
+            let state = ivars.state.borrow();
             #[allow(clippy::cast_possible_truncation)]
             let point = Origin::new(local.x as i32, local.y as i32);
-            let Some(index) = tab_indicator::hit_test(point, &ivars.segments) else {
+            let Some(index) = tab_indicator::hit_test(point, &state.segments) else {
                 return;
             };
-            let Some(&window_id) = ivars.window_ids.get(index) else {
+            let Some(&window_id) = state.window_ids.get(index) else {
                 return;
             };
             if let Err(error) = ivars.events.send(Event::TabIndicatorClicked { window_id }) {
@@ -726,19 +721,21 @@ impl TabIndicatorView {
     fn new(
         mtm: MainThreadMarker,
         frame: NSRect,
-        params: &TabIndicatorWindowParams,
+        state: TabIndicatorState,
         events: EventSender,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TabIndicatorViewIvars {
-            segments: params.segments.clone(),
-            window_ids: params.window_ids.clone(),
-            active_index: params.active_index,
-            active_color: params.active_color,
-            inactive_color: params.inactive_color,
+            state: RefCell::new(state),
             events,
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
+}
+
+struct TabIndicatorEntry {
+    window: Retained<NSWindow>,
+    view: Retained<TabIndicatorView>,
+    frame: NSRect,
 }
 
 fn irect_to_nsrect(rect: IRect) -> NSRect {
@@ -780,7 +777,7 @@ fn make_tab_indicator_window(mtm: MainThreadMarker, cocoa_frame: NSRect) -> Reta
 pub struct TabIndicatorManager {
     mtm: MainThreadMarker,
     events: EventSender,
-    windows: HashMap<WinID, (Retained<NSWindow>, TabIndicatorWindowParams)>,
+    windows: HashMap<WinID, TabIndicatorEntry>,
 }
 
 impl TabIndicatorManager {
@@ -793,7 +790,7 @@ impl TabIndicatorManager {
     }
 
     /// Syncs the indicator windows to `groups`: stale ones are hidden and
-    /// dropped, unchanged ones only get a frame sync.
+    /// dropped, unchanged ones skip `WindowServer` IPC.
     pub fn update(
         &mut self,
         groups: &[TabIndicatorGroup],
@@ -819,38 +816,44 @@ impl TabIndicatorManager {
             let segments = tab_indicator::tab_segments(local_rect, group.window_ids.len(), layout);
             let frame = cg_abs_to_cocoa(irect_to_nsrect(indicator_rect), screen_h);
 
-            if let Some((window, stored)) = self.windows.get_mut(&leader) {
-                if stored.size == frame.size
-                    && stored.active_index == group.active_index
-                    && stored.active_color == active_color
-                    && stored.inactive_color == inactive_color
-                    && stored.window_ids == group.window_ids
-                    && stored.segments == segments
-                {
-                    window.setFrame_display(frame, false);
-                } else {
-                    let params = TabIndicatorWindowParams {
-                        size: frame.size,
-                        segments,
-                        window_ids: group.window_ids.clone(),
-                        active_index: group.active_index,
-                        active_color,
-                        inactive_color,
-                    };
-                    let view = TabIndicatorView::new(
-                        self.mtm,
-                        NSRect::new(NSPoint::new(0.0, 0.0), frame.size),
-                        &params,
-                        self.events.clone(),
-                    );
-                    window.setContentView(Some(&view));
-                    window.setFrame_display(frame, true);
-                    *stored = params;
+            if let Some(entry) = self.windows.get_mut(&leader) {
+                let frame_changed = entry.frame != frame;
+                let size_changed = entry.frame.size != frame.size;
+                let content_changed = {
+                    let mut state = entry.view.ivars().state.borrow_mut();
+                    let changed = state.active_index != group.active_index
+                        || state.active_color != active_color
+                        || state.inactive_color != inactive_color
+                        || state.window_ids != group.window_ids
+                        || state.segments != segments;
+                    if changed {
+                        state.segments = segments;
+                        state.window_ids.clone_from(&group.window_ids);
+                        state.active_index = group.active_index;
+                        state.active_color = active_color;
+                        state.inactive_color = inactive_color;
+                    }
+                    changed
+                };
+                if size_changed {
+                    entry
+                        .view
+                        .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), frame.size));
                 }
-                window.orderFront(None::<&AnyObject>);
+                if content_changed || size_changed {
+                    entry.view.setNeedsDisplay(true);
+                }
+                if frame_changed {
+                    entry
+                        .window
+                        .setFrame_display(frame, content_changed || size_changed);
+                    entry.frame = frame;
+                }
+                if frame_changed || content_changed {
+                    entry.window.orderFront(None::<&AnyObject>);
+                }
             } else {
-                let params = TabIndicatorWindowParams {
-                    size: frame.size,
+                let state = TabIndicatorState {
                     segments,
                     window_ids: group.window_ids.clone(),
                     active_index: group.active_index,
@@ -861,27 +864,34 @@ impl TabIndicatorManager {
                 let view = TabIndicatorView::new(
                     self.mtm,
                     NSRect::new(NSPoint::new(0.0, 0.0), frame.size),
-                    &params,
+                    state,
                     self.events.clone(),
                 );
                 window.setContentView(Some(&view));
                 window.orderFront(None::<&AnyObject>);
-                self.windows.insert(leader, (window, params));
+                self.windows.insert(
+                    leader,
+                    TabIndicatorEntry {
+                        window,
+                        view,
+                        frame,
+                    },
+                );
             }
         }
 
-        self.windows.retain(|key, (window, _)| {
+        self.windows.retain(|key, entry| {
             let keep = seen.contains(key);
             if !keep {
-                window.orderOut(None::<&AnyObject>);
+                entry.window.orderOut(None::<&AnyObject>);
             }
             keep
         });
     }
 
     pub fn remove_all(&mut self) {
-        for (_, (window, _)) in self.windows.drain() {
-            window.orderOut(None::<&AnyObject>);
+        for (_, entry) in self.windows.drain() {
+            entry.window.orderOut(None::<&AnyObject>);
         }
     }
 }

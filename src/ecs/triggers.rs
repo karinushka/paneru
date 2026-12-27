@@ -468,10 +468,10 @@ pub(super) fn window_focused_trigger(
             }
             if owner.is_none() && strip.contains(entity) {
                 if strip.tabbed(entity)
-                    && let Ok(index) = strip.index_of(entity)
+                    && let Some(index) = strip.position_of(entity)
                     && strip
-                        .get(index)
-                        .is_ok_and(|column| column.top() != Some(entity))
+                        .column(index)
+                        .is_some_and(|column| column.top() != Some(entity))
                     && let Some(column) = strip.get_column_mut(index)
                 {
                     column.move_to_front(entity);
@@ -2117,12 +2117,10 @@ pub(super) fn window_resize_verifier(
         // note that those windows might have max window constraints or isn't resiable.
         // so we need to ignore cases where windows are failing to expand to the target.
         if fuzzy_equal(actual_size.x, expected_size.x) == Ordering::Less {
-            let Some(column) = layout_strips.iter().find_map(|strip| {
-                strip
-                    .index_of(entity)
-                    .ok()
-                    .and_then(|idx| strip.get(idx).ok())
-            }) else {
+            let Some(column) = layout_strips
+                .iter()
+                .find_map(|strip| strip.column_of(entity))
+            else {
                 continue;
             };
 
@@ -2167,12 +2165,9 @@ pub(super) fn settle_refused_resize(
         if !wait.timer.tick(time.delta()).is_finished() {
             continue;
         }
-        let column = layout_strips.iter().find_map(|strip| {
-            strip
-                .index_of(entity)
-                .ok()
-                .and_then(|idx| strip.get(idx).ok())
-        });
+        let column = layout_strips
+            .iter()
+            .find_map(|strip| strip.column_of(entity));
         if column.as_ref().is_some_and(|column| {
             column
                 .window_iter()

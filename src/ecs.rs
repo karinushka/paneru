@@ -249,8 +249,8 @@ pub fn register_systems(app: &mut bevy::app::App) {
                         || scrolling_ended
                         || !strip_changed.is_empty()
                         || !workspace_changed.is_empty()
-                        || ((!focus_gained.is_empty() || !window_moved.is_empty())
-                            && active_strips.iter().any(LayoutStrip::has_tabbed_stacks))))
+                        || (active_strips.iter().any(LayoutStrip::has_tabbed_stacks)
+                            && (!focus_gained.is_empty() || !window_moved.is_empty()))))
         };
     let native_tabs_enabled =
         |config: Option<Res<Config>>| config.is_none_or(|config| config.native_tabs_enabled());

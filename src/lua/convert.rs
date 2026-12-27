@@ -403,6 +403,92 @@ impl LuaEvent {
             .position(|&known| known == name)
             .map_or(0, |idx| 1u64 << idx)
     }
+
+    /// Event name for a raw [`Event`] without cloning any payload strings, or
+    /// `None` for non-marshallable internal events.
+    pub const fn name_for_event(event: &Event) -> Option<&'static str> {
+        Some(match event {
+            Event::Exit => "exit",
+            Event::ProcessesLoaded => "processes_loaded",
+            Event::ApplicationActivated { .. } => "application_activated",
+            Event::ApplicationDeactivated { .. } => "application_deactivated",
+            Event::ApplicationVisible { .. } => "application_visible",
+            Event::ApplicationHidden { .. } => "application_hidden",
+            Event::WindowSpawned { .. } => "window_spawned",
+            Event::WindowDestroyed { .. } => "window_destroyed",
+            Event::WindowFocused { .. } => "window_focused",
+            Event::WindowMoved { .. } => "window_moved",
+            Event::WindowResized { .. } => "window_resized",
+            Event::WindowMinimized { .. } => "window_minimized",
+            Event::WindowDeminimized { .. } => "window_deminimized",
+            Event::WindowTitleChanged { .. } => "window_title_changed",
+            Event::MouseDown { .. } => "mouse_down",
+            Event::MouseUp { .. } => "mouse_up",
+            Event::MouseDragged { .. } => "mouse_dragged",
+            Event::MouseMoved { .. } => "mouse_moved",
+            Event::Swipe { .. } => "swipe",
+            Event::VerticalSwipe { .. } => "vertical_swipe",
+            Event::VerticalScrollTick { .. } => "vertical_scroll_tick",
+            Event::Scroll { .. } => "scroll",
+            Event::TouchpadDown => "touchpad_down",
+            Event::TouchpadUp => "touchpad_up",
+            Event::SpaceCreated { .. } => "space_created",
+            Event::SpaceDestroyed { .. } => "space_destroyed",
+            Event::SpaceChanged => "space_changed",
+            Event::DisplayAdded { .. } => "display_added",
+            Event::DisplayRemoved { .. } => "display_removed",
+            Event::DisplayMoved { .. } => "display_moved",
+            Event::DisplayResized { .. } => "display_resized",
+            Event::DisplayConfigured { .. } => "display_configured",
+            Event::DisplayChanged => "display_changed",
+            Event::MissionControlShowAllWindows => "mission_control_show_all_windows",
+            Event::MissionControlShowFrontWindows => "mission_control_show_front_windows",
+            Event::MissionControlShowDesktop => "mission_control_show_desktop",
+            Event::MissionControlExit => "mission_control_exit",
+            Event::MenuOpened { .. } => "menu_opened",
+            Event::MenuClosed { .. } => "menu_closed",
+            Event::DockDidChangePref { .. } => "dock_did_change_pref",
+            Event::DockDidRestart { .. } => "dock_did_restart",
+            Event::MenuBarHiddenChanged { .. } => "menu_bar_hidden_changed",
+            Event::SystemWoke { .. } => "system_woke",
+            Event::ThemeChanged => "theme_changed",
+            Event::InitialConfig(_)
+            | Event::ConfigRefresh(_)
+            | Event::ApplicationLaunched { .. }
+            | Event::ApplicationTerminated { .. }
+            | Event::ApplicationFrontSwitched { .. }
+            | Event::WindowCreated { .. }
+            | Event::Command { .. }
+            | Event::TabIndicatorClicked { .. }
+            | Event::AwaitLayout { .. }
+            | Event::CancelDrag
+            | Event::StateQuery { .. }
+            | Event::WindowSetQuery { .. }
+            | Event::Apply { .. }
+            | Event::StateSubscribe { .. }
+            | Event::ScriptState { .. }
+            | Event::OverviewClick { .. }
+            | Event::OverviewScroll { .. }
+            | Event::OverviewDismiss
+            | Event::OverviewAccept
+            | Event::OverviewKey { .. }
+            | Event::OverviewTransitionDone { .. }
+            | Event::OverviewSwipe { .. }
+            | Event::OverviewSwipeEnd
+            | Event::OverviewTouchDown
+            | Event::OverviewCaptureLanded
+            | Event::SpaceCurrentChanged { .. }
+            | Event::SpaceMembershipChanged
+            | Event::ScreenParametersChanged
+            | Event::ScreenUnlocked => return None,
+        })
+    }
+
+    /// Bit position in the 64-bit subscribed-events mask for a raw [`Event`],
+    /// checked before cloning strings during [`TryFrom<&Event>`].
+    pub fn bit_for_event(event: &Event) -> u64 {
+        Self::name_for_event(event).map_or(0, Self::bit_for_name)
+    }
 }
 
 /// Marshals an already-extracted [`LuaEvent`] into `(name, table)` for dispatch

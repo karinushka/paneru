@@ -3,7 +3,7 @@ use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Added, Changed, Has, Or, With};
 use bevy::ecs::resource::Resource;
-use bevy::ecs::system::{NonSendMut, Query, Res, ResMut};
+use bevy::ecs::system::{Local, NonSendMut, Query, Res, ResMut};
 use objc2::rc::Retained;
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
@@ -329,6 +329,7 @@ pub struct MenuBarManager {
     manage_item: Option<Retained<NSMenuItem>>,
     copy_rule_item: Option<Retained<NSMenuItem>>,
     configured_widths: Vec<i32>,
+    widths_dirty: bool,
     configured_desktop_count: u32,
     current_content: Option<MenuBarContent>,
     visible: bool,
@@ -392,6 +393,7 @@ impl MenuBarManager {
             manage_item: None,
             copy_rule_item: None,
             configured_widths: Vec::new(),
+            widths_dirty: true,
             configured_desktop_count: 0,
             current_content: None,
             visible,
@@ -445,10 +447,15 @@ impl MenuBarManager {
         has_focused_window: bool,
         focused_width_ratio: Option<f64>,
     ) {
-        let preset_widths = config.preset_column_widths();
-        let widths = normalized_width_percentages(&preset_widths);
-        if self.configured_widths != widths || self.manage_item.is_none() {
-            self.rebuild_menu(&widths, desktops.desktop_count);
+        if self.widths_dirty || self.manage_item.is_none() {
+            let preset_widths = config.preset_column_widths();
+            let widths = normalized_width_percentages(&preset_widths);
+            if self.configured_widths != widths || self.manage_item.is_none() {
+                self.rebuild_menu(&widths, desktops.desktop_count);
+            } else if self.configured_desktop_count != desktops.desktop_count {
+                self.sync_desktop_section(desktops.desktop_count);
+            }
+            self.widths_dirty = false;
         } else if self.configured_desktop_count != desktops.desktop_count {
             self.sync_desktop_section(desktops.desktop_count);
         }
@@ -480,7 +487,8 @@ impl MenuBarManager {
             }
             self.current_enablement = Some(enablement);
         }
-        let selected_widths = selected_width_percentages(&widths, focused_width_ratio);
+        let selected_widths =
+            selected_width_percentages(&self.configured_widths, focused_width_ratio);
         if self.selected_widths.as_ref() != Some(&selected_widths) {
             for (percentage, item) in &self.width_items {
                 item.setState(if selected_widths.contains(percentage) {
@@ -680,8 +688,10 @@ impl MenuBarManager {
     }
 
     fn show_text(&mut self, label: &str) {
-        let content = MenuBarContent::Text(label.to_owned());
-        if self.current_content.as_ref() == Some(&content) {
+        if matches!(
+            self.current_content.as_ref(),
+            Some(MenuBarContent::Text(current)) if current == label
+        ) {
             return;
         }
 
@@ -691,16 +701,18 @@ impl MenuBarManager {
         let size = field.frame().size;
 
         if self.install(self.content_image(&field, size).as_deref()) {
-            self.current_content = Some(content);
+            self.current_content = Some(MenuBarContent::Text(label.to_owned()));
         }
     }
 
     fn show_workspaces(&mut self, config: &Config, current: Option<u32>, all: &[u32]) {
-        let content = MenuBarContent::Workspaces {
-            current,
-            all: all.to_vec(),
-        };
-        if self.current_content.as_ref() == Some(&content) {
+        if matches!(
+            self.current_content.as_ref(),
+            Some(MenuBarContent::Workspaces {
+                current: shown_current,
+                all: shown_all,
+            }) if *shown_current == current && shown_all.as_slice() == all
+        ) {
             return;
         }
 
@@ -729,7 +741,10 @@ impl MenuBarManager {
                 .unwrap_or_else(|| image.clone())
         });
         if self.install(image.as_deref()) {
-            self.current_content = Some(content);
+            self.current_content = Some(MenuBarContent::Workspaces {
+                current,
+                all: all.to_vec(),
+            });
         }
     }
 
@@ -1086,12 +1101,14 @@ pub fn update_menu_bar(
     config: Res<Config>,
     visibility: Res<MenuBarVisibility>,
     menu_bar: Option<NonSendMut<MenuBarManager>>,
+    mut virtual_indices: Local<Vec<u32>>,
 ) {
     let Some(mut menu_bar) = menu_bar else {
         return;
     };
     if config.is_changed() {
         menu_bar.current_content = None;
+        menu_bar.widths_dirty = true;
     }
     let enabled = visibility.enabled(&config);
     menu_bar.set_visible(enabled);
@@ -1099,11 +1116,13 @@ pub fn update_menu_bar(
         return;
     }
     let strip = active_display.active_strip();
-    let mut virtual_indices = workspaces
-        .iter()
-        .filter(|workspace| workspace.id() == strip.id())
-        .map(|workspace| workspace.virtual_index)
-        .collect::<Vec<_>>();
+    virtual_indices.clear();
+    virtual_indices.extend(
+        workspaces
+            .iter()
+            .filter(|workspace| workspace.id() == strip.id())
+            .map(|workspace| workspace.virtual_index),
+    );
     virtual_indices.sort_unstable();
     virtual_indices.dedup();
     let viewport = active_display.actual_bounds(&config);

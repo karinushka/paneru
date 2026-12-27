@@ -1116,11 +1116,8 @@ impl InputHandler {
         const NS_EVENT_PHASE_ENDED: usize = 1 << 3; // 8
         const NS_EVENT_PHASE_CANCELLED: usize = 1 << 4; // 16
 
-        let configured_fingers = self
-            .config
-            .swipe_gesture_fingers()
-            .filter(|fingers| *fingers >= GESTURE_MINIMAL_FINGERS);
-        let overview_fingers = self.config.overview_gesture_fingers();
+        let (configured_fingers, overview_fingers) =
+            self.config.gesture_finger_counts(GESTURE_MINIMAL_FINGERS);
         if configured_fingers.is_none() && overview_fingers.is_none() {
             // No valid gesture is configured, so leave native macOS gestures alone.
             return false;
@@ -1142,8 +1139,20 @@ impl InputHandler {
                 return false;
             }
 
+            let touches = ns_event.allTouches();
+            let count = touches.count();
+            if !self.overview_tracking
+                && self.previous_touches.is_empty()
+                && !self.strip_swipe_active
+                && self.held_swipes.is_empty()
+                && overview_fingers != Some(count)
+                && !gesture_should_intercept(configured_fingers, count)
+            {
+                return false;
+            }
+
             let timestamp = ns_event.timestamp();
-            let fingers = Touch::sample(&ns_event.allTouches());
+            let fingers = Touch::sample(&touches);
             self.handle_swipe_touches(configured_fingers, overview_fingers, fingers, timestamp)
         })
     }

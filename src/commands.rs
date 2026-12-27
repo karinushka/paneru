@@ -394,7 +394,7 @@ pub(crate) fn get_window_in_direction(
     entity: Entity,
     strip: &LayoutStrip,
 ) -> Option<Entity> {
-    let index = strip.index_of(entity).ok()?;
+    let index = strip.position_of(entity)?;
 
     match direction {
         Direction::West => strip.left_neighbour(entity),
@@ -404,7 +404,7 @@ pub(crate) fn get_window_in_direction(
         Direction::Last => strip.last(),
         Direction::Nth(index) => strip.column_at(*index),
 
-        Direction::North => match strip.get(index).ok()? {
+        Direction::North => match strip.column(index)? {
             Column::Single(_) | Column::Tabs(_) | Column::Fullscren(_) => None,
             Column::Stack(stack) => stack
                 .iter()
@@ -414,7 +414,7 @@ pub(crate) fn get_window_in_direction(
                 .and_then(StackItem::top),
         },
 
-        Direction::South => match strip.get(index).ok()? {
+        Direction::South => match strip.column(index)? {
             Column::Single(_) | Column::Tabs(_) | Column::Fullscren(_) => None,
             Column::Stack(stack) => stack
                 .iter()
@@ -978,7 +978,7 @@ fn command_swap_focus(
     let strip_ref = active_display.strip();
     let plan = (|| {
         let (_, current) = windows.focused()?;
-        let index = strip_ref.index_of(current).ok()?;
+        let index = strip_ref.position_of(current)?;
         // Reordering tabs North/South is invisible (only the active tab is
         // shown), so fall through to the cross-display fallback instead.
         if matches!(direction, Direction::North | Direction::South)
@@ -987,13 +987,13 @@ fn command_swap_focus(
             return None;
         }
         let other_window = get_window_in_direction(direction, current, strip_ref)?;
-        let new_index = strip_ref.index_of(other_window).ok()?;
+        let new_index = strip_ref.position_of(other_window)?;
         debug!(
             "swap {direction:?}: current={current} idx={index}, other={other_window} idx={new_index}, strip_len={}",
             strip_ref.len()
         );
         if index == new_index {
-            let Column::Stack(stack) = strip_ref.get(index).ok()? else {
+            let Column::Stack(stack) = strip_ref.column(index)? else {
                 return None;
             };
             let pos_a = stack.iter().position(|i| i.contains(current))?;
@@ -1244,11 +1244,7 @@ fn resize_window(
 
     // Resize all windows in the column so stacked siblings share the new width.
     let strip = active_display.active_strip();
-    if let Some(Column::Stack(stack)) = strip
-        .index_of(entity)
-        .ok()
-        .and_then(|idx| strip.get(idx).ok())
-    {
+    if let Some(Column::Stack(stack)) = strip.column_of(entity) {
         for sibling in stack.iter().flat_map(StackItem::window_iter) {
             if sibling != entity
                 && let Some(size) = windows.size(sibling)
@@ -1318,11 +1314,7 @@ fn resize_window_vertical(
     if strip.is_tabbed_display(entity) {
         return;
     }
-    let Some(Column::Stack(items)) = strip
-        .index_of(entity)
-        .ok()
-        .and_then(|index| strip.get(index).ok())
-    else {
+    let Some(Column::Stack(items)) = strip.column_of(entity) else {
         return;
     };
     let Some(position) = items.iter().position(|item| item.contains(entity)) else {
@@ -1837,10 +1829,7 @@ fn equalize_column(
     if active_strip.is_tabbed_display(entity) {
         return;
     }
-    let Ok(column) = active_strip
-        .index_of(entity)
-        .and_then(|index| active_strip.get(index))
-    else {
+    let Some(column) = active_strip.column_of(entity) else {
         return;
     };
 
@@ -1849,7 +1838,7 @@ fn equalize_column(
         let equal_height =
             active_display.actual_bounds(&config).height() / i32::try_from(stack.len()).unwrap();
 
-        for item in &stack {
+        for item in stack {
             for entity in item.window_iter() {
                 if let Some(size) = windows.size(entity) {
                     commands.resize_entity(entity, size.with_y(equal_height));
@@ -2087,8 +2076,7 @@ pub fn stack_windows_handler(
             return;
         }
         if *stack
-            && let Ok(index) = strip.index_of(entity)
-            && let Ok(column) = strip.get(index)
+            && let Some(column) = strip.column_of(entity)
             && let Some(master) = column.top()
             && let Some(share) = windows.width_ratio(master)
         {
@@ -2136,13 +2124,13 @@ pub fn consume_windows_handler(
         && unmanaged.is_none()
     {
         let strip = active_display.strip();
-        let Ok(index) = strip.index_of(entity) else {
+        let Some(index) = strip.position_of(entity) else {
             return;
         };
-        let Ok(own_col) = strip.get(index) else {
+        let Some(own_col) = strip.column(index) else {
             return;
         };
-        let Ok(neighbor_col) = strip.get(index + 1) else {
+        let Some(neighbor_col) = strip.column(index + 1) else {
             return;
         };
         if matches!(own_col, Column::Fullscren(_)) || matches!(neighbor_col, Column::Fullscren(_)) {
@@ -2256,9 +2244,7 @@ pub fn toggle_tabbed_display_handler(
         // window doesn't mark `LayoutStrip` changed or flash a message.
         let strip = active_display.strip();
         let Some(Column::Stack(items)) = strip
-            .index_of(entity)
-            .ok()
-            .and_then(|idx| strip.get(idx).ok())
+            .column_of(entity)
             .filter(|col| matches!(col, Column::Stack(items) if items.len() >= 2))
         else {
             return;

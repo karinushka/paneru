@@ -119,15 +119,18 @@ impl LiveOutput {
             return;
         };
         let ivars = self.ivars();
+        let first_frame = !ivars.started.replace(true);
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         let layer = ivars.layer.borrow();
         // SAFETY: an IOSurface is a CF object, usable as `id` layer contents.
         let object = unsafe { &*(&raw const *surface).cast::<AnyObject>() };
         unsafe { layer.setContents(Some(object)) };
-        layer.setBackgroundColor(None);
+        if first_frame {
+            layer.setBackgroundColor(None);
+        }
         CATransaction::commit();
-        if !ivars.started.replace(true) {
+        if first_frame {
             ivars.showing.borrow_mut().insert(ivars.window_id);
             debug!(
                 "overview: live window {} after {:?}",

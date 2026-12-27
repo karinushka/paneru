@@ -65,14 +65,18 @@ impl Display {
         unsafe {
             let uuid = NonNull::new(CGDisplayCreateUUIDFromDisplayID(id))
                 .map(|ptr| CFRetained::from_raw(ptr))
-                .ok_or(Error::InvalidInput(format!(
-                    "{}: can not create uuid from {id}.",
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "{}: can not create uuid from {id}.",
+                        function_name!()
+                    ))
+                })?;
+            CFUUID::new_string(None, Some(&uuid)).ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "{}: can not create string from {uuid:?}.",
                     function_name!()
-                )))?;
-            CFUUID::new_string(None, Some(&uuid)).ok_or(Error::InvalidInput(format!(
-                "{}: can not create string from {uuid:?}.",
-                function_name!()
-            )))
+                ))
+            })
         }
     }
 
@@ -87,10 +91,12 @@ impl Display {
     /// `Ok(u32)` with the `CGDirectDisplayID` if successful, otherwise `Err(Error)`.
     pub fn id_from_uuid(uuid: &CFRetained<CFString>) -> Result<u32> {
         unsafe {
-            let id = CFUUID::from_string(None, Some(uuid)).ok_or(Error::NotFound(format!(
-                "{}: can not convert from {uuid}.",
-                function_name!()
-            )))?;
+            let id = CFUUID::from_string(None, Some(uuid)).ok_or_else(|| {
+                Error::NotFound(format!(
+                    "{}: can not convert from {uuid}.",
+                    function_name!()
+                ))
+            })?;
             Ok(CGDisplayGetDisplayIDFromUUID(&id))
         }
     }

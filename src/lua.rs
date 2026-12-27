@@ -148,10 +148,8 @@ pub fn dispatch_lua_events(worker: Option<Res<LuaWorker>>, mut reader: MessageRe
     }
     let events: Vec<convert::LuaEvent> = reader
         .read()
-        .filter_map(|event| {
-            let lua_event = convert::LuaEvent::try_from(event).ok()?;
-            (mask & convert::LuaEvent::bit_for_name(lua_event.name()) != 0).then_some(lua_event)
-        })
+        .filter(|event| mask & convert::LuaEvent::bit_for_event(event) != 0)
+        .filter_map(|event| convert::LuaEvent::try_from(event).ok())
         .collect();
     if events.is_empty() {
         return;

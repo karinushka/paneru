@@ -18,10 +18,22 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// counters for live heap usage, high-water mark, and cumulative allocation churn.
 pub struct TrackingAllocator;
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
-static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
 static TOTAL_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+// Kept on its own cache line so rare high-water updates do not contend with
+// every allocation/deallocation touching `LIVE_BYTES`.
+static PEAK_BYTES: CachePadded<AtomicUsize> = CachePadded(AtomicUsize::new(0));
+
+#[inline]
+fn update_peak(live: usize) {
+    if live > PEAK_BYTES.0.load(Ordering::Relaxed) {
+        PEAK_BYTES.0.fetch_max(live, Ordering::Relaxed);
+    }
+}
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: TrackingAllocator = TrackingAllocator;
@@ -55,7 +67,7 @@ unsafe impl GlobalAlloc for TrackingAllocator {
             if new_size >= old_size {
                 let delta = new_size - old_size;
                 let prev = LIVE_BYTES.fetch_add(delta, Ordering::Relaxed);
-                PEAK_BYTES.fetch_max(prev.saturating_add(delta), Ordering::Relaxed);
+                update_peak(prev.saturating_add(delta));
                 TOTAL_ALLOCATED_BYTES.fetch_add(delta as u64, Ordering::Relaxed);
             } else {
                 LIVE_BYTES.fetch_sub(old_size - new_size, Ordering::Relaxed);
@@ -69,7 +81,7 @@ unsafe impl GlobalAlloc for TrackingAllocator {
 #[inline]
 fn record_alloc(size: usize) {
     let prev = LIVE_BYTES.fetch_add(size, Ordering::Relaxed);
-    PEAK_BYTES.fetch_max(prev.saturating_add(size), Ordering::Relaxed);
+    update_peak(prev.saturating_add(size));
     TOTAL_ALLOCATED_BYTES.fetch_add(size as u64, Ordering::Relaxed);
     TOTAL_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
 }
@@ -101,7 +113,7 @@ impl MemorySnapshot {
     pub fn capture(ecs_entities: u32) -> Self {
         let (phys, peak_phys, rss) = macos_memory_usage().unwrap_or((0, 0, 0));
         let rust_live_bytes = LIVE_BYTES.load(Ordering::Relaxed);
-        let rust_peak_bytes = PEAK_BYTES.load(Ordering::Relaxed).max(rust_live_bytes);
+        let rust_peak_bytes = PEAK_BYTES.0.load(Ordering::Relaxed).max(rust_live_bytes);
         Self {
             rust_live_bytes,
             rust_peak_bytes,

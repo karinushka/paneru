@@ -77,11 +77,16 @@ impl DisplaySetups {
     }
 
     fn save(&self) {
+        #[derive(Serialize)]
+        struct SetupsFileRef<'a> {
+            setups: &'a BTreeMap<String, PaneruState>,
+        }
+
         let Some(path) = &self.path else {
             return;
         };
-        let file = SetupsFile {
-            setups: self.setups.clone(),
+        let file = SetupsFileRef {
+            setups: &self.setups,
         };
         let written = serde_json::to_string_pretty(&file)
             .map_err(std::io::Error::other)
@@ -131,13 +136,35 @@ impl Plugin for DisplaySetupsPlugin {
     }
 }
 
+struct PresentSetup {
+    key: String,
+    present: Vec<(Display, Vec<WorkspaceId>)>,
+    uuids: HashMap<CGDirectDisplayID, String>,
+}
+
+fn present_setup(window_manager: &WindowManager) -> Option<PresentSetup> {
+    let present = window_manager.present_displays();
+    let mut uuids = HashMap::with_capacity(present.len());
+    let mut sorted = BTreeSet::new();
+    for (display, _) in &present {
+        let uuid = window_manager.display_uuid(display.id())?;
+        sorted.insert(uuid.clone());
+        uuids.insert(display.id(), uuid);
+    }
+    if sorted.is_empty() {
+        return None;
+    }
+    let key = sorted.into_iter().collect::<Vec<_>>().join("+");
+    Some(PresentSetup {
+        key,
+        present,
+        uuids,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn setup_key(window_manager: &WindowManager) -> Option<String> {
-    let uuids = window_manager
-        .present_displays()
-        .iter()
-        .map(|(display, _)| window_manager.display_uuid(display.id()))
-        .collect::<Option<BTreeSet<_>>>()?;
-    (!uuids.is_empty()).then(|| uuids.into_iter().collect::<Vec<_>>().join("+"))
+    present_setup(window_manager).map(|setup| setup.key)
 }
 
 fn note_layout_change(
@@ -164,31 +191,34 @@ fn capture_setup(
     if time.elapsed().saturating_sub(changed_at) < CAPTURE_DEBOUNCE {
         return;
     }
-    let Some(key) = setup_key(&window_manager) else {
+    let Some(PresentSetup {
+        key,
+        present,
+        uuids,
+    }) = present_setup(&window_manager)
+    else {
         return;
     };
     // The first capture after start adopts the startup layout for this setup.
-    let settled = setups.settled.get_or_insert_with(|| key.clone()).clone();
-    if settled != key {
+    let settled = setups.settled.get_or_insert_with(|| key.clone());
+    if *settled != key {
         return;
     }
 
     let ratios = width_ratios(&workspaces, &windows);
-    let present = window_manager.present_displays();
-    let state = PaneruState::extract(&workspaces, &displays, &windows, &apps);
-    let snapshot = PaneruState {
-        displays: state
-            .displays
+    let mut snapshot = PaneruState::extract(&workspaces, &displays, &windows, &apps);
+    for saved in &mut snapshot.displays {
+        saved.uuid = uuids.get(&saved.display_id).cloned();
+        if let Some((_, spaces)) = present
             .iter()
-            .map(|saved| describe_display(saved, &present, &window_manager))
-            .collect(),
-        workspaces: state
-            .workspaces
-            .iter()
-            .map(|workspace| workspace_with_widths(workspace, &ratios))
-            .collect(),
-        ..state
-    };
+            .find(|(display, _)| display.id() == saved.display_id)
+        {
+            saved.workspace_ids.clone_from(spaces);
+        }
+    }
+    for workspace in &mut snapshot.workspaces {
+        apply_workspace_widths(workspace, &ratios);
+    }
     debug!("captured the layout of display setup {key}");
     setups.changed_at = None;
     setups.setups.insert(key, snapshot);
@@ -201,71 +231,43 @@ fn width_ratios(
 ) -> HashMap<WinID, f64> {
     workspaces
         .iter()
-        .flat_map(|(_, strip, _)| strip.all_windows())
+        .flat_map(|(_, strip, _)| strip.window_iter())
         .filter_map(|entity| Some((windows.get(entity)?.id(), windows.width_ratio(entity)?)))
         .collect()
 }
 
-/// The remap needs the spaces in macOS order, which `PaneruState::extract` does not give.
-fn describe_display(
-    saved: &SavedDisplay,
-    present: &[(Display, Vec<WorkspaceId>)],
-    window_manager: &WindowManager,
-) -> SavedDisplay {
-    let workspace_ids = present
-        .iter()
-        .find(|(display, _)| display.id() == saved.display_id)
-        .map_or_else(|| saved.workspace_ids.clone(), |(_, spaces)| spaces.clone());
-    SavedDisplay {
-        uuid: window_manager.display_uuid(saved.display_id),
-        workspace_ids,
-        ..saved.clone()
-    }
-}
-
-fn workspace_with_widths(
-    workspace: &SavedWorkspace,
-    ratios: &HashMap<WinID, f64>,
-) -> SavedWorkspace {
-    let with_width = |window: &SavedWindow| SavedWindow {
-        width_ratio: ratios.get(&window.window_id).copied(),
-        ..window.clone()
+fn apply_workspace_widths(workspace: &mut SavedWorkspace, ratios: &HashMap<WinID, f64>) {
+    let apply_window = |window: &mut SavedWindow| {
+        window.width_ratio = ratios.get(&window.window_id).copied();
     };
-    let with_widths = |windows: &[SavedWindow]| windows.iter().map(with_width).collect();
-    SavedWorkspace {
-        strips: workspace
-            .strips
-            .iter()
-            .map(|strip| crate::ecs::state::SavedStrip {
-                columns: strip
-                    .columns
-                    .iter()
-                    .map(|column| match column {
-                        SavedColumn::Single(window) => SavedColumn::Single(with_width(window)),
-                        SavedColumn::Fullscreen(window) => {
-                            SavedColumn::Fullscreen(with_width(window))
+    for strip in &mut workspace.strips {
+        for column in &mut strip.columns {
+            match column {
+                SavedColumn::Single(window) | SavedColumn::Fullscreen(window) => {
+                    apply_window(window);
+                }
+                SavedColumn::Tabs(windows) => {
+                    for window in windows {
+                        apply_window(window);
+                    }
+                }
+                SavedColumn::Stack(items, active) => {
+                    for item in items {
+                        match item {
+                            SavedStackItem::Single(window) => apply_window(window),
+                            SavedStackItem::Tabs(windows) => {
+                                for window in windows {
+                                    apply_window(window);
+                                }
+                            }
                         }
-                        SavedColumn::Tabs(windows) => SavedColumn::Tabs(with_widths(windows)),
-                        SavedColumn::Stack(items, active) => SavedColumn::Stack(
-                            items
-                                .iter()
-                                .map(|item| match item {
-                                    SavedStackItem::Single(window) => {
-                                        SavedStackItem::Single(with_width(window))
-                                    }
-                                    SavedStackItem::Tabs(windows) => {
-                                        SavedStackItem::Tabs(with_widths(windows))
-                                    }
-                                })
-                                .collect(),
-                            active.as_ref().map(with_width),
-                        ),
-                    })
-                    .collect(),
-                ..strip.clone()
-            })
-            .collect(),
-        ..workspace.clone()
+                    }
+                    if let Some(window) = active {
+                        apply_window(window);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -295,6 +297,8 @@ pub(crate) fn remap_to_present(
         .collect::<HashMap<_, _>>();
 
     PaneruState {
+        version: snapshot.version,
+        timestamp: snapshot.timestamp,
         active_display_id: snapshot.active_display_id.and_then(|active| {
             snapshot
                 .displays
@@ -310,8 +314,10 @@ pub(crate) fn remap_to_present(
                 let (display_id, current) = current_of(saved)?;
                 Some(SavedDisplay {
                     display_id,
+                    bounds: saved.bounds,
+                    active: saved.active,
                     workspace_ids: current.clone(),
-                    ..saved.clone()
+                    uuid: saved.uuid.clone(),
                 })
             })
             .collect(),
@@ -323,34 +329,21 @@ pub(crate) fn remap_to_present(
                 Some(SavedWorkspace {
                     workspace_id: *workspace_id,
                     display_id: Some(*display_id),
-                    ..workspace.clone()
+                    active_virtual_index: workspace.active_virtual_index,
+                    strips: workspace.strips.clone(),
                 })
             })
             .collect(),
-        ..snapshot.clone()
     }
 }
 
 fn width_ops(snapshot: &PaneruState) -> Vec<LayoutOp> {
-    let windows = |column: &SavedColumn| -> Vec<SavedWindow> {
-        match column {
-            SavedColumn::Single(window) | SavedColumn::Fullscreen(window) => vec![window.clone()],
-            SavedColumn::Tabs(windows) => windows.clone(),
-            SavedColumn::Stack(items, _) => items
-                .iter()
-                .flat_map(|item| match item {
-                    SavedStackItem::Single(window) => vec![window.clone()],
-                    SavedStackItem::Tabs(windows) => windows.clone(),
-                })
-                .collect(),
-        }
-    };
     snapshot
         .workspaces
         .iter()
         .flat_map(|workspace| &workspace.strips)
         .flat_map(|strip| &strip.columns)
-        .flat_map(windows)
+        .flat_map(SavedColumn::windows)
         .filter_map(|window| {
             window.width_ratio.map(|ratio| LayoutOp::SetWidth {
                 window: window.window_id,
@@ -368,7 +361,12 @@ fn restore_setup(
     mut setups: ResMut<DisplaySetups>,
     mut commands: Commands,
 ) {
-    let Some(key) = setup_key(&window_manager) else {
+    let Some(PresentSetup {
+        key,
+        present,
+        uuids,
+    }) = present_setup(&window_manager)
+    else {
         return;
     };
     if setups.settled.as_ref() == Some(&key) {
@@ -383,8 +381,7 @@ fn restore_setup(
         return;
     };
 
-    let present = window_manager.present_displays();
-    let remapped = remap_to_present(snapshot, &present, |id| window_manager.display_uuid(id));
+    let remapped = remap_to_present(snapshot, &present, |id| uuids.get(&id).cloned());
     let widths = width_ops(&remapped);
     info!("Restoring the saved layout of display setup {key}");
     commands.insert_resource(SessionRestore::for_setup(

@@ -240,15 +240,6 @@ fn read_events(value: &LuaValue) -> LuaResult<Option<Vec<String>>> {
     }
 }
 
-fn event_name(event: &StateEvent) -> Option<String> {
-    event
-        .to_json()
-        .ok()?
-        .get("event")?
-        .as_str()
-        .map(str::to_string)
-}
-
 /// `paneru.subscribe(event, callback[, opts])` — stream events matching `event`
 /// to `callback`. Blocks until the daemon exits, so run it in a dedicated
 /// process. `event` is the event name to filter on (e.g. `"window_focused"`), a
@@ -277,11 +268,10 @@ fn subscribe(
             Err(err) => return Err(LuaError::external(err)),
         };
 
-        if let Some(wanted) = &events {
-            let name = event_name(&event);
-            if !name.is_some_and(|name| wanted.contains(&name)) {
-                continue;
-            }
+        if let Some(wanted) = &events
+            && !wanted.iter().any(|name| name == event.name())
+        {
+            continue;
         }
 
         let json = event.to_json().map_err(LuaError::external)?;

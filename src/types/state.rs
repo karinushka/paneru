@@ -328,6 +328,21 @@ pub enum StateEvent {
 }
 
 impl StateEvent {
+    /// The `event` tag name of this variant, matching its serde `snake_case` name.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::VirtualWorkspaceChanged { .. } => "virtual_workspace_changed",
+            Self::WindowsChanged { .. } => "windows_changed",
+            Self::WindowFocused { .. } => "window_focused",
+            Self::OnScreenChanged { .. } => "on_screen_changed",
+            Self::WindowTitleChanged { .. } => "window_title_changed",
+            Self::DisplayChanged { .. } => "display_changed",
+            Self::WindowDragged { .. } => "window_dragged",
+            Self::DesktopsChanged { .. } => "desktops_changed",
+        }
+    }
+
     /// The documented `{"event": …}` JSON that `paneru subscribe --json` prints.
     ///
     /// # Errors
@@ -519,5 +534,50 @@ mod tests {
             .map(|window| window.window_id)
             .collect();
         assert_eq!(visible, vec![3, 1], "off-screen windows are left out");
+    }
+
+    #[test]
+    fn state_event_name_matches_serialized_event_tag() {
+        let events = [
+            StateEvent::VirtualWorkspaceChanged {
+                active: ActiveState::default(),
+            },
+            StateEvent::WindowsChanged {
+                virtual_workspace_number: Some(1),
+                active: ActiveState::default(),
+            },
+            StateEvent::WindowFocused {
+                window_id: Some(1),
+                bundle_id: None,
+                title: None,
+                virtual_workspace_number: Some(1),
+            },
+            StateEvent::OnScreenChanged {
+                windows: Vec::new(),
+                active: ActiveState::default(),
+            },
+            StateEvent::WindowTitleChanged {
+                window_id: 1,
+                title: String::new(),
+            },
+            StateEvent::DisplayChanged {
+                display_id: Some(1),
+            },
+            StateEvent::WindowDragged {
+                window_id: 1,
+                landing: None,
+            },
+            StateEvent::DesktopsChanged {
+                desktops: Vec::new(),
+                active: ActiveState::default(),
+            },
+        ];
+        for event in events {
+            let json = event.to_json().expect("serializes");
+            assert_eq!(
+                json.get("event").and_then(|v| v.as_str()),
+                Some(event.name())
+            );
+        }
     }
 }

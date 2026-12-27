@@ -870,10 +870,9 @@ impl WindowMover {
                         .byte_add(0x10)
                         .read()
                 };
-                (pid != 0).then_some(pid).ok_or(Error::InvalidInput(format!(
-                    "can not get pid from {:?}.",
-                    self.element
-                )))
+                (pid != 0).then_some(pid).ok_or_else(|| {
+                    Error::InvalidInput(format!("can not get pid from {:?}.", self.element))
+                })
             })
             .clone()
     }

@@ -52,28 +52,36 @@ impl ScriptState {
     pub fn apply(&mut self, write: &ScriptStateWrite) -> Result<WriteOutcome, String> {
         Self::check_key(&write.key)?;
 
-        if let Expected::Exactly(expected) = &write.expected {
-            let current = self.0.get(&write.key);
-            if current != expected.as_ref() {
-                return Ok(WriteOutcome::Conflict {
-                    current: current.cloned(),
-                });
+        let current = self.0.get(&write.key);
+        if let Expected::Exactly(expected) = &write.expected
+            && current != expected.as_ref()
+        {
+            return Ok(WriteOutcome::Conflict {
+                current: current.cloned(),
+            });
+        }
+
+        match &write.value {
+            Some(value) if current == Some(value) => {
+                return Ok(WriteOutcome::Applied { changed: false });
             }
+            None if current.is_none() => {
+                return Ok(WriteOutcome::Applied { changed: false });
+            }
+            _ => {}
         }
 
         self.check_capacity(write)?;
 
-        let changed = match &write.value {
-            Some(value) => match self.0.get(&write.key) {
-                Some(existing) if existing == value => false,
-                _ => {
-                    self.0.insert(write.key.clone(), value.clone());
-                    true
-                }
-            },
-            None => self.0.remove(&write.key).is_some(),
-        };
-        Ok(WriteOutcome::Applied { changed })
+        match &write.value {
+            Some(value) => {
+                self.0.insert(write.key.clone(), value.clone());
+            }
+            None => {
+                self.0.remove(&write.key);
+            }
+        }
+        Ok(WriteOutcome::Applied { changed: true })
     }
 
     /// Whether `key` is one the store will accept.
@@ -95,8 +103,9 @@ impl ScriptState {
     }
 
     /// Whether applying `write` would push the store past
-    /// [`MAX_SERIALISED_BYTES`]. Checked against a trial copy, so the store
-    /// itself is never left over the limit.
+    /// [`MAX_SERIALISED_BYTES`]. Measured without cloning the store or
+    /// buffering the JSON output, so the store itself is never left over the
+    /// limit.
     ///
     /// # Errors
     ///
@@ -106,19 +115,66 @@ impl ScriptState {
             // Removals only ever shrink it.
             return Ok(());
         };
-        let mut trial = self.clone();
-        trial.0.insert(write.key.clone(), value.clone());
+
         // Measured as JSON because that is what the store is saved as; the
         // wire encoding is denser, so this stays the conservative bound.
-        let size = serde_json::to_vec(&trial)
-            .map_err(|err| format!("value could not be stored: {err}"))?
-            .len();
+        let mut counter = CountingWriter(0);
+        serde_json::to_writer(
+            &mut counter,
+            &TrialState {
+                existing: &self.0,
+                key: &write.key,
+                value,
+            },
+        )
+        .map_err(|err| format!("value could not be stored: {err}"))?;
+        let size = counter.0;
         if size > MAX_SERIALISED_BYTES {
             return Err(format!(
                 "store would be {size} bytes, over the {MAX_SERIALISED_BYTES} byte limit"
             ));
         }
         Ok(())
+    }
+}
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct TrialState<'a> {
+    existing: &'a BTreeMap<String, ScriptValue>,
+    key: &'a str,
+    value: &'a ScriptValue,
+}
+
+impl Serialize for TrialState<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+
+        let replaces = self.existing.contains_key(self.key);
+        let len = self.existing.len() + usize::from(!replaces);
+        let mut map = serializer.serialize_map(Some(len))?;
+        for (existing_key, existing_val) in self.existing {
+            if existing_key.as_str() == self.key {
+                map.serialize_entry(existing_key, self.value)?;
+            } else {
+                map.serialize_entry(existing_key, existing_val)?;
+            }
+        }
+        if !replaces {
+            map.serialize_entry(self.key, self.value)?;
+        }
+        map.end()
     }
 }
 

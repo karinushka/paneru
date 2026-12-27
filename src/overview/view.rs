@@ -280,6 +280,12 @@ impl Panel {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnimationState {
+    Cleared,
+    Active,
+}
+
 pub struct OverviewManager {
     mtm: MainThreadMarker,
     sender: EventSender,
@@ -346,6 +352,8 @@ pub struct OverviewManager {
     /// Whether the revealed overview panels should take `AppKit` key focus
     /// (false during touch-down prebuilds and closing animations).
     wants_key: bool,
+    /// Whether any Core Animation transitions are currently attached to panels.
+    animations: AnimationState,
 }
 
 /// What the window search shows: the query in the search field, and the
@@ -634,6 +642,7 @@ impl OverviewManager {
             search: None,
             selected: None,
             wants_key: false,
+            animations: AnimationState::Cleared,
         }
     }
 
@@ -866,13 +875,12 @@ impl OverviewManager {
             let active_layout = scene.fit_layout.unwrap_or(scene.layout);
             self.visible
                 .push(visible_set(active_layout, self.live_margin));
-            if progress > 0.0 {
-                for layer in panel.layers() {
-                    layer.set(progress);
-                }
+            for layer in panel.layers() {
+                layer.set(progress);
             }
             self.panels.push(panel);
         }
+        self.animations = AnimationState::Cleared;
         CATransaction::commit();
 
         // Forget windows that are gone.
@@ -1113,13 +1121,11 @@ impl OverviewManager {
             .setContentsGravity(unsafe { kCAGravityResizeAspectFill });
         screen.backdrop.push(backdrop.layer.clone());
         flipped.addSublayer(&backdrop.layer);
-        backdrop.set(0.0);
 
         let tint = Animated::new(CALayer::new(), full, full, (0.0, 1.0));
         tint.layer
             .setBackgroundColor(Some(&color(0.0, 0.0, 0.0, 0.15)));
         flipped.addSublayer(&tint.layer);
-        tint.set(0.0);
 
         let (container_rest, container_open) = container_frames(layout);
         let container = Animated::new(
@@ -1129,7 +1135,6 @@ impl OverviewManager {
             (shown_at_rest, 1.0),
         );
         flipped.addSublayer(&container.layer);
-        container.set(0.0);
 
         let make_card =
             |window: &super::WindowPlacement<K>, floating: bool, best: bool, rank: Rank| -> Card {
@@ -1211,27 +1216,22 @@ impl OverviewManager {
                 screen.menubar.push(bar.layer.clone());
                 bar.layer.setContentsGravity(unsafe { kCAGravityResize });
                 viewport.layer.addSublayer(&bar.layer);
-                bar.set(0.0);
                 bar
             });
             viewport.corner = viewport.open_points(CARD_RADIUS);
             container.layer.addSublayer(&viewport.layer);
-            viewport.set(0.0);
 
             let (pan_rest, pan_open) = pan_frames(size, strip.shown_pan());
             let pan = Animated::new(CALayer::new(), pan_rest, pan_open, (1.0, 1.0));
             container.layer.addSublayer(&pan.layer);
-            pan.set(0.0);
 
             for (window, floating, best, rank) in strip_cards(strip) {
                 let entry = make_card(window, floating, best, rank);
                 pan.layer.addSublayer(&entry.animated.layer);
-                entry.animated.set(0.0);
                 cards.push(entry);
             }
             let label = row_label(strip.virtual_index, &strip.label, scale);
             container.layer.addSublayer(&label.layer);
-            label.set(0.0);
             rows.push(RowLayers {
                 viewport,
                 bar,
@@ -1245,7 +1245,6 @@ impl OverviewManager {
             let rank = Rank::of_card(true, window.focused, true, None);
             let entry = make_card(window, true, true, rank);
             flipped.addSublayer(&entry.animated.layer);
-            entry.animated.set(0.0);
             cards.push(entry);
         }
 
@@ -1273,6 +1272,7 @@ impl OverviewManager {
     }
 
     fn run_transition(&mut self, spring: &Spring, body: impl FnOnce(&mut [Panel], f64)) -> u64 {
+        self.animations = AnimationState::Active;
         self.generation += 1;
         let generation = self.generation;
         let sender = self.sender.clone();
@@ -1305,14 +1305,20 @@ impl OverviewManager {
         if p > 0.0 {
             self.ensure_live_synced();
         }
+        let clear_animations = self.animations == AnimationState::Active;
+        self.animations = AnimationState::Cleared;
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         for layer in self.layers() {
-            layer.stop_animations();
+            if clear_animations {
+                layer.stop_animations();
+            }
             layer.set(p);
         }
-        for panel in &self.panels {
-            panel.root.removeAnimationForKey(fade_key());
+        if clear_animations {
+            for panel in &self.panels {
+                panel.root.removeAnimationForKey(fade_key());
+            }
         }
         CATransaction::commit();
         // Push the frame to the render server now rather than at the end of
@@ -1441,6 +1447,7 @@ impl OverviewManager {
         };
         let spring = Spring::new(0.0, 1.0, 0.0, super::SPRING_RESPONSE);
         let duration = spring.visible_duration();
+        self.animations = AnimationState::Active;
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         let (rest, open) = container_frames(layout);
@@ -1471,6 +1478,7 @@ impl OverviewManager {
             }
         }
         let duration = spring.visible_duration();
+        self.animations = AnimationState::Active;
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         for (panel, layout) in self.panels.iter_mut().zip(layouts) {
@@ -1520,22 +1528,36 @@ impl OverviewManager {
         open_from: f64,
     ) {
         let eff_p = effective_open_progress(open_from, t);
+        let clear_animations = self.animations == AnimationState::Active;
+        self.animations = AnimationState::Cleared;
+        let update_decorations = open_from < 1.0 || clear_animations;
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         for (panel, (normal, fit)) in self.panels.iter().zip(normal.iter().zip(fit.iter())) {
             if open_from < 1.0 {
-                panel
-                    .backdrop
-                    .set_rect_at_progress(&panel.backdrop.frame(eff_p), eff_p);
-                panel
-                    .tint
-                    .set_rect_at_progress(&panel.tint.frame(eff_p), eff_p);
+                panel.backdrop.set_rect_at_progress(
+                    &panel.backdrop.frame(eff_p),
+                    eff_p,
+                    clear_animations,
+                    update_decorations,
+                );
+                panel.tint.set_rect_at_progress(
+                    &panel.tint.frame(eff_p),
+                    eff_p,
+                    clear_animations,
+                    update_decorations,
+                );
+            } else if clear_animations {
+                panel.backdrop.stop_animations();
+                panel.tint.stop_animations();
             }
             let (c_rest, c_a) = container_frames(normal);
             let c_b = container_frames(fit).1;
             panel.container.set_rect_at_progress(
                 &safe_lerp(&zoom_start(&c_rest, &c_a, open_from), &c_b, t),
                 eff_p,
+                clear_animations,
+                update_decorations,
             );
             for (row, (s_a, s_b)) in panel.rows.iter().zip(normal.strips.iter().zip(&fit.strips)) {
                 row.viewport.set_rect_at_progress(
@@ -1545,22 +1567,37 @@ impl OverviewManager {
                         t,
                     ),
                     eff_p,
+                    clear_animations,
+                    update_decorations,
                 );
-                if open_from < 1.0
-                    && let Some(bar) = &row.bar
-                {
-                    bar.set_rect_at_progress(&bar.frame(eff_p), eff_p);
+                if let Some(bar) = &row.bar {
+                    if open_from < 1.0 {
+                        bar.set_rect_at_progress(
+                            &bar.frame(eff_p),
+                            eff_p,
+                            clear_animations,
+                            update_decorations,
+                        );
+                    } else if clear_animations {
+                        bar.stop_animations();
+                    }
                 }
                 let (p_rest, p_a) = pan_frames(normal.size, s_a.shown_pan());
                 let p_b = pan_frames(fit.size, s_b.shown_pan()).1;
                 row.pan.set_rect_at_progress(
                     &safe_lerp(&zoom_start(&p_rest, &p_a, open_from), &p_b, t),
                     eff_p,
+                    clear_animations,
+                    update_decorations,
                 );
                 let l_a = row_label_rect(&s_a.label, row.label.base);
                 let l_b = row_label_rect(&s_b.label, row.label.base);
-                row.label
-                    .set_rect_at_progress(&safe_lerp(&l_a, &l_b, t), eff_p);
+                row.label.set_rect_at_progress(
+                    &safe_lerp(&l_a, &l_b, t),
+                    eff_p,
+                    clear_animations,
+                    update_decorations,
+                );
             }
             for (card, ((w_a, ..), (w_b, ..))) in
                 panel.cards.iter().zip(cards_of(normal).zip(cards_of(fit)))
@@ -1572,9 +1609,13 @@ impl OverviewManager {
                         t,
                     ),
                     eff_p,
+                    clear_animations,
+                    update_decorations,
                 );
             }
-            panel.root.removeAnimationForKey(fade_key());
+            if clear_animations {
+                panel.root.removeAnimationForKey(fade_key());
+            }
         }
         CATransaction::commit();
         CATransaction::flush();

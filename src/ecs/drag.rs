@@ -194,6 +194,15 @@ impl WindowDrag {
         });
     }
 
+    pub(super) fn is_tracking(&self) -> bool {
+        self.hand.as_ref().is_some_and(|hand| hand.let_go.is_none())
+            || self.press.as_ref().is_some_and(|press| press.end.is_none())
+    }
+
+    pub(super) fn has_hand(&self) -> bool {
+        self.hand.is_some()
+    }
+
     pub(super) fn track(&mut self, event: &Event, now: Duration) {
         if matches!(event, Event::CancelDrag) {
             self.hand = None;

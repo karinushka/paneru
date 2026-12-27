@@ -1,7 +1,4 @@
-use accessibility_sys::{
-    AXObserverGetRunLoopSource, AXUIElementRef, kAXFocusedWindowAttribute, kAXMinimizedAttribute,
-    kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXWindowsAttribute,
-};
+use accessibility_sys::{AXObserverGetRunLoopSource, AXUIElementRef};
 use core::ptr::NonNull;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::NSScreen;
@@ -87,10 +84,7 @@ impl AXUIWrapper {
     pub fn from_ptr<T>(ptr: *mut T) -> Result<NonNull<Self>> {
         NonNull::new(ptr)
             .map(std::ptr::NonNull::cast)
-            .ok_or(Error::InvalidInput(format!(
-                "{}: nullptr passed.",
-                function_name!()
-            )))
+            .ok_or_else(|| Error::InvalidInput(format!("{}: nullptr passed.", function_name!())))
     }
 
     /// Wraps an already retained raw pointer of type `T` into a `CFRetained<Self>`.
@@ -159,40 +153,42 @@ impl std::fmt::Display for AXUIWrapper {
     }
 }
 
+/// Toll-free bridges an `&NSString` (such as a compile-time `ns_string!`) into
+/// an `&CFString` with zero allocations or retain/release traffic.
+#[must_use]
+pub fn as_cf_string(ns: &NSString) -> &CFString {
+    // SAFETY: `NSString` and `CFString` are toll-free bridged on macOS.
+    unsafe { &*(&raw const *ns).cast::<CFString>() }
+}
+
 pub trait AXUIAttributes {
     fn subrole(&self) -> Result<String> {
-        let axname = CFString::from_static_str(kAXSubroleAttribute);
-        self.get_attribute::<CFString>(&axname)
+        self.get_attribute::<CFString>(as_cf_string(ns_string!("AXSubrole")))
             .map(|value| value.to_string())
     }
 
     fn role(&self) -> Result<String> {
-        let axname = CFString::from_static_str(kAXRoleAttribute);
-        self.get_attribute::<CFString>(&axname)
+        self.get_attribute::<CFString>(as_cf_string(ns_string!("AXRole")))
             .map(|value| value.to_string())
     }
 
     fn title(&self) -> Result<String> {
-        let axname = CFString::from_static_str(kAXTitleAttribute);
-        self.get_attribute::<CFString>(&axname)
+        self.get_attribute::<CFString>(as_cf_string(ns_string!("AXTitle")))
             .map(|value| value.to_string())
     }
 
     fn minimized(&self) -> Result<bool> {
-        let axname = CFString::from_static_str(kAXMinimizedAttribute);
-        self.get_attribute::<CFBoolean>(&axname)
+        self.get_attribute::<CFBoolean>(as_cf_string(ns_string!("AXMinimized")))
             .map(|value| CFBoolean::value(&value))
     }
 
     fn full_screen(&self) -> Result<bool> {
-        let axname = CFString::from_static_str("AXFullScreen");
-        self.get_attribute::<CFBoolean>(&axname)
+        self.get_attribute::<CFBoolean>(as_cf_string(ns_string!("AXFullScreen")))
             .map(|value| CFBoolean::value(&value))
     }
 
     fn focused_window_element(&self) -> Result<CFRetained<AXUIWrapper>> {
-        let axname = CFString::from_static_str(kAXFocusedWindowAttribute);
-        self.get_attribute::<AXUIWrapper>(&axname)
+        self.get_attribute::<AXUIWrapper>(as_cf_string(ns_string!("AXFocusedWindow")))
     }
 
     fn focused_window_id(&self) -> Result<WinID> {
@@ -201,24 +197,22 @@ pub trait AXUIAttributes {
     }
 
     fn windows(&self) -> Result<Vec<CFRetained<AXUIWrapper>>> {
-        let axname = CFString::from_static_str(kAXWindowsAttribute);
-        let array = self.get_attribute::<CFArray<AXUIWrapper>>(&axname)?;
+        let array =
+            self.get_attribute::<CFArray<AXUIWrapper>>(as_cf_string(ns_string!("AXWindows")))?;
         Ok(array.to_vec())
     }
 
-    fn get_attribute<T: Type>(&self, name: &CFRetained<CFString>) -> Result<CFRetained<T>>;
+    fn get_attribute<T: Type>(&self, name: &CFString) -> Result<CFRetained<T>>;
 }
 
 impl AXUIAttributes for CFRetained<AXUIWrapper> {
-    fn get_attribute<T: Type>(&self, name: &CFRetained<CFString>) -> Result<CFRetained<T>> {
+    fn get_attribute<T: Type>(&self, name: &CFString) -> Result<CFRetained<T>> {
         let mut attribute: *mut CFType = null_mut();
         unsafe { AXUIElementCopyAttributeValue(self.as_ptr(), name, &mut attribute) }
             .to_result(function_name!())?;
         NonNull::new(attribute)
             .map(|ptr| unsafe { CFRetained::from_raw(ptr.cast()) })
-            .ok_or(Error::InvalidInput(format!(
-                "nullptr while getting attribute {name}.",
-            )))
+            .ok_or_else(|| Error::InvalidInput(format!("nullptr while getting attribute {name}.")))
     }
 }
 
@@ -257,10 +251,7 @@ pub fn create_array<T>(values: &[T], cftype: CFNumberType) -> Result<CFRetained<
             &raw const kCFTypeArrayCallBacks,
         )
     }
-    .ok_or(Error::InvalidInput(format!(
-        "{}: can not create an array.",
-        function_name!()
-    )))
+    .ok_or_else(|| Error::InvalidInput(format!("{}: can not create an array.", function_name!())))
 }
 
 /// Retrieves the `CFRunLoopSource` associated with an `AXObserver`.

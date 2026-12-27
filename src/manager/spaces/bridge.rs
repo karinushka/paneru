@@ -141,10 +141,7 @@ fn cf_positive_win_id(value: &CFType) -> Option<WinID> {
         .filter(|&v| v > 0)
 }
 
-fn as_cf_string(ns: &NSString) -> &CFString {
-    // SAFETY: `NSString` and `CFString` are toll-free bridged on macOS.
-    unsafe { &*(&raw const *ns).cast::<CFString>() }
-}
+use crate::util::as_cf_string;
 
 fn as_cf_array(ns: &NSArray<NSNumber>) -> &CFArray {
     // SAFETY: `NSArray` and `CFArray` are toll-free bridged on macOS.

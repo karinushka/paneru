@@ -1169,6 +1169,7 @@ pub(crate) fn pump_events(
     active_display: Query<&Display, With<ActiveDisplayMarker>>,
     mut timeout: Local<u32>,
     mut last_tap_check: Local<Option<Instant>>,
+    mut received_events: Local<Vec<Event>>,
 ) {
     let Some((ref mut platform, incoming_events)) = platform.zip(incoming_events) else {
         // No platform interface or incoming event pipe - probably executing in a unit test.
@@ -1193,8 +1194,8 @@ pub(crate) fn pump_events(
         );
     platform.pump_cocoa_event_loop(f64::from(wait_ms) / 1000.0, paced_display);
 
-    let deadline = Instant::now() + PUMP_BUDGET;
-    let mut received_events = Vec::new();
+    received_events.clear();
+    let mut deadline: Option<Instant> = None;
     let mut pending_mouse = None;
     let mut woke = false;
 
@@ -1203,7 +1204,9 @@ pub(crate) fn pump_events(
     let drained = loop {
         // Checked before the receive so a burst cannot keep extending the stay:
         // whatever is left stays in the channel for the next frame.
-        if received_events.len() >= PUMP_MAX_EVENTS || Instant::now() >= deadline {
+        if received_events.len() >= PUMP_MAX_EVENTS
+            || deadline.is_some_and(|limit| Instant::now() >= limit)
+        {
             trace!(
                 "pump_events: yielding the frame with {} events taken",
                 received_events.len()
@@ -1220,6 +1223,7 @@ pub(crate) fn pump_events(
                 return;
             }
             Ok(event) => {
+                deadline.get_or_insert_with(|| Instant::now() + PUMP_BUDGET);
                 woke |= matches!(event, Event::SystemWoke { .. } | Event::ScreenUnlocked);
                 if matches!(event, Event::MouseMoved { .. }) {
                     pending_mouse = Some(event);
@@ -1234,7 +1238,9 @@ pub(crate) fn pump_events(
     };
 
     received_events.extend(pending_mouse.take());
-    messages.write_batch(received_events);
+    if !received_events.is_empty() {
+        messages.write_batch(received_events.drain(..));
+    }
 
     if drained {
         let frame_active = activity.mid_frame() || activity.is_verifying();
@@ -2063,8 +2069,10 @@ type ShrinkingWindows<'w, 's> = Populated<
 pub(super) fn commit_window_shrink(
     drag: Res<crate::ecs::drag::WindowDrag>,
     mut shrinking_windows: ShrinkingWindows,
+    mut to_shrink: Local<Vec<(Entity, Size)>>,
+    mut targets: Local<EntityHashMap<Size>>,
 ) {
-    let mut to_shrink = Vec::new();
+    to_shrink.clear();
     for (entity, window, bounds) in &shrinking_windows {
         if drag.holds(entity) {
             continue;
@@ -2083,7 +2091,9 @@ pub(super) fn commit_window_shrink(
             }
         }
         _ => {
-            let targets: EntityHashMap<Size> = to_shrink.into_iter().collect();
+            targets.clear();
+            targets.extend(to_shrink.drain(..));
+            let targets = &*targets;
             shrinking_windows
                 .par_iter_mut()
                 .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
@@ -2125,9 +2135,10 @@ pub(super) fn commit_window_position(
     drag: Res<crate::ecs::drag::WindowDrag>,
     writer: Res<PositionWriter>,
     mut moved_windows: MovedWindows,
+    mut resizing: Local<EntityHashSet>,
     mut commands: Commands,
 ) {
-    let mut resizing = EntityHashSet::default();
+    resizing.clear();
     for (entity, mut window, position, bounds, writing, deferred, has_resize_marker) in
         &mut moved_windows
     {
@@ -2186,6 +2197,7 @@ pub(super) fn commit_window_position(
     // Force 1 window per task: each `reposition` is an I/O-bound cross-process
     // AX IPC call (0.5-50 ms), so Bevy's default coarse batching would serialize
     // fast apps behind a slow app in the same batch.
+    let resizing = &*resizing;
     moved_windows
         .par_iter_mut()
         .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
@@ -2351,9 +2363,10 @@ type ResizedBounds<'w, 's> = Populated<
 pub(super) fn commit_window_size(
     drag: Res<crate::ecs::drag::WindowDrag>,
     mut resized_windows: ResizedBounds,
+    mut to_resize: Local<EntityHashSet>,
     mut commands: Commands,
 ) {
-    let mut to_resize = EntityHashSet::default();
+    to_resize.clear();
     for (entity, window, bounds, writing, deferred) in &mut resized_windows {
         if drag.holds(entity) || window.frame().size() == bounds.0 {
             continue;
@@ -2376,6 +2389,7 @@ pub(super) fn commit_window_size(
         objc2::rc::autoreleasepool(|_| window.resize(size.0));
         return;
     }
+    let to_resize = &*to_resize;
     resized_windows
         .par_iter_mut()
         .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
@@ -2660,37 +2674,35 @@ fn collect_onscreen_column_tops(
     windows: &SettledWindows,
     viewport: IRect,
     config: &Config,
-) -> Vec<ColumnTopCandidate> {
+    out: &mut Vec<ColumnTopCandidate>,
+) {
+    out.clear();
     // Column tops only: a window sharing a column is already grouped, and
     // stacked siblings never share a frame. Only a column of its own can be a
     // stray: pulling a window out of a stack or an existing tab group would
     // break a grouping the user set up.
-    strip
-        .columns()
-        .filter_map(|column| {
-            let is_single = matches!(column, Column::Single(_));
-            let entity = column.top()?;
-            let (_, window, Position(position), Bounds(bounds), child, _) =
-                windows.get(entity).ok()?;
-            if is_offscreen_sliver(
-                *position,
-                *bounds,
-                window.horizontal_padding(),
-                viewport,
-                config,
-            ) {
-                return None;
-            }
-            Some(ColumnTopCandidate {
-                entity,
-                window_id: window.id(),
-                position: *position,
-                bounds: *bounds,
-                app: child.parent(),
-                is_single,
-            })
+    out.extend(strip.columns().filter_map(|column| {
+        let is_single = matches!(column, Column::Single(_));
+        let entity = column.top()?;
+        let (_, window, Position(position), Bounds(bounds), child, _) = windows.get(entity).ok()?;
+        if is_offscreen_sliver(
+            *position,
+            *bounds,
+            window.horizontal_padding(),
+            viewport,
+            config,
+        ) {
+            return None;
+        }
+        Some(ColumnTopCandidate {
+            entity,
+            window_id: window.id(),
+            position: *position,
+            bounds: *bounds,
+            app: child.parent(),
+            is_single,
         })
-        .collect()
+    }));
 }
 
 /// Folds a background native tab that ended up in a column of its own back into
@@ -2711,25 +2723,19 @@ fn collect_onscreen_column_tops(
 pub(crate) fn regroup_stray_native_tabs(
     windows: SettledWindows,
     apps: Query<&Application>,
-    mut workspaces: Query<(
-        &mut LayoutStrip,
-        Option<&ChildOf>,
-        Has<ActiveWorkspaceMarker>,
-    )>,
+    mut workspaces: Query<(&mut LayoutStrip, Option<&ChildOf>), With<ActiveWorkspaceMarker>>,
     displays: DisplayViewports,
     config: Res<Config>,
     window_manager: Res<WindowManager>,
     mission_control: Res<MissionControlActive>,
     mut last_snapshot: Local<Vec<ColumnTopCandidate>>,
+    mut candidates: Local<Vec<ColumnTopCandidate>>,
     mut commands: Commands,
 ) {
     if mission_control.0 {
         return;
     }
-    let Some((mut strip, parent)) = workspaces
-        .iter_mut()
-        .find_map(|(strip, parent, active)| active.then_some((strip, parent)))
-    else {
+    let Some((mut strip, parent)) = workspaces.iter_mut().next() else {
         return;
     };
     let Some(viewport) = parent
@@ -2739,9 +2745,9 @@ pub(crate) fn regroup_stray_native_tabs(
         return;
     };
 
-    let candidates = collect_onscreen_column_tops(&strip, &windows, viewport, &config);
+    collect_onscreen_column_tops(&strip, &windows, viewport, &config, &mut candidates);
 
-    if *last_snapshot == candidates {
+    if *last_snapshot == *candidates {
         return;
     }
 
@@ -2844,7 +2850,7 @@ pub(crate) fn detect_tabbed_windows(
     let display_bounds = active_display.bounds();
     let Some(workspace_entities) = workspaces
         .iter()
-        .find_map(|(strip, active)| active.then_some(strip.all_windows()))
+        .find_map(|(strip, active)| active.then(|| strip.all_windows()))
     else {
         return;
     };

@@ -420,14 +420,32 @@ impl Config {
     /// `Some(Command)` if a matching keybinding is found, otherwise `None`.
     pub fn find_keybind(&self, keycode: u8, mask: Modifiers) -> Option<Command> {
         let config = self.inner();
+        if mask.is_empty() && !config.has_unmodified_binding {
+            return None;
+        }
         config
-            .bindings
-            .values()
-            .flat_map(OneOrMore::all)
-            .find_map(|bind| {
-                (bind.code == keycode && bind.modifiers.matches(mask))
-                    .then_some(bind.command.clone())
-            })
+            .bindings_by_code
+            .get(&keycode)?
+            .iter()
+            .find_map(|(modifiers, command)| modifiers.matches(mask).then(|| command.clone()))
+    }
+
+    /// Returns `(swipe_gesture_fingers, overview_gesture_fingers)` from a single
+    /// config snapshot load for the `CGEventTap` gesture hot path.
+    pub(crate) fn gesture_finger_counts(
+        &self,
+        min_fingers: usize,
+    ) -> (Option<usize>, Option<usize>) {
+        let config = self.inner();
+        let gesture = config.swipe.as_ref().and_then(|s| s.gesture.as_ref());
+        let swipe_fingers = gesture
+            .and_then(|g| g.fingers_count)
+            .or(config.options.swipe_gesture_fingers);
+        let swipe = swipe_fingers.filter(|fingers| *fingers >= min_fingers);
+        let overview = gesture
+            .and_then(|g| g.overview_fingers)
+            .filter(|fingers| *fingers >= 3 && Some(*fingers) != swipe_fingers);
+        (swipe, overview)
     }
 
     /// Finds window properties for a window.
@@ -1396,6 +1414,10 @@ struct InnerConfig {
     options: MainOptions,
     #[serde(default)]
     bindings: HashMap<String, OneOrMore>,
+    #[serde(skip)]
+    bindings_by_code: HashMap<u8, Vec<(Modifiers, Command)>>,
+    #[serde(skip)]
+    has_unmodified_binding: bool,
     windows: Option<HashMap<String, WindowParams>>,
     decorations: Option<decorations::DecorationsOptions>,
     default_workspaces: Option<u32>,
@@ -1484,6 +1506,7 @@ impl InnerConfig {
                 }
             });
         }
+        config.rebuild_binding_index();
 
         // Resolve passthrough keybinding strings into (keycode, modifiers) pairs.
         if let Some(windows) = &mut config.windows {
@@ -1498,6 +1521,20 @@ impl InnerConfig {
         }
 
         Ok(config)
+    }
+
+    fn rebuild_binding_index(&mut self) {
+        self.bindings_by_code.clear();
+        self.has_unmodified_binding = false;
+        for binding in self.bindings.values().flat_map(OneOrMore::all) {
+            if binding.modifiers.is_empty() {
+                self.has_unmodified_binding = true;
+            }
+            self.bindings_by_code
+                .entry(binding.code)
+                .or_default()
+                .push((binding.modifiers, binding.command.clone()));
+        }
     }
 
     fn needs_virtual_keys(&self) -> bool {

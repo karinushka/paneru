@@ -8,12 +8,12 @@ use crossbeam_channel::Sender;
 use derive_more::{DerefMut, with_trait::Deref};
 use mockall::automock;
 use objc2_core_foundation::{CFRetained, CFString, CFType, kCFRunLoopCommonModes};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::pin::Pin;
 use std::ptr::null_mut;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::LazyLock;
 use std::thread;
-use stdext::sync::rw_lock::RwLockExt;
 
 use stdext::function_name;
 use tracing::{debug, error};
@@ -425,7 +425,7 @@ impl ApplicationApi for ApplicationOS {
 /// An enum representing the type of observer being used.
 /// `Application` refers to an observer for application-level events.
 /// `Window(WinID)` refers to an observer for a specific window, identified by its `WinID`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ObserverType {
     Application,
     Window(WinID),
@@ -603,7 +603,7 @@ struct AxObserverHandler {
     observer: CFRetained<AXUIWrapper>,
     events: EventSender,
     resolver: Sender<PendingNotification>,
-    contexts: Arc<RwLock<Vec<Pin<Box<ObserverContext>>>>>,
+    contexts: HashMap<ObserverType, Pin<Box<ObserverContext>>>,
 }
 
 impl Drop for AxObserverHandler {
@@ -665,7 +665,7 @@ impl AxObserverHandler {
             observer,
             events,
             resolver,
-            contexts: Arc::new(RwLock::new(Vec::new())),
+            contexts: HashMap::new(),
         })
     }
 
@@ -781,39 +781,26 @@ impl AxObserverHandler {
     }
 
     fn get_context(&self, which: ObserverType) -> Option<NonNull<ObserverContext>> {
-        let contexts = self.contexts.force_read();
-        contexts
-            .iter()
-            .find(|context| context.which == which)
+        self.contexts
+            .get(&which)
             .map(|context| NonNull::from_ref(context.as_ref().get_ref()))
     }
 
-    fn get_or_insert_context(
-        &self,
-        // contexts: &mut Vec<Pin<Box<ObserverContext>>>,
-        which: ObserverType,
-    ) -> NonNull<ObserverContext> {
-        if let Some(context) = self.get_context(which) {
-            return context;
-        }
-        self.contexts.force_write().push(Box::pin(ObserverContext {
-            events: self.events.clone(),
-            resolver: self.resolver.clone(),
-            which,
-        }));
-        self.get_context(which)
-            .expect("inserted observer context must be present")
+    fn get_or_insert_context(&mut self, which: ObserverType) -> NonNull<ObserverContext> {
+        let context = self.contexts.entry(which).or_insert_with(|| {
+            Box::pin(ObserverContext {
+                events: self.events.clone(),
+                resolver: self.resolver.clone(),
+                which,
+            })
+        });
+        NonNull::from_ref(context.as_ref().get_ref())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        mem::ManuallyDrop,
-        ptr::NonNull,
-        sync::{Arc, RwLock},
-    };
-    use stdext::sync::rw_lock::RwLockExt as _;
+    use std::{collections::HashMap, mem::ManuallyDrop, ptr::NonNull};
 
     use super::ObserverType;
     use crate::{events::EventSender, manager::app::AxObserverHandler, util::AXUIWrapper};
@@ -824,18 +811,18 @@ mod tests {
         let observer = AXUIWrapper::from_retained(fake_ptr).unwrap();
         let (events, _receiver) = EventSender::new();
         let (resolver, _rx) = crossbeam_channel::unbounded();
-        let handler = ManuallyDrop::new(AxObserverHandler {
+        let mut handler = ManuallyDrop::new(AxObserverHandler {
             observer,
             events,
             resolver,
-            contexts: Arc::new(RwLock::new(Vec::new())),
+            contexts: HashMap::new(),
         });
 
         let first = handler.get_or_insert_context(ObserverType::Window(42));
         let reused = handler.get_or_insert_context(ObserverType::Window(42));
 
         assert_eq!(reused, first);
-        assert_eq!(handler.contexts.as_ref().force_read().len(), 1);
+        assert_eq!(handler.contexts.len(), 1);
     }
 }
 

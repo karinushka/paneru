@@ -1,8 +1,9 @@
 use bevy::app::{App, Plugin, Update};
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::{Has, Or, With, Without};
+use bevy::ecs::query::{Changed, Has, Or, With, Without};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::system::{Commands, Local, Query, Res, ResMut, Single};
 use bevy::math::IRect;
@@ -332,7 +333,9 @@ fn mouse_down_trigger(
 ) {
     let now = time.elapsed();
     for InputEvent(event) in messages.read() {
-        drag.track(event, now);
+        if drag.is_tracking() || (matches!(event, Event::CancelDrag) && drag.has_hand()) {
+            drag.track(event, now);
+        }
         let Event::MouseDown { point, button, .. } = event else {
             continue;
         };
@@ -530,6 +533,7 @@ fn mouse_resize_trigger(
 #[derive(Default)]
 pub(super) struct WarpVelocityState {
     last: Option<(Origin, Instant)>,
+    cached_desk: Option<(i16, bool, Option<WarpDesk>)>,
 }
 
 fn rect_contains(rect: IRect, point: Origin) -> bool {
@@ -760,6 +764,8 @@ pub(super) fn has_horizontal_warp_neighbor<'a>(
 fn horizontal_warp_mouse_trigger(
     mut messages: MessageReader<InputEvent>,
     displays: Query<&Display>,
+    changed_displays: Query<(), Changed<Display>>,
+    mut removed_displays: RemovedComponents<Display>,
     window_manager: Res<WindowManager>,
     config: Res<Config>,
     mut state: Local<WarpVelocityState>,
@@ -776,14 +782,30 @@ fn horizontal_warp_mouse_trigger(
     /// Stale velocity samples (e.g. from a prior gesture) shouldn't carry.
     const VELOCITY_FRESHNESS: Duration = Duration::from_millis(80);
 
+    let displays_changed = !changed_displays.is_empty() || removed_displays.read().count() > 0;
+    if displays_changed {
+        state.cached_desk = None;
+    }
+
     let Some(warp_direction) = config.horizontal_mouse_warp() else {
         return;
     };
     if displays.count() < 2 {
         return;
     }
+    let lowest_below = config.horizontal_mouse_warp_lowest_below();
+    let cache_valid = state
+        .cached_desk
+        .as_ref()
+        .is_some_and(|&(dir, lb, _)| dir == warp_direction && lb == lowest_below);
+    if !cache_valid {
+        state.cached_desk = Some((
+            warp_direction,
+            lowest_below,
+            WarpDesk::from_displays(&displays, &config, warp_direction),
+        ));
+    }
 
-    let mut desk: Option<Option<WarpDesk>> = None;
     for InputEvent(event) in messages.read() {
         let (Event::MouseMoved { point, .. } | Event::MouseDragged { point, .. }) = event else {
             continue;
@@ -808,9 +830,10 @@ fn horizontal_warp_mouse_trigger(
         let previous = recent_previous.map(|(previous, _)| previous);
         state.last = Some((point, now));
 
-        let desk = desk
-            .get_or_insert_with(|| WarpDesk::from_displays(&displays, &config, warp_direction))
-            .as_ref();
+        let desk = state
+            .cached_desk
+            .as_ref()
+            .and_then(|(_, _, desk)| desk.as_ref());
 
         if let Some(landing) =
             desk.and_then(|desk| desk.landing(previous, point, EDGE_THRESHOLD, LANDING_INSET))

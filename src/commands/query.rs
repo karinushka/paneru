@@ -133,9 +133,19 @@ struct StateBroadcastIntent {
 }
 
 impl StateBroadcastIntent {
+    #[cfg(test)]
     fn from_events<'a>(
         events: impl IntoIterator<Item = &'a Event>,
         signals: StateBroadcastSignals,
+    ) -> Self {
+        Self::from_events_with(events, signals, |_| false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn from_events_with<'a>(
+        events: impl IntoIterator<Item = &'a Event>,
+        signals: StateBroadcastSignals,
+        is_floating: impl Fn(WinID) -> bool,
     ) -> Self {
         let mut intent = Self {
             virtual_workspace_changed: signals.virtual_workspace_changed,
@@ -208,7 +218,13 @@ impl StateBroadcastIntent {
                 Event::WindowFocused { .. } => intent.window_focused = true,
                 // Geometry alone decides what's on screen, so plain moves and
                 // resizes can change the visible set on their own.
-                Event::WindowMoved { .. } | Event::WindowResized { .. } => {
+                Event::WindowMoved { window_id } => {
+                    intent.on_screen_changed = true;
+                    if !intent.windows_changed && is_floating(*window_id) {
+                        intent.windows_changed = true;
+                    }
+                }
+                Event::WindowResized { .. } => {
                     intent.on_screen_changed = true;
                 }
                 Event::WindowTitleChanged { window_id } => {
@@ -437,18 +453,18 @@ fn collect_state_broadcast_events<'a>(
     signals: StateBroadcastSignals,
 ) -> Vec<StateEvent> {
     let intent = StateBroadcastIntent::from_events(events, signals);
-    collect_state_broadcast_events_for_intent(&intent, Some(state), cache, title_for_window)
+    collect_state_broadcast_events_for_intent(&intent, Some(state.clone()), cache, title_for_window)
 }
 
 fn collect_state_broadcast_events_for_intent(
     intent: &StateBroadcastIntent,
-    state: Option<&PaneruQueryState>,
+    state: Option<PaneruQueryState>,
     cache: &mut StateBroadcastCache,
     title_for_window: impl Fn(WinID) -> Option<String>,
 ) -> Vec<StateEvent> {
     let mut display_changes = intent.display_changes.clone();
     if intent.active_display_changed
-        && let Some(state) = state
+        && let Some(state) = state.as_ref()
         && !display_changes.contains(&state.active.display_id)
     {
         display_changes.push(state.active.display_id);
@@ -492,12 +508,17 @@ fn collect_state_broadcast_events_for_intent(
         }
     }
 
+    // Compute `on_screen` before moving `state.virtual_workspaces` into the cache.
+    let on_screen = intent
+        .on_screen_changed
+        .then(|| state.on_screen().into_iter().cloned().collect::<Vec<_>>());
+
     if intent.desktops_changed && cache.desktops.as_ref() != Some(&state.desktops) {
+        cache.desktops = Some(state.desktops.clone());
         outgoing.push(StateEvent::DesktopsChanged {
-            desktops: state.desktops.clone(),
+            desktops: state.desktops,
             active: state.active.clone(),
         });
-        cache.desktops = Some(state.desktops.clone());
     }
 
     if intent.windows_changed
@@ -507,18 +528,17 @@ fn collect_state_broadcast_events_for_intent(
             virtual_workspace_number: state.active.virtual_workspace_number,
             active: state.active.clone(),
         });
-        cache.virtual_workspaces = Some(state.virtual_workspaces.clone());
+        cache.virtual_workspaces = Some(state.virtual_workspaces);
     }
 
-    if intent.on_screen_changed {
-        let on_screen = state.on_screen().into_iter().cloned().collect::<Vec<_>>();
-        if cache.on_screen.as_ref() != Some(&on_screen) {
-            outgoing.push(StateEvent::OnScreenChanged {
-                windows: on_screen.clone(),
-                active: state.active.clone(),
-            });
-            cache.on_screen = Some(on_screen);
-        }
+    if let Some(on_screen) = on_screen
+        && cache.on_screen.as_ref() != Some(&on_screen)
+    {
+        cache.on_screen = Some(on_screen.clone());
+        outgoing.push(StateEvent::OnScreenChanged {
+            windows: on_screen,
+            active: state.active.clone(),
+        });
     }
 
     if intent.window_focused {
@@ -564,10 +584,11 @@ fn state_event_broadcast_handler(
     drag: Res<WindowDrag>,
     state: QueryStateParams,
 ) {
-    let events = messages.read().collect::<Vec<_>>();
-    let layout_ops_processed = layout_ops.read().count() != 0;
+    let layout_ops_processed = !layout_ops.is_empty();
+    layout_ops.clear();
 
     if subscribers.streams.is_empty() {
+        messages.clear();
         return;
     }
 
@@ -603,6 +624,7 @@ fn state_event_broadcast_handler(
         }
         if subscribers.streams.is_empty() {
             cache.dragging = None;
+            messages.clear();
             return;
         }
     }
@@ -611,20 +633,17 @@ fn state_event_broadcast_handler(
     let signals = StateBroadcastSignals {
         virtual_workspace_changed: !active_workspace_changes.is_empty() || census_changed,
         desktops_changed: census_changed,
-        windows_changed: layout_ops_processed
-            || events.iter().any(|event| {
-                let Event::WindowMoved { window_id } = event else {
-                    return false;
-                };
-                state
-                    .windows()
-                    .find(*window_id)
-                    .and_then(|(_, entity)| state.windows().get_managed(entity))
-                    .is_some_and(|(_, _, unmanaged)| matches!(unmanaged, Some(Unmanaged::Floating)))
-            }),
+        windows_changed: layout_ops_processed,
         window_focused: !focused_changes.is_empty(),
     };
-    let mut intent = StateBroadcastIntent::from_events(events, signals);
+    let mut intent =
+        StateBroadcastIntent::from_events_with(messages.read(), signals, |window_id| {
+            state
+                .windows()
+                .find(window_id)
+                .and_then(|(_, entity)| state.windows().get_managed(entity))
+                .is_some_and(|(_, _, unmanaged)| matches!(unmanaged, Some(Unmanaged::Floating)))
+        });
     let in_motion = motion.is_moving();
     let flushed_pending = !in_motion && cache.pending_on_screen;
     if defer_geometry_intent(&mut intent, in_motion, &mut cache.pending_on_screen) {
@@ -646,17 +665,13 @@ fn state_event_broadcast_handler(
     } else {
         None
     };
-    let outgoing = collect_state_broadcast_events_for_intent(
-        &intent,
-        document.as_ref(),
-        &mut cache,
-        |window_id| {
+    let outgoing =
+        collect_state_broadcast_events_for_intent(&intent, document, &mut cache, |window_id| {
             state
                 .windows()
                 .find(window_id)
                 .and_then(|(window, _)| window.title().ok())
-        },
-    );
+        });
 
     if outgoing.is_empty() {
         return;

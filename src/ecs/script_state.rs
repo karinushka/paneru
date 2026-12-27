@@ -154,9 +154,15 @@ impl ScriptStateStore {
     }
 
     fn write_file(&self, path: &Path) -> Result<(), std::io::Error> {
-        let saved = SavedScriptState {
+        #[derive(Serialize)]
+        struct SavedScriptStateRef<'a> {
+            version: u32,
+            state: &'a ScriptState,
+        }
+
+        let saved = SavedScriptStateRef {
             version: SUPPORTED_SCRIPT_STATE_VERSION,
-            state: self.state.clone(),
+            state: &self.state,
         };
         let json = serde_json::to_string_pretty(&saved).map_err(std::io::Error::other)?;
         if let Some(parent) = path.parent() {

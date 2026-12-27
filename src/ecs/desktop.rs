@@ -11,8 +11,7 @@ use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Added, Has, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
-use bevy::ecs::schedule::SystemCondition as _;
-use bevy::ecs::schedule::common_conditions::{not, on_message, resource_changed, resource_exists};
+use bevy::ecs::schedule::common_conditions::{not, resource_changed, resource_exists};
 use bevy::ecs::system::{
     Commands, Local, NonSend, NonSendMut, Populated, Query, Res, ResMut, SystemParam,
 };
@@ -327,7 +326,38 @@ pub struct DesktopEventsPlugin;
 
 impl Plugin for DesktopEventsPlugin {
     fn build(&self, app: &mut App) {
-        let has_added_displays = |added: Query<(), Added<Display>>| !added.is_empty();
+        let needs_census_sync = |mut events: MessageReader<Event>,
+                                 added: Query<(), Added<Display>>,
+                                 displays: Query<(), With<Display>>,
+                                 census: Res<DesktopCensus>,
+                                 bridge: Option<NonSend<DesktopBridge>>,
+                                 mut retry_budget: Local<u8>| {
+            let has_event = crate::ecs::drain_any_message(&mut events, is_census_event);
+            let has_added = !added.is_empty();
+            if has_event || has_added {
+                *retry_budget = MAX_INITIAL_CENSUS_ATTEMPTS;
+                return bridge.is_some();
+            }
+            if bridge.is_some()
+                && !displays.is_empty()
+                && census.0.displays.is_empty()
+                && *retry_budget > 0
+            {
+                *retry_budget -= 1;
+                return true;
+            }
+            false
+        };
+        let has_desktop_command = |mut events: MessageReader<Event>| {
+            crate::ecs::drain_any_message(&mut events, |event| {
+                matches!(
+                    event,
+                    Event::Command {
+                        command: crate::commands::Command::Desktop(_),
+                    }
+                )
+            })
+        };
         let has_pending_ops =
             |pending: Option<Res<PendingDesktopOps>>| pending.is_some_and(|p| !p.is_empty());
         let desktop_mutations_available =
@@ -339,10 +369,10 @@ impl Plugin for DesktopEventsPlugin {
             .add_systems(
                 PreUpdate,
                 (
-                    sync_desktop_census.run_if(has_added_displays.or_eager(on_message::<Event>)),
+                    sync_desktop_census.run_if(needs_census_sync),
                     ops::desktop_command_handler
                         .after(sync_desktop_census)
-                        .run_if(on_message::<Event>),
+                        .run_if(has_desktop_command),
                 )
                     .in_set(PreUpdateSet::Dispatch),
             )
@@ -367,6 +397,7 @@ impl Plugin for DesktopEventsPlugin {
                     .after(super::systems::detect_tabbed_windows)
                     .before(super::triggers::apply_window_positions)
                     .run_if(not(resource_exists::<Initializing>))
+                    .run_if(|config: Res<Config>| config.has_desktop_window_rules())
                     .run_if(desktop_mutations_available),
             )
             .add_systems(

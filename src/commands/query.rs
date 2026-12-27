@@ -300,23 +300,70 @@ fn defer_geometry_intent(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
+fn state_broadcast_needed(
+    subscribers: Option<Res<StateSubscribers>>,
+    cache: Res<StateBroadcastCache>,
+    drag: Res<WindowDrag>,
+    mut events: MessageReader<Event>,
+    mut layout_ops: MessageReader<LayoutOpsProcessed>,
+    focused_changes: Query<(), Added<FocusedMarker>>,
+    active_workspace_changes: Query<(), Added<ActiveWorkspaceMarker>>,
+    census: Option<Res<crate::ecs::desktop::DesktopCensus>>,
+    motion: LayoutMotion,
+) -> bool {
+    use bevy::ecs::change_detection::DetectChanges as _;
+    let has_events = !events.is_empty();
+    events.clear();
+    let has_layout_ops = !layout_ops.is_empty();
+    layout_ops.clear();
+    let Some(subscribers) = subscribers else {
+        return false;
+    };
+    if subscribers.streams.is_empty() {
+        return false;
+    }
+    subscribers.is_changed()
+        || drag.landing() != cache.dragging
+        || has_events
+        || has_layout_ops
+        || !focused_changes.is_empty()
+        || !active_workspace_changes.is_empty()
+        || census.is_some_and(|census| census.is_changed())
+        || (cache.pending_on_screen && !motion.is_moving())
+}
+
 pub(super) fn register_query_commands(app: &mut App) {
-    let active_subscribers = |subscribers: Option<Res<StateSubscribers>>| {
-        subscribers.is_some_and(|subscribers| !subscribers.streams.is_empty())
+    let has_subscribe = |mut events: MessageReader<Event>| {
+        crate::ecs::drain_any_message(&mut events, |event| {
+            matches!(event, Event::StateSubscribe { .. })
+        })
+    };
+    let has_query = |mut events: MessageReader<Event>| {
+        crate::ecs::drain_any_message(&mut events, |event| {
+            matches!(
+                event,
+                Event::StateQuery { .. } | Event::WindowSetQuery { .. }
+            )
+        })
     };
 
     app.init_resource::<StateSubscribers>();
     app.init_resource::<StateBroadcastCache>();
     app.add_systems(
         PreUpdate,
-        (state_subscribe_handler, state_query_handler).in_set(crate::ecs::PreUpdateSet::Dispatch),
+        (
+            state_subscribe_handler.run_if(has_subscribe),
+            state_query_handler.run_if(has_query),
+        )
+            .in_set(crate::ecs::PreUpdateSet::Dispatch),
     );
     app.add_systems(
         PostUpdate,
         state_event_broadcast_handler
             .in_set(crate::ecs::PostUpdateSet::Bookkeeping)
             .after(crate::ecs::workspace::workspace_destroyed_handler)
-            .run_if(active_subscribers),
+            .run_if(state_broadcast_needed),
     );
 }
 

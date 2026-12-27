@@ -115,13 +115,52 @@ fn strip_target_y(strip_entity: Entity, strips: &StripPositions) -> Option<i32> 
         .map(|(position, moving, _)| moving.map_or(position.0.y, |RepositionMarker(to)| to.y))
 }
 
+fn has_command_event(mut events: MessageReader<Event>) -> bool {
+    crate::ecs::drain_any_message(&mut events, |event| matches!(event, Event::Command { .. }))
+}
+
+fn should_move_focus(mut events: MessageReader<Event>, page_state: Res<PageGestureState>) -> bool {
+    let has_command =
+        crate::ecs::drain_any_message(&mut events, |event| matches!(event, Event::Command { .. }));
+    has_command || matches!(page_state.in_flight, Some(PageInFlight::Dispatched))
+}
+
+fn has_menu_bar_command(mut events: MessageReader<Event>) -> bool {
+    crate::ecs::drain_any_message(&mut events, |event| {
+        matches!(
+            event,
+            Event::Command {
+                command: Command::MenuBar(_)
+            }
+        )
+    })
+}
+
+fn has_layout_ops_event(mut events: MessageReader<Event>) -> bool {
+    crate::ecs::drain_any_message(&mut events, |event| {
+        matches!(
+            event,
+            Event::Apply { .. }
+                | Event::Command {
+                    command: Command::Layout(_)
+                }
+        )
+    })
+}
+
+fn has_script_state_event(mut events: MessageReader<Event>) -> bool {
+    crate::ecs::drain_any_message(&mut events, |event| {
+        matches!(event, Event::ScriptState { .. })
+    })
+}
+
 pub fn register_commands(app: &mut bevy::app::App) {
     app.init_resource::<crate::menubar::MenuBarVisibility>()
         .add_systems(
             PreUpdate,
             crate::menubar::menu_bar_command_handler
                 .in_set(crate::ecs::PreUpdateSet::Dispatch)
-                .run_if(on_message::<Event>),
+                .run_if(has_menu_bar_command),
         )
         .add_systems(
             PostUpdate,
@@ -137,7 +176,7 @@ pub fn register_commands(app: &mut bevy::app::App) {
         PreUpdate,
         crate::ecs::layout_ops::apply_layout_ops
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
-            .run_if(on_message::<Event>),
+            .run_if(has_layout_ops_event),
     );
     app.init_resource::<crate::ecs::layout_ops::LayoutWaiters>();
     app.add_systems(
@@ -149,10 +188,10 @@ pub fn register_commands(app: &mut bevy::app::App) {
                 // leaves the system's events to it.
                 |mut events: MessageReader<Event>,
                  pending: Res<crate::ecs::layout_ops::LayoutWaiters>| {
-                    !pending.is_empty()
-                        || events
-                            .read()
-                            .any(|event| matches!(event, Event::AwaitLayout { .. }))
+                    let has_await = crate::ecs::drain_any_message(&mut events, |event| {
+                        matches!(event, Event::AwaitLayout { .. })
+                    });
+                    !pending.is_empty() || has_await
                 },
             ),
     );
@@ -165,7 +204,7 @@ pub fn register_commands(app: &mut bevy::app::App) {
         PreUpdate,
         crate::ecs::script_state::script_state_handler
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
-            .run_if(on_message::<Event>),
+            .run_if(has_script_state_event),
     );
     app.add_systems(
         PreUpdate,
@@ -192,14 +231,14 @@ pub fn register_commands(app: &mut bevy::app::App) {
         )
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
             .after(OverviewInput)
-            .run_if(on_message::<Event>),
+            .run_if(has_command_event),
     );
     app.add_systems(
         PreUpdate,
         command_move_focus
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
             .after(OverviewInput)
-            .run_if(on_message::<Event>.or_eager(on_message::<PageFocusRequest>)),
+            .run_if(should_move_focus),
     );
     // A separate registration because the tuple above is near Bevy's
     // 20-system limit.
@@ -217,7 +256,7 @@ pub fn register_commands(app: &mut bevy::app::App) {
         )
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
             .after(OverviewInput)
-            .run_if(on_message::<Event>),
+            .run_if(has_command_event),
     );
     app.add_systems(
         PreUpdate,

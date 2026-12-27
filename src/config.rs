@@ -455,6 +455,36 @@ impl Config {
             .is_some_and(|windows| windows.values().any(|params| params.desktop.is_some()))
     }
 
+    /// Whether any configured `[windows.<rule>]` sets `manage = true`.
+    #[must_use]
+    pub fn has_forced_manage_rules(&self) -> bool {
+        self.inner().windows.as_ref().is_some_and(|windows| {
+            windows
+                .values()
+                .any(|params| params.manage.is_some_and(|manage| manage))
+        })
+    }
+
+    /// Whether any configured `[windows.<rule>]` specifies `passthrough_keys`.
+    #[must_use]
+    pub fn has_passthrough_rules(&self) -> bool {
+        self.inner().windows.as_ref().is_some_and(|windows| {
+            windows
+                .values()
+                .any(|params| !params.passthrough_keys().is_empty())
+        })
+    }
+
+    /// Whether any configured `[windows.<rule>]` overrides `border_radius`.
+    #[must_use]
+    pub fn has_border_radius_rules(&self) -> bool {
+        self.inner().windows.as_ref().is_some_and(|windows| {
+            windows
+                .values()
+                .any(|params| params.border_radius.is_some())
+        })
+    }
+
     pub fn find_window_properties(
         &self,
         title: &str,

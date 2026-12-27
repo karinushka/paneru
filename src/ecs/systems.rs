@@ -203,13 +203,17 @@ type RecoverableApplications<'w, 's> = Populated<
     ),
 >;
 
-/// Processes and applications still inside their spawn grace period, with the
-/// `FreshMarker` that says whether the spawn actually completed in time.
+/// Processes and applications that finished launching before their spawn grace
+/// period expired and still hold a `Timeout` to remove.
 type TimedOutSpawns<'w, 's> = Populated<
     'w,
     's,
-    (Entity, Has<FreshMarker>, &'static Timeout),
-    Or<(With<BProcess>, With<Application>)>,
+    Entity,
+    (
+        Without<FreshMarker>,
+        With<Timeout>,
+        Or<(With<BProcess>, With<Application>)>,
+    ),
 >;
 
 /// Windows as [`window_moved_update_frame`] sees them: the element to re-read,
@@ -888,8 +892,8 @@ pub(super) fn recover_windowless_applications(
 /// * `cleanup` - A `Populated` query for `(Entity, Has<FreshMarker>, &Timeout)` components, targeting `BProcess` or `Application` entities.
 /// * `commands` - Bevy commands to remove components.
 pub(super) fn fresh_marker_cleanup(cleanup: TimedOutSpawns, mut commands: Commands) {
-    for (entity, fresh, _) in cleanup {
-        if !fresh && let Ok(mut entity_commands) = commands.get_entity(entity) {
+    for entity in cleanup {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
             // Process was ready before the timer finished.
             entity_commands.try_remove::<Timeout>();
         }
@@ -1719,12 +1723,19 @@ pub(super) struct OverlayWindowConfigCache {
     detected_border_radius: Option<f64>,
     fullscreen_window_id: Option<WinID>,
     is_full_screen: bool,
+    /// Cached floating-window Space membership `(window_id, space_id, on_space)`,
+    /// cleared on workspace activation or overlay hide so moving/resizing a
+    /// floating window does not query `SkyLight` on every frame.
+    floating_on_space: Option<(WinID, crate::platform::WorkspaceId, bool)>,
 }
+
+type FocusedExternalResize<'w, 's> =
+    Query<'w, 's, (), (With<FocusedMarker>, Changed<Bounds>, Without<ResizeMarker>)>;
 
 impl OverlayWindowConfigCache {
     /// Returns the focused window's fullscreen state, re-probing AX only when
-    /// focus, window bounds, or active workspace changed rather than on every
-    /// horizontal position step during an animation.
+    /// focus, non-animated window bounds, or active workspace changed rather
+    /// than on every animation step.
     fn resolve_fullscreen(
         &mut self,
         window_id: WinID,
@@ -1738,6 +1749,55 @@ impl OverlayWindowConfigCache {
         }
         self.is_full_screen
     }
+
+    fn resolve_floating_on_space(
+        &mut self,
+        window_id: WinID,
+        space_id: crate::platform::WorkspaceId,
+        workspace_activated: bool,
+        probe: impl FnOnce() -> bool,
+    ) -> bool {
+        if !workspace_activated
+            && let Some((cached_wid, cached_space, on_space)) = self.floating_on_space
+            && cached_wid == window_id
+            && cached_space == space_id
+        {
+            return on_space;
+        }
+        let on_space = probe();
+        self.floating_on_space = Some((window_id, space_id, on_space));
+        on_space
+    }
+
+    fn refresh_border_radius(
+        &mut self,
+        entity: Entity,
+        window: &Window,
+        windows: &Windows,
+        applications: &Query<&Application>,
+        config: &Config,
+    ) -> bool {
+        let focused_window_id = window.id();
+        let focused_border_radius = if config.has_border_radius_rules() {
+            let Some(parent) = windows.parent(entity) else {
+                return false;
+            };
+            let Ok(app) = applications.get(parent) else {
+                return false;
+            };
+            WindowProperties::new(app, window, config).border_radius()
+        } else {
+            None
+        };
+        let detected_border_radius = match config.border_radius() {
+            BorderRadiusOption::Auto => window.border_radius(),
+            BorderRadiusOption::Value(_) => None,
+        };
+        self.window_id = Some(focused_window_id);
+        self.focused_border_radius = focused_border_radius;
+        self.detected_border_radius = detected_border_radius;
+        true
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1747,7 +1807,7 @@ pub(super) fn update_overlays(
         &LayoutStrip,
         bevy::ecs::change_detection::Ref<ActiveWorkspaceMarker>,
     )>,
-    focused_resized: Query<(), (With<FocusedMarker>, Changed<Bounds>)>,
+    focused_resized: FocusedExternalResize,
     windows: Windows,
     applications: Query<&Application>,
     overlay_mgr: Option<NonSendMut<OverlayManager>>,
@@ -1779,6 +1839,7 @@ pub(super) fn update_overlays(
         || mission_control_active.0
         || active_strip.is_fullscreen()
     {
+        window_config_cache.floating_on_space = None;
         overlay_mgr.hide_all();
         return;
     }
@@ -1790,22 +1851,31 @@ pub(super) fn update_overlays(
 
     let Some((window, entity)) = windows.focused() else {
         // The last window was closed — do not leave its border on the empty desktop.
+        window_config_cache.floating_on_space = None;
         overlay_mgr.hide_all();
         return;
     };
     let focused_window_id = window.id();
+    let workspace_activated = active_marker.is_added();
     let is_full_screen = window_config_cache.resolve_fullscreen(
         focused_window_id,
         !focused_resized.is_empty(),
-        active_marker.is_added(),
+        workspace_activated,
         || window.is_full_screen(),
     );
     let show_overlay = !is_full_screen
         && (active_strip.contains(entity)
             // if the window is floating, check whether it's present in the workspace.
-            || window_manager
-                .windows_in_workspace(active_strip.id())
-                .is_ok_and(|ids| ids.contains(&focused_window_id)));
+            || window_config_cache.resolve_floating_on_space(
+                focused_window_id,
+                active_strip.id(),
+                workspace_activated,
+                || {
+                    window_manager
+                        .windows_in_workspace(active_strip.id())
+                        .is_ok_and(|ids| ids.contains(&focused_window_id))
+                },
+            ));
 
     if !show_overlay {
         // No managed window on the active workspace has focus — hide the overlay rather than
@@ -1815,34 +1885,30 @@ pub(super) fn update_overlays(
     }
 
     // Find the focused managed window's absolute CG frame.
-    let focused_abs_cg = {
-        let frame = window.frame();
-        let h_pad = window.horizontal_padding();
-        let v_pad = window.vertical_padding();
-        Some(NSRect::new(
-            NSPoint::new(
-                f64::from(frame.min.x + h_pad),
-                f64::from(frame.min.y + v_pad),
-            ),
-            NSSize::new(
-                f64::from(frame.width() - 2 * h_pad),
-                f64::from(frame.height() - 2 * v_pad),
-            ),
-        ))
-    };
+    let frame = window.frame();
+    let (h_pad, v_pad) = (window.horizontal_padding(), window.vertical_padding());
+    let focused_abs_cg = Some(NSRect::new(
+        NSPoint::new(
+            f64::from(frame.min.x + h_pad),
+            f64::from(frame.min.y + v_pad),
+        ),
+        NSSize::new(
+            f64::from(frame.width() - 2 * h_pad),
+            f64::from(frame.height() - 2 * v_pad),
+        ),
+    ));
 
     let border_params = if border_enabled {
-        if window_config_cache.window_id != Some(focused_window_id) || config.is_changed() {
-            let Some((window, _, parent)) = windows.find_parent(focused_window_id) else {
-                return;
-            };
-            let Ok(app) = applications.get(parent) else {
-                return;
-            };
-            let properties = WindowProperties::new(app, window, &config);
-            window_config_cache.window_id = Some(focused_window_id);
-            window_config_cache.focused_border_radius = properties.border_radius();
-            window_config_cache.detected_border_radius = window.border_radius();
+        if (window_config_cache.window_id != Some(focused_window_id) || config.is_changed())
+            && !window_config_cache.refresh_border_radius(
+                entity,
+                window,
+                &windows,
+                &applications,
+                &config,
+            )
+        {
+            return;
         }
 
         let calculated_radius = match config.border_radius() {

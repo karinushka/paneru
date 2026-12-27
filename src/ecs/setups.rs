@@ -13,7 +13,6 @@ use bevy::ecs::schedule::common_conditions::{not, resource_exists};
 use bevy::ecs::system::{Commands, Populated, Query, Res, ResMut};
 use bevy::prelude::Event as BevyEvent;
 use bevy::time::Time;
-use bevy::time::common_conditions::on_timer;
 use objc2_core_graphics::CGDirectDisplayID;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -38,7 +37,6 @@ use crate::types::windowset::LayoutOp;
 
 const SETUPS_FILE_NAME: &str = "setups.json";
 const CAPTURE_DEBOUNCE: Duration = Duration::from_secs(2);
-const CAPTURE_CHECK: Duration = Duration::from_millis(500);
 
 /// Fires after the final reconciliation pass, not the first.
 #[derive(BevyEvent)]
@@ -116,7 +114,11 @@ impl Plugin for DisplaySetupsPlugin {
                 (
                     note_layout_change,
                     capture_setup
-                        .run_if(on_timer(CAPTURE_CHECK))
+                        .run_if(|setups: Res<DisplaySetups>, time: Res<Time>| {
+                            setups.changed_at.is_some_and(|changed_at| {
+                                time.elapsed().saturating_sub(changed_at) >= CAPTURE_DEBOUNCE
+                            })
+                        })
                         .run_if(not(resource_exists::<Initializing>))
                         .run_if(not(resource_exists::<SessionRestore>))
                         .run_if(|reconcile: Res<DisplayReconcileState>| reconcile.is_idle()),

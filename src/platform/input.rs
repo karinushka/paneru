@@ -52,6 +52,9 @@ static FOCUSED_PASSTHROUGH: LazyLock<ArcSwap<Vec<(u8, Modifiers)>>> =
 /// Replace the passthrough keybinding set that the event tap checks on every
 /// key-down. Called from the ECS thread on focus change and config reload.
 pub fn set_focused_passthrough(keys: Vec<(u8, Modifiers)>) {
+    if **FOCUSED_PASSTHROUGH.load() == keys {
+        return;
+    }
     FOCUSED_PASSTHROUGH.store(Arc::new(keys));
 }
 

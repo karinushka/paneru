@@ -260,6 +260,21 @@ impl LuaWorker {
         let _ = self.to_lua.try_send(ToLua::Reload(path));
     }
 
+    /// Whether the outbox currently holds side effects for the main thread.
+    pub(super) fn has_outbox_items(&self) -> bool {
+        !self.outbox.is_empty()
+    }
+
+    /// Whether any `paneru.query*` or window-set calls are waiting on the world.
+    pub(super) fn has_pending_world_queries(&self) -> bool {
+        !self.world_queries.is_empty()
+    }
+
+    /// Whether any `paneru.state` calls are waiting on the store.
+    pub(super) fn has_pending_store_queries(&self) -> bool {
+        !self.store_queries.is_empty()
+    }
+
     /// The side effects callbacks have produced since the last drain.
     pub(super) fn drain_outbox(&self) -> impl Iterator<Item = FromLua> + '_ {
         std::iter::from_fn(|| self.outbox.try_recv().ok())

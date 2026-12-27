@@ -215,16 +215,40 @@ impl PendingViewportRefresh {
     }
 }
 
+fn is_reconcile_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::SystemWoke { .. }
+            | Event::ScreenUnlocked
+            | Event::DisplayAdded { .. }
+            | Event::DisplayRemoved { .. }
+            | Event::DisplayMoved { .. }
+            | Event::DisplayResized { .. }
+            | Event::DisplayConfigured { .. }
+    )
+}
+
 pub struct DisplayEventsPlugin;
 
 impl Plugin for DisplayEventsPlugin {
     fn build(&self, app: &mut App) {
+        let has_display_changed = |mut events: MessageReader<Event>| {
+            crate::ecs::drain_any_message(&mut events, |event| {
+                matches!(event, Event::DisplayChanged)
+            })
+        };
+        let needs_reconcile = |mut events: MessageReader<Event>,
+                               state: Res<DisplayReconcileState>| {
+            let has_event = crate::ecs::drain_any_message(&mut events, is_reconcile_event);
+            has_event || !state.is_idle()
+        };
+
         app.init_resource::<DisplayReconcileState>()
             .add_systems(
                 PreUpdate,
                 (
-                    display_change_handler,
-                    reconcile_displays,
+                    display_change_handler.run_if(has_display_changed),
+                    reconcile_displays.run_if(needs_reconcile),
                     tick_pending_viewport_refresh
                         .run_if(resource_exists::<PendingViewportRefresh>)
                         .run_if(not(resource_exists::<Initializing>)),
@@ -350,19 +374,9 @@ pub(crate) fn reconcile_displays(
     mut displays: ReconcileDisplays,
     mut ctx: ReconcileContext,
 ) {
-    let needs_reconcile = messages.read().fold(false, |changed, event| {
-        changed
-            | matches!(
-                event,
-                Event::SystemWoke { .. }
-                    | Event::ScreenUnlocked
-                    | Event::DisplayAdded { .. }
-                    | Event::DisplayRemoved { .. }
-                    | Event::DisplayMoved { .. }
-                    | Event::DisplayResized { .. }
-                    | Event::DisplayConfigured { .. }
-            )
-    });
+    let needs_reconcile = messages
+        .read()
+        .fold(false, |changed, event| changed | is_reconcile_event(event));
     if needs_reconcile {
         ctx.state.pending = Some(Timer::new(DISPLAY_SETTLE_DELAY, TimerMode::Once));
         ctx.state.retry_index = 0;
@@ -370,6 +384,11 @@ pub(crate) fn reconcile_displays(
         return;
     }
 
+    // Guard before `pending.as_mut()` so idle ticks never trigger `DerefMut`
+    // and mark `DisplayReconcileState` changed.
+    if ctx.state.is_idle() {
+        return;
+    }
     let Some(timer) = ctx.state.pending.as_mut() else {
         return;
     };

@@ -185,9 +185,15 @@ fn mouse_moved_trigger(
         if let Some((focused, _)) = windows.focused()
             && focused.frame().contains(pointer)
         {
-            let has_overlap = windows
-                .iter()
-                .any(|(w, _)| w.id() != focused.id() && w.frame().contains(pointer));
+            let has_overlap = windows.iter().any(|(w, entity)| {
+                w.id() != focused.id()
+                    && w.frame().contains(pointer)
+                    && !matches!(
+                        windows.get_managed(entity),
+                        Some((_, _, Some(Unmanaged::Minimized | Unmanaged::Hidden)))
+                    )
+                    && !in_hidden_workspace(entity, &hidden_workspaces)
+            });
             if !has_overlap {
                 trace!("pointer unambiguously inside focused window.");
                 continue;

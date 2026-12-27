@@ -63,15 +63,47 @@ pub struct LuaPlugin {}
 
 impl Plugin for LuaPlugin {
     fn build(&self, app: &mut App) {
+        use bevy::ecs::schedule::common_conditions::{on_message, resource_exists};
+
+        let has_world_queries =
+            |worker: Option<Res<LuaWorker>>| worker.is_some_and(|w| w.has_pending_world_queries());
+        let has_store_queries =
+            |worker: Option<Res<LuaWorker>>| worker.is_some_and(|w| w.has_pending_store_queries());
+        let has_outbox =
+            |worker: Option<Res<LuaWorker>>| worker.is_some_and(|w| w.has_outbox_items());
+        let has_lua_command = |mut events: MessageReader<Event>| {
+            crate::ecs::drain_any_message(&mut events, |event| {
+                matches!(
+                    event,
+                    Event::Command {
+                        command: Command::Lua(_)
+                    }
+                )
+            })
+        };
+        let has_config_refresh = |mut events: MessageReader<Event>| {
+            crate::ecs::drain_any_message(&mut events, |event| {
+                matches!(event, Event::ConfigRefresh(_))
+            })
+        };
+
         app.add_systems(
             bevy::app::First,
-            (serve_lua_queries, serve_lua_store)
+            (
+                serve_lua_queries.run_if(has_world_queries),
+                serve_lua_store.run_if(has_store_queries),
+            )
                 .in_set(crate::ecs::FirstSet::Pump)
                 .before(crate::ecs::systems::pump_events),
         );
         app.add_systems(
             PreUpdate,
-            (drain_lua_outbox, command_lua_handler)
+            (
+                drain_lua_outbox.run_if(has_outbox),
+                command_lua_handler
+                    .run_if(resource_exists::<LuaWorker>)
+                    .run_if(has_lua_command),
+            )
                 .chain()
                 .in_set(crate::ecs::PreUpdateSet::Dispatch),
         );
@@ -79,11 +111,24 @@ impl Plugin for LuaPlugin {
         // `Update` dispatch.
         app.add_systems(
             PostUpdate,
-            (serve_lua_queries, serve_lua_store).in_set(crate::ecs::PostUpdateSet::Bookkeeping),
+            (
+                serve_lua_queries.run_if(has_world_queries),
+                serve_lua_store.run_if(has_store_queries),
+            )
+                .in_set(crate::ecs::PostUpdateSet::Bookkeeping),
         );
         app.add_systems(
             Update,
-            (dispatch_lua_events, lua_reload_system).in_set(crate::ecs::UpdateSet::Housekeeping),
+            (
+                dispatch_lua_events
+                    .run_if(resource_exists::<LuaWorker>)
+                    .run_if(on_message::<Event>),
+                lua_reload_system
+                    .run_if(resource_exists::<LuaWorker>)
+                    .run_if(resource_exists::<LuaScriptPath>)
+                    .run_if(has_config_refresh),
+            )
+                .in_set(crate::ecs::UpdateSet::Housekeeping),
         );
     }
 }

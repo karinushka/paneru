@@ -27,8 +27,9 @@ use tracing::{Level, debug, instrument, trace, warn};
 
 use super::skylight::{
     _AXUIElementGetWindow, _SLPSSetFrontProcessWithOptions, AXUIElementCopyAttributeValue,
-    AXUIElementIsAttributeSettable, AXUIElementPerformAction, AXUIElementSetAttributeValue,
-    SLPSPostEventRecordTo, SLSWindowIteratorAdvance,
+    AXUIElementCopyMultipleAttributeValues, AXUIElementIsAttributeSettable,
+    AXUIElementPerformAction, AXUIElementSetAttributeValue, SLPSPostEventRecordTo,
+    SLSWindowIteratorAdvance,
 };
 use crate::config::Config;
 use crate::errors::{Error, Result};
@@ -40,6 +41,12 @@ use crate::util::{AXUIAttributes, AXUIWrapper, MacResult};
 /// The registry lock only looks up per-app locks; AX calls never hold it.
 static ENHANCED_UI_STATES: LazyLock<Mutex<HashMap<Pid, Arc<Mutex<EnhancedUiState>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Number of [`EnhancedUiState`] entries that currently hold a `Some`
+/// `deferred_restore`. Lets the per-tick run condition and pump timeout skip
+/// locking `ENHANCED_UI_STATES` when nothing is waiting.
+static DEFERRED_RESTORE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Dedicated background worker for `kAXRaiseAction` IPCs so raising windows
 /// never blocks the main thread or `CGEventTap` behind a slow target app.
@@ -261,7 +268,7 @@ impl EnhancedUiState {
             return Ok(EnhancedUiAcquired::Held);
         }
         // Still disabled from a recent operation: pick the hold back up.
-        if self.deferred_restore.take().is_some() {
+        if self.take_deferred_restore().is_some() {
             self.active_operations = 1;
             return Ok(EnhancedUiAcquired::Held);
         }
@@ -289,12 +296,26 @@ impl EnhancedUiState {
         Ok(EnhancedUiAcquired::Held)
     }
 
+    fn set_deferred_restore(&mut self, value: (Instant, RestoreFn)) {
+        if self.deferred_restore.replace(value).is_none() {
+            DEFERRED_RESTORE_COUNT.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn take_deferred_restore(&mut self) -> Option<(Instant, RestoreFn)> {
+        let taken = self.deferred_restore.take();
+        if taken.is_some() {
+            DEFERRED_RESTORE_COUNT.fetch_sub(1, Ordering::Release);
+        }
+        taken
+    }
+
     /// Ends one operation. The last one defers `restore` instead of running
     /// it, so the next frame of an animation finds the flag still disabled.
     fn release(&mut self, now: Instant, restore: RestoreFn) {
         self.active_operations -= 1;
         if self.active_operations == 0 {
-            self.deferred_restore = Some((now + ENHANCED_UI_RESTORE_DELAY, restore));
+            self.set_deferred_restore((now + ENHANCED_UI_RESTORE_DELAY, restore));
         }
     }
 
@@ -307,7 +328,7 @@ impl EnhancedUiState {
         if !due {
             return Ok(());
         }
-        let Some((_, restore)) = self.deferred_restore.take() else {
+        let Some((_, restore)) = self.take_deferred_restore() else {
             return Ok(());
         };
         let result = restore();
@@ -315,6 +336,12 @@ impl EnhancedUiState {
             self.restore_pending = false;
         }
         result
+    }
+}
+
+impl Drop for EnhancedUiState {
+    fn drop(&mut self) {
+        let _ = self.take_deferred_restore();
     }
 }
 
@@ -394,6 +421,9 @@ pub(crate) fn forget_enhanced_ui_state(pid: Pid) {
 
 /// Whether any app's deferred `AXEnhancedUserInterface` restoration is due.
 pub(crate) fn enhanced_ui_restore_pending() -> bool {
+    if DEFERRED_RESTORE_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let now = Instant::now();
     ENHANCED_UI_STATES
         .lock()
@@ -413,6 +443,9 @@ pub(crate) fn enhanced_ui_restore_pending() -> bool {
 /// Milliseconds until the earliest deferred `AXEnhancedUserInterface`
 /// restoration is due, if any app is waiting for one.
 pub(crate) fn next_enhanced_ui_restore_timeout_ms() -> Option<u32> {
+    if DEFERRED_RESTORE_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let now = Instant::now();
     ENHANCED_UI_STATES
         .lock()
@@ -974,14 +1007,17 @@ pub struct WindowOS {
     /// way this can go stale.
     title: RwLock<Option<String>>,
 
-    /// Role and subrole, cached after the first successful read: both are
-    /// cross-process calls and neither changes over a window's life. Failed
-    /// reads are not cached, so a transiently busy app is asked again.
+    /// Role, subrole, and identifier, cached after the first permanent answer:
+    /// all are cross-process calls and none change over a window's life.
+    /// Transient failures are not cached, so a busy app is asked again.
     /// Dropped with the `Window` component when the entity despawns.
     role: OnceLock<String>,
     /// Never caches `AXUnknown`: some apps report it briefly while a window
     /// is still being created.
     subrole: OnceLock<String>,
+    /// `Some(id)` when the window reports `AXIdentifier`, `None` when the app
+    /// permanently reports unsupported/no-value; transient errors stay uncached.
+    identifier: OnceLock<Option<String>>,
     /// Cached result of `AXUIElementIsAttributeSettable(kAXSizeAttribute)`.
     /// Failed reads and temporary native-fullscreen states are not cached.
     resizable: OnceLock<bool>,
@@ -998,7 +1034,7 @@ impl WindowOS {
     /// # Returns
     ///
     /// `Ok(Window)` if the window is created successfully, otherwise `Err(Error)`.
-    #[instrument(level = Level::TRACE, ret)]
+    #[instrument(level = Level::TRACE, skip_all)]
     pub fn new(element: &CFRetained<AXUIWrapper>) -> Result<Self> {
         Self::new_with_config(element, &Config::default(), None)
     }
@@ -1014,7 +1050,7 @@ impl WindowOS {
     /// # Returns
     ///
     /// `Ok(Window)` if the window is created successfully, otherwise `Err(Error)`.
-    #[instrument(level = Level::TRACE, ret)]
+    #[instrument(level = Level::TRACE, skip_all)]
     pub fn new_with_config(
         element: &CFRetained<AXUIWrapper>,
         config: &Config,
@@ -1033,82 +1069,69 @@ impl WindowOS {
             title: RwLock::new(None),
             role: OnceLock::new(),
             subrole: OnceLock::new(),
+            identifier: OnceLock::new(),
             resizable: OnceLock::new(),
         };
 
-        let forced = window.is_forced_manage(config, bundle_id);
+        let subrole = window.subrole().ok();
+        let is_unknown = subrole.as_deref() == Some(kAXUnknownSubrole);
+        let role = if is_unknown || subrole.as_deref() == Some(kAXStandardWindowSubrole) {
+            None
+        } else {
+            window.role().ok()
+        };
+        let is_real = subrole.as_deref() == Some(kAXStandardWindowSubrole)
+            || (role.as_deref() == Some(kAXWindowRole)
+                && subrole.as_deref() == Some(kAXFloatingWindowSubrole));
 
-        if window.is_unknown() && !forced {
-            return Err(Error::invalid_window(&format!(
-                "Ignoring AXUnknown window, id: {}, role {}, subrole {}",
-                window.id(),
-                window.role().unwrap_or_default(),
-                window.subrole().unwrap_or_default(),
-            )));
+        if is_unknown || !is_real {
+            let role_for_check = role.or_else(|| window.role().ok());
+            let forced = config.has_forced_manage_rules()
+                && window.is_forced_manage(
+                    config,
+                    bundle_id,
+                    role_for_check.as_deref(),
+                    subrole.as_deref(),
+                );
+            if !forced {
+                let kind = if is_unknown { "AXUnknown" } else { "non-real" };
+                return Err(Error::invalid_window(&format!(
+                    "Ignoring {kind} window, id: {}, role {}, subrole {}",
+                    window.id(),
+                    role_for_check.as_deref().unwrap_or_default(),
+                    subrole.as_deref().unwrap_or_default(),
+                )));
+            }
         }
 
-        if !window.is_real() && !forced {
-            return Err(Error::invalid_window(&format!(
-                "Ignoring non-real window, id: {}, role {}, subrole {}",
+        if tracing::enabled!(Level::TRACE) {
+            trace!(
+                "created {} title: {} role: {} subrole: {}",
                 window.id(),
+                window.title().unwrap_or_default(),
                 window.role().unwrap_or_default(),
-                window.subrole().unwrap_or_default(),
-            )));
+                subrole.as_deref().unwrap_or_default(),
+            );
         }
-
-        trace!(
-            "created {} title: {} role: {} subrole: {}",
-            window.id(),
-            window.title().unwrap_or_default(),
-            window.role().unwrap_or_default(),
-            window.subrole().unwrap_or_default(),
-        );
         Ok(window)
     }
 
     /// Checks whether a configured window rule forces this window to be managed
     /// despite having a non-standard role/subrole.
-    fn is_forced_manage(&self, config: &Config, bundle_id: Option<&str>) -> bool {
+    fn is_forced_manage(
+        &self,
+        config: &Config,
+        bundle_id: Option<&str>,
+        role: Option<&str>,
+        subrole: Option<&str>,
+    ) -> bool {
         let Ok(title) = self.title() else {
             return false;
         };
-        // Same transient-AX-failure caveat as `WindowProperties::new`.
-        let role = self.role().ok();
-        let subrole = self.subrole().ok();
         config
-            .find_window_properties(
-                &title,
-                bundle_id.unwrap_or_default(),
-                role.as_deref(),
-                subrole.as_deref(),
-            )
+            .find_window_properties(&title, bundle_id.unwrap_or_default(), role, subrole)
             .iter()
             .any(|params| params.manage.is_some_and(|manage| manage))
-    }
-
-    /// Checks if the window's subrole is "`AXUnknownSubrole`".
-    ///
-    /// # Returns
-    ///
-    /// `true` if the subrole is unknown, `false` otherwise.
-    fn is_unknown(&self) -> bool {
-        self.subrole()
-            .is_ok_and(|subrole| subrole.eq(kAXUnknownSubrole))
-    }
-
-    /// Checks if the window is a "real" window based on its role and subrole.
-    /// It considers standard and floating window subroles as real.
-    ///
-    /// # Returns
-    ///
-    /// `true` if the window is real, `false` otherwise.
-    fn is_real(&self) -> bool {
-        let role = self.role().ok();
-        let subrole = self.subrole().ok();
-
-        subrole.as_deref() == Some(kAXStandardWindowSubrole)
-            || (role.as_deref() == Some(kAXWindowRole)
-                && subrole.as_deref() == Some(kAXFloatingWindowSubrole))
     }
 
     fn set_ax_position(&mut self, origin: Origin) {
@@ -1244,7 +1267,37 @@ impl WindowApi for WindowOS {
     }
 
     fn identifier(&self) -> Result<String> {
-        self.ax_element.identifier()
+        if let Some(cached) = self.identifier.get() {
+            return cached.clone().ok_or_else(|| {
+                Error::NotFound(format!(
+                    "{}: window {} has no AXIdentifier",
+                    function_name!(),
+                    self.id
+                ))
+            });
+        }
+        let name = CFString::from_static_str("AXIdentifier");
+        let mut attribute: *mut CFType = null_mut();
+        let ax_error = unsafe {
+            AXUIElementCopyAttributeValue(self.ax_element.as_ptr(), &name, &mut attribute)
+        };
+        if ax_error == kAXErrorSuccess
+            && let Some(ptr) = NonNull::new(attribute)
+        {
+            let value = unsafe { CFRetained::<CFType>::from_raw(ptr) };
+            if let Ok(cf_str) = value.downcast::<CFString>() {
+                let id = cf_str.to_string();
+                let _ = self.identifier.set(Some(id.clone()));
+                return Ok(id);
+            }
+        }
+        if ax_error == kAXErrorAttributeUnsupported || ax_error == kAXErrorNoValue {
+            let _ = self.identifier.set(None);
+        }
+        Err(Error::Generic(format!(
+            "{}: MacOS Error Code: {ax_error}",
+            function_name!()
+        )))
     }
 
     /// Retrieves the role of the window (e.g., "`AXWindow`").
@@ -1297,7 +1350,7 @@ impl WindowApi for WindowOS {
         alive_after_role_read(ax_error)
     }
 
-    #[instrument(level = Level::DEBUG, ret)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(id = self.id), ret)]
     fn is_minimized(&self) -> bool {
         self.ax_element.minimized().is_ok_and(|minimized| minimized)
     }
@@ -1325,7 +1378,7 @@ impl WindowApi for WindowOS {
         )
     }
 
-    #[instrument(level = Level::TRACE)]
+    #[instrument(level = Level::TRACE, skip(self), fields(id = self.id))]
     fn reposition(&mut self, origin: Origin) {
         if self.is_at(origin) {
             trace!("already in position.");
@@ -1358,7 +1411,7 @@ impl WindowApi for WindowOS {
         }))
     }
 
-    #[instrument(level = Level::TRACE)]
+    #[instrument(level = Level::TRACE, skip(self), fields(id = self.id))]
     fn resize(&mut self, size: Size) {
         if self.frame.size() == size {
             trace!("already correct size.");
@@ -1431,41 +1484,8 @@ impl WindowApi for WindowOS {
     /// `Ok(IRect)` with the updated padded frame if successful, otherwise `Err(Error)`.
     fn update_frame(&mut self) -> Result<IRect> {
         let window_ref = self.ax_element.as_ptr();
-
-        let position = unsafe {
-            let mut position_ref: *mut CFType = null_mut();
-            AXUIElementCopyAttributeValue(
-                window_ref,
-                CFString::from_static_str(kAXPositionAttribute).as_ref(),
-                &mut position_ref,
-            )
-            .to_result(function_name!())?;
-            AXUIWrapper::from_retained(position_ref)?
-        };
-        let size = unsafe {
-            let mut size_ref: *mut CFType = null_mut();
-            AXUIElementCopyAttributeValue(
-                window_ref,
-                CFString::from_static_str(kAXSizeAttribute).as_ref(),
-                &mut size_ref,
-            )
-            .to_result(function_name!())?;
-            AXUIWrapper::from_retained(size_ref)?
-        };
-
-        let mut frame = CGRect::default();
-        unsafe {
-            AXValueGetValue(
-                position.as_ptr(),
-                kAXValueTypeCGPoint,
-                NonNull::from(&mut frame.origin).as_ptr().cast(),
-            );
-            AXValueGetValue(
-                size.as_ptr(),
-                kAXValueTypeCGSize,
-                NonNull::from(&mut frame.size).as_ptr().cast(),
-            );
-        }
+        let frame = read_ax_frame_batched(window_ref)
+            .map_or_else(|| read_ax_frame_individually(window_ref), Ok)?;
 
         self.frame = irect_from(frame);
         self.frame.min.x -= self.horizontal_padding;
@@ -1481,7 +1501,7 @@ impl WindowApi for WindowOS {
     /// half of a same-app non-raising focus switch. The ECS schedules the
     /// matching [`Self::focus_without_raise`] after a short gap so the main
     /// thread and `CGEventTap` never sleep waiting on it.
-    #[instrument(level = Level::DEBUG)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(id = self.id))]
     fn deactivate_window(&self, psn: ProcessSerialNumber) {
         let window_id = self.id();
         debug!("{window_id}");
@@ -1490,7 +1510,7 @@ impl WindowApi for WindowOS {
 
     /// Focuses the window without raising it, optionally sending the matching
     /// same-app window-gained-focus event first.
-    #[instrument(level = Level::DEBUG)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(id = self.id))]
     fn focus_without_raise(&self, psn: ProcessSerialNumber, send_activate: bool) {
         let window_id = self.id();
         debug!("{window_id}");
@@ -1506,13 +1526,13 @@ impl WindowApi for WindowOS {
     /// keyboard routing switches immediately; the cross-process `kAXRaiseAction`
     /// IPC is dispatched to [`AX_RAISE_WORKER`] (latest-wins) so slow target
     /// apps cannot stall the main loop or `CGEventTap`.
-    #[instrument(level = Level::DEBUG)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(id = self.id))]
     fn focus_with_raise(&self, psn: ProcessSerialNumber) {
         self.front_and_key(psn);
         AX_RAISE_WORKER.enqueue_focus(self.ax_element.clone());
     }
 
-    #[instrument(level = Level::DEBUG)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(id = self.id))]
     fn raise_without_focus(&self) {
         AX_RAISE_WORKER.enqueue_ordered(self.ax_element.clone());
     }
@@ -1543,23 +1563,25 @@ impl WindowApi for WindowOS {
     // - https://github.com/FelixKratz/JankyBorders/blob/a56a76a8a6ed77325f03655b23fcf525144d120b/src/windows.c#L67
     #[allow(clippy::cast_precision_loss)]
     fn border_radius(&self) -> Option<f64> {
+        type CornerRadiiFn = unsafe extern "C" fn(*const CFType) -> *mut CFArray<CFNumber>;
+        static CORNER_RADII_FN: OnceLock<Option<CornerRadiiFn>> = OnceLock::new();
+
         *self.border_radius.get_or_init(|| {
+            // Dynamically loaded once: only present on macOS 26+. Checking before
+            // `window_iterator_for_id` avoids a SkyLight query on older macOS.
+            let get_corner_radii = (*CORNER_RADII_FN.get_or_init(|| unsafe {
+                let ptr = libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    c"SLSWindowIteratorGetCornerRadii".as_ptr(),
+                );
+                (!ptr.is_null()).then(|| std::mem::transmute::<_, CornerRadiiFn>(ptr))
+            }))?;
+
             let iterator = super::window_iterator_for_id(self.id)?;
             if !unsafe { SLSWindowIteratorAdvance(&raw const *iterator) } {
                 return None;
             }
-
-            let radii_ref = unsafe {
-                // Load the function dynamicaly, because it exists only on macOS 26.x
-                let s = c"SLSWindowIteratorGetCornerRadii";
-                let p = libc::dlsym(libc::RTLD_DEFAULT, s.as_ptr());
-                if p.is_null() {
-                    return None;
-                }
-                let f: unsafe extern "C" fn(*const CFType) -> *mut CFArray<CFNumber> =
-                    std::mem::transmute(p);
-                f(&raw const *iterator)
-            };
+            let radii_ref = unsafe { get_corner_radii(&raw const *iterator) };
             let radii: CFRetained<CFArray<CFNumber>> =
                 unsafe { CFRetained::from_raw(NonNull::new(radii_ref)?) };
             if radii.is_empty() {
@@ -1569,6 +1591,90 @@ impl WindowApi for WindowOS {
             radii.get(0)?.as_i64().map(|v| v as f64)
         })
     }
+}
+
+/// Reads `kAXPositionAttribute` and `kAXSizeAttribute` in a single Mach IPC.
+/// Returns `None` if the app does not support batched reads or returned unexpected values.
+fn read_ax_frame_batched(window_ref: AXUIElementRef) -> Option<CGRect> {
+    const K_AX_COPY_MULTIPLE_STOP_ON_ERROR: u32 = 1;
+    thread_local! {
+        static FRAME_ATTRS: CFRetained<CFArray<CFString>> = CFArray::from_retained_objects(&[
+            CFString::from_static_str(kAXPositionAttribute),
+            CFString::from_static_str(kAXSizeAttribute),
+        ]);
+    }
+    let mut values_ref: *mut CFArray<CFType> = null_mut();
+    let status = FRAME_ATTRS.with(|attrs| unsafe {
+        AXUIElementCopyMultipleAttributeValues(
+            window_ref,
+            attrs,
+            K_AX_COPY_MULTIPLE_STOP_ON_ERROR,
+            &mut values_ref,
+        )
+    });
+    if status != kAXErrorSuccess {
+        return None;
+    }
+    let values = unsafe { CFRetained::from_raw(NonNull::new(values_ref)?) };
+    if values.len() != 2 {
+        return None;
+    }
+    let pos = values.get(0)?;
+    let size = values.get(1)?;
+    let mut frame = CGRect::default();
+    let got_pos = unsafe {
+        AXValueGetValue(
+            (&raw const *pos).cast_mut().cast(),
+            kAXValueTypeCGPoint,
+            NonNull::from(&mut frame.origin).as_ptr().cast(),
+        )
+    };
+    let got_size = unsafe {
+        AXValueGetValue(
+            (&raw const *size).cast_mut().cast(),
+            kAXValueTypeCGSize,
+            NonNull::from(&mut frame.size).as_ptr().cast(),
+        )
+    };
+    (got_pos && got_size).then_some(frame)
+}
+
+fn read_ax_frame_individually(window_ref: AXUIElementRef) -> Result<CGRect> {
+    let position = unsafe {
+        let mut position_ref: *mut CFType = null_mut();
+        AXUIElementCopyAttributeValue(
+            window_ref,
+            CFString::from_static_str(kAXPositionAttribute).as_ref(),
+            &mut position_ref,
+        )
+        .to_result(function_name!())?;
+        AXUIWrapper::from_retained(position_ref)?
+    };
+    let size = unsafe {
+        let mut size_ref: *mut CFType = null_mut();
+        AXUIElementCopyAttributeValue(
+            window_ref,
+            CFString::from_static_str(kAXSizeAttribute).as_ref(),
+            &mut size_ref,
+        )
+        .to_result(function_name!())?;
+        AXUIWrapper::from_retained(size_ref)?
+    };
+
+    let mut frame = CGRect::default();
+    unsafe {
+        AXValueGetValue(
+            position.as_ptr(),
+            kAXValueTypeCGPoint,
+            NonNull::from(&mut frame.origin).as_ptr().cast(),
+        );
+        AXValueGetValue(
+            size.as_ptr(),
+            kAXValueTypeCGSize,
+            NonNull::from(&mut frame.size).as_ptr().cast(),
+        );
+    }
+    Ok(frame)
 }
 
 /// Updates a window's stored padding and shifts its cached logical frame by the

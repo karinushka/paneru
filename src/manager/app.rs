@@ -494,12 +494,12 @@ impl WindowResolver {
             .name("ax-window-resolver".into())
             .spawn(move || {
                 for pending in rx {
-                    match ax_window_id(pending.element.as_ptr()) {
+                    objc2::rc::autoreleasepool(|_| match ax_window_id(pending.element.as_ptr()) {
                         Ok(window_id) => {
                             _ = events.send(pending.kind.into_event(window_id));
                         }
                         Err(err) => debug!("naming window for {:?}: {err}", pending.kind),
-                    }
+                    });
                 }
             })
             .expect("spawning the AX window resolver should succeed");

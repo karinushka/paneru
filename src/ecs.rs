@@ -8,7 +8,7 @@ use bevy::app::{AppExit, First, Last, PostUpdate, PreUpdate, Startup};
 use bevy::ecs::change_detection::DetectChanges;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
-use bevy::ecs::message::{Message, Messages};
+use bevy::ecs::message::{Message, MessageReader, Messages};
 use bevy::ecs::query::{Added, Changed, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::SystemCondition;
@@ -66,6 +66,20 @@ pub mod workspace;
 // same menubar/passthrough side effects as a TOML reload.
 #[cfg(feature = "lua")]
 pub(crate) use triggers::apply_config_side_effects;
+
+/// Drains `reader` in full and returns whether any unread message satisfied `predicate`.
+///
+/// Use this inside `run_if` conditions instead of bare `reader.read().any(...)`:
+/// `.any(...)` stops advancing the reader's cursor at the first match, leaving
+/// trailing messages from the same batch unread until the next tick.
+pub(crate) fn drain_any_message<M: Message>(
+    reader: &mut MessageReader<M>,
+    predicate: impl FnMut(&M) -> bool,
+) -> bool {
+    let matched = reader.read().any(predicate);
+    reader.clear();
+    matched
+}
 
 /// Work that must precede Bevy's clock update in [`First`].
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -377,6 +391,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
         )
             .in_set(UpdateSet::Spawn),
     );
+    app.init_resource::<state::StateSaveDirty>();
     app.add_systems(
         Update,
         (
@@ -386,9 +401,11 @@ pub fn register_systems(app: &mut bevy::app::App) {
                 .run_if(resource_exists::<LowPowerMode>)
                 .run_if(on_timer(LOW_POWER_MODE_CHECK)),
             restore::tick_restore_grace.run_if(resource_exists::<restore::SessionRestore>),
+            state::mark_state_dirty.run_if(not(resource_exists::<Initializing>)),
             state::periodic_state_save
                 .run_if(resource_exists::<state::LayoutStateFile>)
                 .run_if(not(resource_exists::<Initializing>))
+                .run_if(|dirty: Res<state::StateSaveDirty>| dirty.0)
                 .run_if(on_timer(Duration::from_mins(5))),
             state::cleanup_on_exit
                 .run_if(resource_exists::<state::LayoutStateFile>)
@@ -1441,7 +1458,7 @@ impl WindowProperties {
     pub fn passthrough_keys(&self) -> Vec<(u8, Modifiers)> {
         self.params
             .iter()
-            .flat_map(|p| p.passthrough_keys().to_vec())
+            .flat_map(|p| p.passthrough_keys().iter().copied())
             .collect::<Vec<_>>()
     }
 

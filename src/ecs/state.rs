@@ -910,8 +910,40 @@ fn now_timestamp() -> u64 {
         .as_secs()
 }
 
+/// Dirty flag for [`periodic_state_save`] so idle sessions do not extract
+/// layout state and rewrite `state.json` every five minutes.
+#[derive(Resource)]
+pub(super) struct StateSaveDirty(pub(super) bool);
+
+impl Default for StateSaveDirty {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
+type DirtyLayoutState<'w, 's> = bevy::ecs::system::Populated<
+    'w,
+    's,
+    (),
+    bevy::ecs::query::Or<(
+        bevy::ecs::query::Changed<LayoutStrip>,
+        bevy::ecs::query::Changed<Display>,
+        bevy::ecs::query::Added<crate::manager::Window>,
+    )>,
+>;
+
+pub(super) fn mark_state_dirty(
+    _changed: DirtyLayoutState,
+    mut dirty: bevy::ecs::system::ResMut<StateSaveDirty>,
+) {
+    if !dirty.0 {
+        dirty.0 = true;
+    }
+}
+
 pub(super) fn periodic_state_save(
     state_file: Option<Res<LayoutStateFile>>,
+    mut dirty: bevy::ecs::system::ResMut<StateSaveDirty>,
     workspaces: Query<(Option<&ChildOf>, &LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
     windows: Windows,
@@ -925,6 +957,7 @@ pub(super) fn periodic_state_save(
     if let Err(e) = state.save_to_file(path) {
         warn!("Failed to save state: {e}");
     } else {
+        dirty.0 = false;
         debug!("State saved to {}", path.display());
     }
 }

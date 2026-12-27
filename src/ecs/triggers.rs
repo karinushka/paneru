@@ -160,6 +160,10 @@ pub(super) fn refresh_window_padding(
 /// Computes the passthrough keybinding set for the given window/app and
 /// publishes it to the input thread. Called on focus change and config reload.
 fn update_passthrough(window: &Window, app: &Application, config: &Config) {
+    if !config.has_passthrough_rules() {
+        crate::platform::input::set_focused_passthrough(Vec::new());
+        return;
+    }
     let properties = WindowProperties::new(app, window, config);
     crate::platform::input::set_focused_passthrough(properties.passthrough_keys());
 }

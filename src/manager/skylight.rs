@@ -527,6 +527,14 @@ unsafe extern "C" {
         value: &mut *mut CFType,
     ) -> OSStatus;
 
+    /// Fetches multiple accessibility attributes in a single Mach IPC round-trip.
+    pub fn AXUIElementCopyMultipleAttributeValues(
+        element: AXUIElementRef,
+        attributes: &CFArray<CFString>,
+        options: u32,
+        values: &mut *mut CFArray<CFType>,
+    ) -> OSStatus;
+
     /// Sets the value of an accessibility attribute for a UI element.
     ///
     /// # Arguments

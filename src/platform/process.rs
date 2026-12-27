@@ -230,56 +230,10 @@ pub(super) struct ProcessHandler {
 pub type PinnedProcessHandler =
     ScopeGuard<Pin<Box<ProcessHandler>>, Box<dyn FnOnce(Pin<Box<ProcessHandler>>)>>;
 
-/// An enum representing different types of Carbon application-related events.
-/// These correspond to specific event kinds within the `kEventClassApplication` event class.
-#[repr(C)]
-#[allow(dead_code)]
-enum ProcessEventApp {
-    /// Application activated event.
-    Activated = 1,
-    /// Application deactivated event.
-    Deactivated = 2,
-    /// Application quit event.
-    Quit = 3,
-    /// Application launch notification.
-    LaunchNotification = 4,
-    /// Application launched event.
-    Launched = 5,
-    /// Application terminated event.
-    Terminated = 6,
-    /// Frontmost application switched event.
-    FrontSwitched = 7,
-
-    /// Focus menu bar event.
-    FocusMenuBar = 8,
-    /// Focus next document window event.
-    FocusNextDocumentWindow = 9,
-    /// Focus next floating window event.
-    FocusNextFloatingWindow = 10,
-    /// Focus toolbar event.
-    FocusToolbar = 11,
-    /// Focus drawer event.
-    FocusDrawer = 12,
-
-    /// Get Dock tile menu event.
-    GetDockTileMenu = 20,
-    /// Update Dock tile event.
-    UpdateDockTile = 21,
-
-    /// Is event in Instant Mouser event.
-    IsEventInInstantMouser = 104,
-
-    /// Application hidden event.
-    Hidden = 107,
-    /// Application shown event.
-    Shown = 108,
-    /// System UI mode changed event.
-    SystemUIModeChanged = 109,
-    /// Available window bounds changed event.
-    AvailableWindowBoundsChanged = 110,
-    /// Active window changed event.
-    ActiveWindowChanged = 111,
-}
+/// Carbon `kEventClassApplication` event kinds observed by [`ProcessHandler`].
+const K_EVENT_APP_LAUNCHED: u32 = 5;
+const K_EVENT_APP_TERMINATED: u32 = 6;
+const K_EVENT_APP_FRONT_SWITCHED: u32 = 7;
 
 impl ProcessHandler {
     /// Creates a new `ProcessHandler` instance.
@@ -321,7 +275,7 @@ impl ProcessHandler {
             .to_result(function_name!())
             .is_ok()
         {
-            self.process_handler(psn, ProcessEventApp::Launched);
+            self.process_handler(psn, K_EVENT_APP_LAUNCHED);
         }
 
         let target = unsafe { GetApplicationEventTarget() };
@@ -411,8 +365,8 @@ impl ProcessHandler {
                 )
             };
             if res == 0 {
-                let decoded: ProcessEventApp = unsafe { std::mem::transmute(GetEventKind(event)) };
-                this.process_handler(psn, decoded);
+                let event_kind = unsafe { GetEventKind(event) };
+                this.process_handler(psn, event_kind);
             }
         } else {
             error!("Zero passed to Process Handler.");
@@ -425,19 +379,17 @@ impl ProcessHandler {
     /// # Arguments
     ///
     /// * `psn` - The `ProcessSerialNumber` of the process involved in the event.
-    /// * `event` - The `ProcessEventApp` indicating the type of event (e.g., `Launched`, `Terminated`).
-    fn process_handler(&mut self, psn: ProcessSerialNumber, event: ProcessEventApp) {
-        let _ = match event {
-            ProcessEventApp::Launched => self.events.send(Event::ApplicationLaunched {
+    /// * `event_kind` - The Carbon `kEventClassApplication` event kind.
+    fn process_handler(&mut self, psn: ProcessSerialNumber, event_kind: u32) {
+        let _ = match event_kind {
+            K_EVENT_APP_LAUNCHED => self.events.send(Event::ApplicationLaunched {
                 psn,
                 observer: self.observer.clone(),
             }),
-            ProcessEventApp::Terminated => self.events.send(Event::ApplicationTerminated { psn }),
-            ProcessEventApp::FrontSwitched => {
-                self.events.send(Event::ApplicationFrontSwitched { psn })
-            }
-            _ => {
-                error!("Unknown process event: {}", event as u32);
+            K_EVENT_APP_TERMINATED => self.events.send(Event::ApplicationTerminated { psn }),
+            K_EVENT_APP_FRONT_SWITCHED => self.events.send(Event::ApplicationFrontSwitched { psn }),
+            unknown => {
+                error!("Unknown process event: {unknown}");
                 Ok(())
             }
         }

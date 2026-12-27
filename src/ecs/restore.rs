@@ -813,8 +813,10 @@ pub(super) fn restore_window_state(
             .consumed_entities
             .iter()
             .any(|entity| strip.contains(*entity));
-        for entity in &plan.consumed_entities {
-            strip.remove(*entity);
+        if had_consumed_window {
+            for entity in &plan.consumed_entities {
+                strip.remove(*entity);
+            }
         }
 
         // Row 0 is the baseline row every space is created with. Emptying it is

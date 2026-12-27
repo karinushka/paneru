@@ -13,6 +13,17 @@ use tracing::{debug, info, warn};
 
 use crate::events::{Event, EventSender};
 use crate::manager::Process;
+use crate::platform::Pid;
+
+/// Extracts the application PID from an `NSWorkspace` notification's `userInfo`,
+/// returning `None` if either `userInfo` or `NSWorkspaceApplicationKey` is nil.
+fn notification_pid(notification: &NSObject) -> Option<Pid> {
+    let user_info: Option<Retained<NSDictionary>> = unsafe { msg_send![notification, userInfo] };
+    let user_info = user_info?;
+    let app: Option<Retained<NSRunningApplication>> =
+        unsafe { msg_send![&*user_info, objectForKey: NSWorkspaceApplicationKey] };
+    app.map(|app| app.processIdentifier())
+}
 
 /// `Ivars` is a helper struct to hold instance variables for Objective-C classes implemented in Rust.
 /// It primarily stores an `EventSender` for communication with the main event loop.
@@ -63,14 +74,9 @@ define_class!(
         /// * `notification` - The notification object containing application info.
         #[unsafe(method(didHideApplication:))]
         fn application_hidden(&self, notification: &NSObject) {
-            let pid = unsafe {
-                let user_info: &NSDictionary = msg_send![notification, userInfo];
-                let app: &NSRunningApplication =  msg_send![user_info, objectForKey: NSWorkspaceApplicationKey];
-                app.processIdentifier()
-            };
-
-            let msg = Event::ApplicationHidden{ pid };
-            _ = self.ivars().events.send(msg);
+            if let Some(pid) = notification_pid(notification) {
+                _ = self.ivars().events.send(Event::ApplicationHidden { pid });
+            }
         }
 
         /// Called when an application becomes the active application.
@@ -80,14 +86,9 @@ define_class!(
         /// * `notification` - The notification object containing application info.
         #[unsafe(method(didActivateApplication:))]
         fn application_activated(&self, notification: &NSObject) {
-            let pid = unsafe {
-                let user_info: &NSDictionary = msg_send![notification, userInfo];
-                let app: &NSRunningApplication =  msg_send![user_info, objectForKey: NSWorkspaceApplicationKey];
-                app.processIdentifier()
-            };
-
-            let msg = Event::ApplicationActivated{ pid };
-            _ = self.ivars().events.send(msg);
+            if let Some(pid) = notification_pid(notification) {
+                _ = self.ivars().events.send(Event::ApplicationActivated { pid });
+            }
         }
 
         /// Called when an application stops being the active application.
@@ -97,14 +98,9 @@ define_class!(
         /// * `notification` - The notification object containing application info.
         #[unsafe(method(didDeactivateApplication:))]
         fn application_deactivated(&self, notification: &NSObject) {
-            let pid = unsafe {
-                let user_info: &NSDictionary = msg_send![notification, userInfo];
-                let app: &NSRunningApplication =  msg_send![user_info, objectForKey: NSWorkspaceApplicationKey];
-                app.processIdentifier()
-            };
-
-            let msg = Event::ApplicationDeactivated{ pid };
-            _ = self.ivars().events.send(msg);
+            if let Some(pid) = notification_pid(notification) {
+                _ = self.ivars().events.send(Event::ApplicationDeactivated { pid });
+            }
         }
 
         /// Called when an application is unhidden.
@@ -114,13 +110,9 @@ define_class!(
         /// * `notification` - The notification object containing application info.
         #[unsafe(method(didUnhideApplication:))]
         fn application_unhidden(&self, notification: &NSObject) {
-            let pid = unsafe {
-                let user_info: &NSDictionary = msg_send![notification, userInfo];
-                let app: &NSRunningApplication =  msg_send![user_info, objectForKey: NSWorkspaceApplicationKey];
-                app.processIdentifier()
-            };
-            let msg = Event::ApplicationVisible{ pid };
-            _ = self.ivars().events.send(msg);
+            if let Some(pid) = notification_pid(notification) {
+                _ = self.ivars().events.send(Event::ApplicationVisible { pid });
+            }
         }
 
         /// Called when the system wakes from sleep.
@@ -229,7 +221,7 @@ define_class!(
             change: &NSDictionary,
             context: *mut c_void,
         ) {
-            let Some(process) = NonNull::new(context).map(|ptr| unsafe { ptr.cast::<Process>().as_mut() }) else {
+            let Some(process) = NonNull::new(context).map(|ptr| unsafe { ptr.cast::<Process>().as_ref() }) else {
                 warn!("null pointer passed as context", );
                 return;
             };
@@ -245,10 +237,14 @@ define_class!(
                     process.unobserve_finished_launching();
                 }
                 "activationPolicy" => {
-                    if policy.is_some_and(|value| i32::try_from(process.policy.0).is_ok_and(|policy| value == policy)) {
+                    let Some(value) = policy else {
+                        warn!("missing activationPolicy KVO value for {}", process.name);
+                        return;
+                    };
+                    if i32::try_from(process.policy().0).is_ok_and(|current| value == current) {
                         return;
                     }
-                    process.policy = NSApplicationActivationPolicy(policy.unwrap() as isize);
+                    process.set_policy(NSApplicationActivationPolicy(value as isize));
                     process.unobserve_activation_policy();
                 }
                 err => {

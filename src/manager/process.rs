@@ -5,9 +5,11 @@ use objc2_core_foundation::{CFRetained, CFString};
 use objc2_foundation::{
     NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSString,
 };
+use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use tracing::debug;
 
 use crate::ecs::BProcess;
@@ -166,9 +168,9 @@ pub struct Process {
     /// The name of the application.
     pub name: String,
     /// An optional `NSRunningApplication` instance, providing access to Cocoa-level application properties.
-    pub application: Option<Retained<NSRunningApplication>>,
-    /// The current activation policy of the application.
-    pub policy: NSApplicationActivationPolicy,
+    application: OnceLock<Retained<NSRunningApplication>>,
+    /// The current activation policy of the application (`NSApplicationActivationPolicy.0`).
+    policy: AtomicIsize,
 
     /// A retained reference to the `WorkspaceObserver`, used for KVO.
     pub observer: Retained<WorkspaceObserver>,
@@ -177,7 +179,9 @@ pub struct Process {
     /// Atomic boolean to track if "activationPolicy" is being observed.
     observing_activated: AtomicBool,
     /// When `true`, the process is treated as manageable regardless of its activation policy.
-    force_manage: bool,
+    force_manage: AtomicBool,
+    /// Prevents moving `Process` while its address is registered as a KVO context pointer.
+    _pin: PhantomPinned,
 }
 
 impl Drop for Process {
@@ -219,25 +223,39 @@ impl Process {
             .unwrap_or_default();
 
         // [[NSRunningApplication runningApplicationWithProcessIdentifier:process->pid] retain];
-        let apps = lookup_running_application(pid);
+        let application = OnceLock::new();
+        if let Some(app) = lookup_running_application(pid) {
+            _ = application.set(app);
+        }
 
         Box::pin(Process {
             psn: *psn,
             name,
             pid,
-            application: apps,
-            policy: NSApplicationActivationPolicy::Prohibited,
+            application,
+            policy: AtomicIsize::new(NSApplicationActivationPolicy::Prohibited.0),
             observer,
             observing_launched: AtomicBool::new(false),
             observing_activated: AtomicBool::new(false),
-            force_manage: false,
+            force_manage: AtomicBool::new(false),
+            _pin: PhantomPinned,
         })
+    }
+
+    /// Returns the cached activation policy of the application.
+    pub fn policy(&self) -> NSApplicationActivationPolicy {
+        NSApplicationActivationPolicy(self.policy.load(Ordering::Relaxed))
+    }
+
+    /// Updates the cached activation policy of the application.
+    pub fn set_policy(&self, policy: NSApplicationActivationPolicy) {
+        self.policy.store(policy.0, Ordering::Relaxed);
     }
 
     /// Returns the bundle identifier of the associated `NSRunningApplication`, if known.
     pub fn bundle_id(&self) -> Option<String> {
         self.application
-            .as_ref()
+            .get()
             .and_then(|app| app.bundleIdentifier())
             .map(|id| id.to_string())
     }
@@ -248,12 +266,13 @@ impl Process {
     /// # Returns
     ///
     /// `true` if the application is observable, `false` otherwise.
-    pub fn is_observable(&mut self) -> bool {
-        if let Some(app) = &self.application {
-            self.policy = app.activationPolicy();
-            self.policy == NSApplicationActivationPolicy::Regular
+    pub fn is_observable(&self) -> bool {
+        if let Some(app) = self.application.get() {
+            let policy = app.activationPolicy();
+            self.set_policy(policy);
+            policy == NSApplicationActivationPolicy::Regular
         } else {
-            self.policy = NSApplicationActivationPolicy::Prohibited;
+            self.set_policy(NSApplicationActivationPolicy::Prohibited);
             false
         }
     }
@@ -263,8 +282,8 @@ impl Process {
     /// # Arguments
     ///
     /// * `force` - If `true`, `ready()` will skip the observable check.
-    pub fn force_manage(&mut self, force: bool) {
-        self.force_manage = force;
+    pub fn force_manage(&self, force: bool) {
+        self.force_manage.store(force, Ordering::Relaxed);
     }
 
     /// Checks if the application associated with this process has finished launching.
@@ -275,7 +294,7 @@ impl Process {
     /// `true` if the application has finished launching, `false` otherwise.
     pub fn finished_launching(&self) -> bool {
         self.application
-            .as_ref()
+            .get()
             .is_some_and(|app| app.isFinishedLaunching())
     }
 
@@ -286,7 +305,9 @@ impl Process {
     ///
     /// - Adds a KVO observer to the `NSRunningApplication`.
     pub fn observe_finished_launching(&self) {
-        if self.application.is_some() && !self.observing_launched.swap(true, Ordering::Acquire) {
+        if self.application.get().is_some()
+            && !self.observing_launched.swap(true, Ordering::Acquire)
+        {
             self.observe("finishedLaunching");
         }
     }
@@ -309,7 +330,9 @@ impl Process {
     ///
     /// - Adds a KVO observer to the `NSRunningApplication`.
     pub fn observe_activation_policy(&self) {
-        if self.application.is_some() && !self.observing_activated.swap(true, Ordering::Acquire) {
+        if self.application.get().is_some()
+            && !self.observing_activated.swap(true, Ordering::Acquire)
+        {
             self.observe("activationPolicy");
         }
     }
@@ -336,7 +359,7 @@ impl Process {
     ///
     /// - Adds a KVO observer to the `NSRunningApplication`.
     fn observe(&self, flavor: &str) {
-        if let Some(app) = self.application.as_ref() {
+        if let Some(app) = self.application.get() {
             unsafe {
                 let key_path = NSString::from_str(flavor);
                 let options = NSKeyValueObservingOptions::New | NSKeyValueObservingOptions::Initial;
@@ -362,7 +385,7 @@ impl Process {
     ///
     /// - Removes a KVO observer from the `NSRunningApplication`.
     fn unobserve(&self, flavor: &str) {
-        if let Some(app) = self.application.as_ref() {
+        if let Some(app) = self.application.get() {
             unsafe {
                 let key_path = NSString::from_str(flavor);
                 app.removeObserver_forKeyPath_context(
@@ -385,20 +408,21 @@ impl Process {
     /// # Side Effects
     ///
     /// - Adds or removes KVO observers based on the application's launch and activation state.
-    pub fn ready(&mut self) -> bool {
+    pub fn ready(&self) -> bool {
         self.ready_with(lookup_running_application)
     }
 
     fn ready_with(
-        &mut self,
+        &self,
         lookup: impl FnOnce(Pid) -> Option<Retained<NSRunningApplication>>,
     ) -> bool {
         // macOS can announce a launch before NSRunningApplication knows the
         // pid, and without it no KVO can ever report readiness. Return before
         // the observe calls below, which have nothing to attach to yet.
-        if self.application.is_none() {
-            self.application = lookup(self.pid);
-            if self.application.is_none() {
+        if self.application.get().is_none() {
+            if let Some(app) = lookup(self.pid) {
+                _ = self.application.set(app);
+            } else {
                 return false;
             }
         }
@@ -412,7 +436,7 @@ impl Process {
         }
         self.unobserve_finished_launching();
 
-        if !self.force_manage && !self.is_observable() {
+        if !self.force_manage.load(Ordering::Relaxed) && !self.is_observable() {
             debug!(
                 "{} ({}) is not observable, subscribing to activationPolicy changes",
                 self.name, self.pid
@@ -439,18 +463,19 @@ mod tests {
             },
             pid,
             name: "TestApp".to_string(),
-            application: None,
-            policy: NSApplicationActivationPolicy::Prohibited,
+            application: OnceLock::new(),
+            policy: AtomicIsize::new(NSApplicationActivationPolicy::Prohibited.0),
             observer: WorkspaceObserver::new(events),
             observing_launched: AtomicBool::new(false),
             observing_activated: AtomicBool::new(false),
-            force_manage: false,
+            force_manage: AtomicBool::new(false),
+            _pin: PhantomPinned,
         })
     }
 
     #[test]
     fn observe_methods_ignore_missing_application() {
-        let mut process = test_process(42);
+        let process = test_process(42);
         process.observe_finished_launching();
         process.observe_activation_policy();
         assert!(!process.observing_launched.load(Ordering::Relaxed));
@@ -458,13 +483,15 @@ mod tests {
 
         // Attaching an application later and dropping must not attempt to
         // remove KVO observers that were never registered.
-        process.application = Some(NSRunningApplication::currentApplication());
+        _ = process
+            .application
+            .set(NSRunningApplication::currentApplication());
         drop(process);
     }
 
     #[test]
     fn ready_with_retries_lookup_and_caches_resolved_application() {
-        let mut process = test_process(42);
+        let process = test_process(42);
 
         let mut queried_pid = None;
         assert!(!process.ready_with(|pid| {
@@ -472,7 +499,7 @@ mod tests {
             None
         }));
         assert_eq!(queried_pid, Some(42));
-        assert!(process.application.is_none());
+        assert!(process.application.get().is_none());
         assert!(!process.observing_launched.load(Ordering::Relaxed));
         assert!(!process.observing_activated.load(Ordering::Relaxed));
 
@@ -480,7 +507,7 @@ mod tests {
             assert_eq!(pid, 42);
             Some(NSRunningApplication::currentApplication())
         });
-        assert!(process.application.is_some());
+        assert!(process.application.get().is_some());
 
         // Once resolved, subsequent readiness checks must reuse the cached application.
         let _ = process.ready_with(|_| panic!("lookup must not rerun once application is cached"));
@@ -491,12 +518,12 @@ mod tests {
         assert!(lookup_running_application(0).is_none());
         assert!(lookup_running_application(-1).is_none());
 
-        let mut zero_pid = test_process(0);
+        let zero_pid = test_process(0);
         assert!(!zero_pid.ready());
-        assert!(zero_pid.application.is_none());
+        assert!(zero_pid.application.get().is_none());
 
-        let mut negative_pid = test_process(-1);
+        let negative_pid = test_process(-1);
         assert!(!negative_pid.ready());
-        assert!(negative_pid.application.is_none());
+        assert!(negative_pid.application.get().is_none());
     }
 }

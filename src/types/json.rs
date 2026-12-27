@@ -19,11 +19,13 @@ pub fn flatten_tag(value: serde_json::Value, tag: &str) -> serde_json::Value {
         return value;
     };
 
-    let mut entries = outer.into_iter();
-    let (Some((name, payload)), None) = (entries.next(), entries.next()) else {
-        // More than one key means this was not an externally tagged enum after
-        // all; pass it through rather than mangling it.
-        return serde_json::Value::Object(entries.collect());
+    if outer.len() != 1 {
+        // Zero or more than one key means this was not an externally tagged
+        // enum after all; pass it through rather than mangling it.
+        return serde_json::Value::Object(outer);
+    }
+    let Some((name, payload)) = outer.into_iter().next() else {
+        unreachable!("checked outer.len() == 1");
     };
 
     let mut flat = serde_json::Map::new();
@@ -65,6 +67,19 @@ mod tests {
         assert_eq!(
             flatten_tag(json!({"conflict": 7}), "outcome"),
             json!({"outcome": "conflict", "value": 7})
+        );
+    }
+
+    #[test]
+    fn empty_and_multi_key_objects_pass_through_unchanged() {
+        assert_eq!(flatten_tag(json!({}), "event"), json!({}));
+        assert_eq!(
+            flatten_tag(json!({"a": 1, "b": 2}), "event"),
+            json!({"a": 1, "b": 2})
+        );
+        assert_eq!(
+            flatten_tag(json!({"a": 1, "b": 2, "c": 3}), "event"),
+            json!({"a": 1, "b": 2, "c": 3})
         );
     }
 }

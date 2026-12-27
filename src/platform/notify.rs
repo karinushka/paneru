@@ -12,12 +12,20 @@ use crate::events::{DestroySource, Event, EventSender};
 use crate::platform::{ConnID, OSStatus, WinID, WorkspaceId};
 use crate::util::MacResult;
 
+type ConnectionNotifyCallback = extern "C-unwind" fn(u32, *mut c_void, usize, *mut c_void, ConnID);
+
 unsafe extern "C" {
     pub fn SLSMainConnectionID() -> ConnID;
     pub fn SLSSpaceGetType(cid: ConnID, sid: WorkspaceId) -> libc::c_int;
     pub fn SLSRegisterConnectionNotifyProc(
         cid: ConnID,
-        callback: extern "C-unwind" fn(u32, *mut c_void, usize, *mut c_void, ConnID),
+        callback: ConnectionNotifyCallback,
+        event: u32,
+        data: *mut c_void,
+    ) -> OSStatus;
+    pub fn SLSRemoveConnectionNotifyProc(
+        cid: ConnID,
+        callback: ConnectionNotifyCallback,
         event: u32,
         data: *mut c_void,
     ) -> OSStatus;
@@ -53,17 +61,37 @@ impl NotifyHandler {
             KnownCGSEvent::ManagedSpaceMembershipUpdated,
             KnownCGSEvent::SpaceWindowDestroyed,
         ];
-        events.into_iter().try_for_each(|event| {
-            unsafe {
+        let mut registered: Vec<KnownCGSEvent> = Vec::with_capacity(events.len());
+        for event in events {
+            let status = unsafe {
                 SLSRegisterConnectionNotifyProc(cid, Self::callback, event.into(), this.cast())
+            };
+            if let Err(err) = status.to_result(function_name!()) {
+                for registered_event in registered {
+                    unsafe {
+                        SLSRemoveConnectionNotifyProc(
+                            cid,
+                            Self::callback,
+                            registered_event.into(),
+                            this.cast(),
+                        );
+                    }
+                }
+                return Err(err);
             }
-            .to_result(function_name!())
-        })?;
+            registered.push(event);
+        }
 
         Ok(scopeguard::guard(
             pinned,
-            Box::new(|_pin: Pin<Box<Self>>| {
+            Box::new(move |pin: Pin<Box<Self>>| {
                 debug!("Unregistering notify handler");
+                let ptr = NonNull::from(&*pin).as_ptr().cast();
+                for event in registered {
+                    unsafe {
+                        SLSRemoveConnectionNotifyProc(cid, Self::callback, event.into(), ptr);
+                    }
+                }
             }),
         ))
     }

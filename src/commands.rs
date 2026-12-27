@@ -1763,13 +1763,7 @@ fn mouse_to_next_display(
         .window_iter()
         .filter(|&entity| !other_strip.is_parked_tab(entity))
         .filter_map(|entity| windows.frame(entity).zip(Some(entity)))
-        .max_by(|left, right| {
-            if visible_width(left.0) < visible_width(right.0) {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
-        })
+        .max_by_key(|(frame, _)| visible_width(*frame))
     else {
         debug!("no suitable windows on the other display to move the mouse.");
         window_manager.warp_mouse(other.bounds().center());

@@ -2751,7 +2751,6 @@ fn layout_waiter_observes_motion_from_focused_set_width() {
 
 /// A window floated wider than the display, as one sized on a wider monitor,
 /// is tiled again no wider than the display.
-#[cfg(feature = "lua")]
 #[test]
 fn test_a_window_tiled_again_is_no_wider_than_its_display() {
     use crate::commands::Command;
@@ -2804,12 +2803,9 @@ fn test_a_window_tiled_again_is_no_wider_than_its_display() {
 
 /// Each display's workspaces, by number: whether shown, and their columns'
 /// windows.
-#[cfg(feature = "lua")]
 type Board = (u32, Vec<(u32, bool, Vec<Vec<WinID>>)>);
-#[cfg(feature = "lua")]
 type Boards = Vec<Board>;
 
-#[cfg(feature = "lua")]
 fn boards(harness: &mut crate::tests::harness::TestHarness) -> Boards {
     use crate::ecs::workspace::PreviousStripPosition;
 
@@ -2844,7 +2840,6 @@ fn boards(harness: &mut crate::tests::harness::TestHarness) -> Boards {
         .collect()
 }
 
-#[cfg(feature = "lua")]
 fn apply_layout(
     harness: &mut crate::tests::harness::TestHarness,
     ops: Vec<crate::types::windowset::LayoutOp>,
@@ -2857,7 +2852,6 @@ fn apply_layout(
     harness.advance(std::time::Duration::from_millis(500));
 }
 
-#[cfg(feature = "lua")]
 fn apply_answered(
     harness: &mut crate::tests::harness::TestHarness,
     ops: Vec<crate::types::windowset::LayoutOp>,
@@ -2877,7 +2871,6 @@ fn apply_answered(
 }
 
 /// Windows 0 and 1 on workspace 1, 2 on 2, 3 on 3, of the test display.
-#[cfg(feature = "lua")]
 fn three_workspaces(harness: &mut crate::tests::harness::TestHarness) {
     use crate::types::windowset::LayoutOp;
 
@@ -2901,7 +2894,6 @@ fn three_workspaces(harness: &mut crate::tests::harness::TestHarness) {
     );
 }
 
-#[cfg(feature = "lua")]
 fn move_workspace(
     harness: &mut crate::tests::harness::TestHarness,
     (space, workspace): (u64, u32),
@@ -2919,7 +2911,6 @@ fn move_workspace(
 }
 
 /// macOS moves a window to the space shown on the display it lands on.
-#[cfg(feature = "lua")]
 fn land_on(harness: &mut crate::tests::harness::TestHarness, windows: &[WinID], space: u64) {
     for &window in windows {
         harness
@@ -2931,7 +2922,6 @@ fn land_on(harness: &mut crate::tests::harness::TestHarness, windows: &[WinID], 
 
 /// The test config with windows animating at a real one's speed, so that a
 /// resize that never arrives shows: the default is instant.
-#[cfg(feature = "lua")]
 fn animated() -> Config {
     (
         crate::config::MainOptions {
@@ -2945,7 +2935,6 @@ fn animated() -> Config {
 
 /// Asserts that `columns`' windows have stopped resizing, and each column is
 /// as tall as `display`'s viewport, a stack's windows between them.
-#[cfg(feature = "lua")]
 fn assert_columns_fill(
     harness: &mut crate::tests::harness::TestHarness,
     display: u32,
@@ -2975,7 +2964,6 @@ fn assert_columns_fill(
     }
 }
 
-#[cfg(feature = "lua")]
 fn frame_width(harness: &mut crate::tests::harness::TestHarness, id: WinID) -> i32 {
     let world = harness.world();
     let entity = crate::tests::harness::find_window_entity(id, world);
@@ -2986,7 +2974,6 @@ fn frame_width(harness: &mut crate::tests::harness::TestHarness, id: WinID) -> i
         .width()
 }
 
-#[cfg(feature = "lua")]
 fn width_share(harness: &mut crate::tests::harness::TestHarness, id: WinID) -> f64 {
     let world = harness.world();
     let entity = crate::tests::harness::find_window_entity(id, world);
@@ -2997,7 +2984,6 @@ fn width_share(harness: &mut crate::tests::harness::TestHarness, id: WinID) -> f
 }
 
 /// The test display with three windows, and a second display `width` wide.
-#[cfg(feature = "lua")]
 fn two_displays(width: i32) -> crate::tests::harness::TestHarness {
     use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_WORKSPACE_ID};
 
@@ -3011,7 +2997,6 @@ fn two_displays(width: i32) -> crate::tests::harness::TestHarness {
     harness
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_move_workspace_reorders_a_display() {
     use crate::tests::harness::TestHarness;
@@ -3059,7 +3044,6 @@ fn test_layout_op_move_workspace_reorders_a_display() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_move_workspace_to_another_display_keeps_its_layout() {
     use crate::tests::harness::TestHarness;
@@ -3121,7 +3105,6 @@ fn test_layout_op_move_workspace_to_another_display_keeps_its_layout() {
     assert_eq!(settled, expected, "and stays");
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_move_workspace_to_another_display_takes_its_height() {
     use crate::tests::harness::TestHarness;
@@ -3158,7 +3141,6 @@ fn test_layout_op_move_workspace_to_another_display_takes_its_height() {
     assert_columns_fill(&mut harness, TEST_DISPLAY_ID, &[&[0, 1], &[2]]);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_move_workspace_drops_a_resize_under_way() {
     use crate::ecs::{Bounds, ResizeMarker};
@@ -3187,7 +3169,6 @@ fn test_layout_op_move_workspace_drops_a_resize_under_way() {
     assert_columns_fill(&mut harness, EXT_DISPLAY_ID, &[&[0], &[1]]);
 }
 
-#[cfg(feature = "lua")]
 fn move_the_shown_workspace_away(config: Config, left: [u32; 2]) {
     use crate::tests::harness::TestHarness;
     use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
@@ -3241,19 +3222,16 @@ fn move_the_shown_workspace_away(config: Config, left: [u32; 2]) {
     assert_eq!(settled, after, "nothing takes the windows back");
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_move_workspace_shows_a_neighbour_in_its_place() {
     move_the_shown_workspace_away(reaping(false), [2, 3]);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_move_workspace_closes_the_numbers_up_when_renumbered() {
     move_the_shown_workspace_away(renumbering(), [1, 2]);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_move_workspace_skips_a_move_to_nowhere() {
     use crate::tests::harness::TestHarness;
@@ -3269,7 +3247,6 @@ fn test_layout_op_move_workspace_skips_a_move_to_nowhere() {
     assert_eq!(boards(&mut harness), before);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_move_workspace_rejects_same_display_other_space() {
     use crate::ecs::Position;
@@ -3298,7 +3275,6 @@ fn test_layout_op_move_workspace_rejects_same_display_other_space() {
     assert_eq!(boards(&mut harness), before);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_width_a_resize_in_flight_does_not_undo_a_move_across() {
     use crate::tests::{EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
@@ -3327,12 +3303,10 @@ fn test_width_a_resize_in_flight_does_not_undo_a_move_across() {
 
 /// Windows 0 and 1 on the test display. On the other, a first workspace left
 /// empty, shown, then 2 and 3 stacked on the second, and 4 on the third.
-#[cfg(feature = "lua")]
 fn monitor_with_workspaces() -> crate::tests::harness::TestHarness {
     monitor_with_workspaces_and(animated())
 }
 
-#[cfg(feature = "lua")]
 fn monitor_with_workspaces_and(config: Config) -> crate::tests::harness::TestHarness {
     use crate::tests::harness::TestHarness;
     use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
@@ -3380,7 +3354,6 @@ fn monitor_with_workspaces_and(config: Config) -> crate::tests::harness::TestHar
     harness
 }
 
-#[cfg(feature = "lua")]
 fn monitor_boards() -> Board {
     (
         crate::tests::EXT_DISPLAY_ID,
@@ -3396,7 +3369,6 @@ fn monitor_boards() -> Board {
 /// Paneru marks that window's workspace active before macOS says the active
 /// display changed: for that moment the active workspace and the active
 /// display are on different displays.
-#[cfg(feature = "lua")]
 fn focus_crossing_to_the_test_display(config: Config) -> crate::tests::harness::TestHarness {
     use crate::tests::EXT_DISPLAY_ID;
 
@@ -3427,7 +3399,6 @@ fn focus_crossing_to_the_test_display(config: Config) -> crate::tests::harness::
     harness
 }
 
-#[cfg(feature = "lua")]
 fn after_command(
     harness: &mut crate::tests::harness::TestHarness,
     operation: crate::commands::Operation,
@@ -3441,7 +3412,6 @@ fn after_command(
     after
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_a_workspace_made_by_number_goes_on_its_spaces_display() {
     let mut harness = focus_crossing_to_the_test_display(animated());
@@ -3457,7 +3427,6 @@ fn test_a_workspace_made_by_number_goes_on_its_spaces_display() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_a_workspace_made_by_moving_south_goes_on_its_spaces_display() {
     use crate::commands::{Direction, Operation};
@@ -3484,7 +3453,6 @@ fn test_a_workspace_made_by_moving_south_goes_on_its_spaces_display() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_a_workspace_added_goes_on_its_spaces_display() {
     let mut harness = focus_crossing_to_the_test_display(animated());
@@ -3500,7 +3468,6 @@ fn test_a_workspace_added_goes_on_its_spaces_display() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_a_workspace_made_by_sending_a_window_goes_on_its_spaces_display() {
     use crate::commands::{MoveFocus, Operation};
@@ -3522,7 +3489,6 @@ fn test_a_workspace_made_by_sending_a_window_goes_on_its_spaces_display() {
     assert_columns_fill(&mut harness, TEST_DISPLAY_ID, &[&[0]]);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_a_new_space_starts_on_the_display_that_lists_it() {
     let mut harness = focus_crossing_to_the_test_display(animated());
@@ -3556,7 +3522,6 @@ fn test_a_new_space_starts_on_the_display_that_lists_it() {
     assert_eq!(on, Some(TEST_DISPLAY_ID));
 }
 
-#[cfg(feature = "lua")]
 fn focus_on_the_monitor() -> crate::tests::harness::TestHarness {
     use crate::tests::{EXT_DISPLAY_ID, EXT_WORKSPACE_ID};
 
@@ -3586,7 +3551,6 @@ fn focus_on_the_monitor() -> crate::tests::harness::TestHarness {
     harness
 }
 
-#[cfg(feature = "lua")]
 fn active_row(harness: &mut crate::tests::harness::TestHarness) -> Option<(u64, u32)> {
     let world = harness.world();
     world
@@ -3596,7 +3560,6 @@ fn active_row(harness: &mut crate::tests::harness::TestHarness) -> Option<(u64, 
         .ok()
 }
 
-#[cfg(feature = "lua")]
 fn view(space: Option<u64>, workspace: u32) -> crate::types::windowset::LayoutOp {
     crate::types::windowset::LayoutOp::View {
         workspace,
@@ -3607,7 +3570,6 @@ fn view(space: Option<u64>, workspace: u32) -> crate::types::windowset::LayoutOp
 
 /// macOS makes the test display the active one again, with no window focused
 /// on it yet: Paneru shows the workspace its space had shown.
-#[cfg(feature = "lua")]
 fn back_to_the_test_display(harness: &mut crate::tests::harness::TestHarness) -> Boards {
     harness.mock_state.set_active_display(TEST_DISPLAY_ID);
     harness.world().write_message(Event::DisplayChanged);
@@ -3617,7 +3579,6 @@ fn back_to_the_test_display(harness: &mut crate::tests::harness::TestHarness) ->
     after
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_a_workspace_a_window_stays_out_of_is_left_out_of_sight() {
     use crate::commands::{MoveFocus, Operation};
@@ -3652,7 +3613,6 @@ fn test_a_workspace_a_window_stays_out_of_is_left_out_of_sight() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_view_of_another_space_switches_its_display_alone() {
     use crate::types::wire::OpOutcome;
@@ -3680,7 +3640,6 @@ fn test_view_of_another_space_switches_its_display_alone() {
     assert_columns_fill(&mut harness, TEST_DISPLAY_ID, &[&[1]]);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_view_of_the_active_space_is_view_without_one() {
     use crate::tests::{EXT_DISPLAY_ID, EXT_WORKSPACE_ID};
@@ -3717,7 +3676,6 @@ fn test_view_of_the_active_space_is_view_without_one() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_view_of_a_missing_number_makes_it_on_its_spaces_display() {
     let mut harness = focus_on_the_monitor();
@@ -3743,7 +3701,6 @@ fn test_view_of_a_missing_number_makes_it_on_its_spaces_display() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_view_of_a_workspace_already_shown_leaves_everything() {
     use crate::tests::EXT_WORKSPACE_ID;
@@ -3775,7 +3732,6 @@ fn test_view_of_a_workspace_already_shown_leaves_everything() {
 /// bug this guards against picked the latter because every parked row's
 /// windows kept a sliver of overlap and answered the old geometry guess
 /// `true` too.
-#[cfg(feature = "lua")]
 #[test]
 fn test_query_state_shown_follows_the_display_not_the_lowest_number() {
     use crate::tests::EXT_WORKSPACE_ID;
@@ -3806,7 +3762,6 @@ fn test_query_state_shown_follows_the_display_not_the_lowest_number() {
     assert!(!row(TEST_WORKSPACE_ID, 2).shown);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_view_of_an_unknown_space_is_refused() {
     use crate::types::wire::OpOutcome;
@@ -3818,7 +3773,6 @@ fn test_view_of_an_unknown_space_is_refused() {
     );
 }
 
-#[cfg(feature = "lua")]
 fn place(
     window: WinID,
     workspace: u32,
@@ -3834,7 +3788,6 @@ fn place(
     }
 }
 
-#[cfg(feature = "lua")]
 fn workspace_columns(
     harness: &mut crate::tests::harness::TestHarness,
     number: u32,
@@ -3846,7 +3799,6 @@ fn workspace_columns(
         .map(|(_, _, columns)| columns)
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_a_workspace_placed_out_of_sight_stays_out_of_sight() {
     let mut harness = focus_on_the_monitor();
@@ -3868,7 +3820,6 @@ fn test_a_workspace_placed_out_of_sight_stays_out_of_sight() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_puts_a_column_in_a_slot_of_another_workspace() {
     use crate::tests::harness::TestHarness;
@@ -3894,7 +3845,6 @@ fn test_layout_op_place_puts_a_column_in_a_slot_of_another_workspace() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_reorders_within_a_workspace() {
     use crate::tests::harness::TestHarness;
@@ -3914,7 +3864,6 @@ fn test_layout_op_place_reorders_within_a_workspace() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_makes_the_workspace_it_names() {
     use crate::tests::harness::TestHarness;
@@ -3928,7 +3877,6 @@ fn test_layout_op_place_makes_the_workspace_it_names() {
     assert_eq!(workspace_columns(&mut harness, 6), Some(vec![vec![1]]));
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_makes_the_next_workspace_and_only_that_when_renumbered() {
     use crate::tests::harness::TestHarness;
@@ -3963,7 +3911,6 @@ fn test_layout_op_place_makes_the_next_workspace_and_only_that_when_renumbered()
     assert_eq!(shown, vec![1], "the new one is out of sight");
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_carries_a_whole_stack() {
     use crate::tests::harness::TestHarness;
@@ -3992,7 +3939,6 @@ fn test_layout_op_place_carries_a_whole_stack() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_tiles_a_float_and_stacks_onto_a_column() {
     use crate::tests::harness::TestHarness;
@@ -4025,7 +3971,6 @@ fn test_layout_op_place_tiles_a_float_and_stacks_onto_a_column() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_refuses_with_a_reason_and_changes_nothing() {
     use crate::tests::harness::TestHarness;
@@ -4078,7 +4023,6 @@ fn test_layout_op_place_refuses_with_a_reason_and_changes_nothing() {
     assert_eq!(boards(&mut harness), before);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_sends_a_column_to_another_display() {
     use crate::tests::harness::TestHarness;
@@ -4124,7 +4068,6 @@ fn test_layout_op_place_sends_a_column_to_another_display() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_sends_a_stack_to_another_display_at_its_height() {
     use crate::tests::harness::TestHarness;
@@ -4171,7 +4114,6 @@ fn test_layout_op_place_sends_a_stack_to_another_display_at_its_height() {
     assert_columns_fill(&mut harness, EXT_DISPLAY_ID, &[&[0, 1]]);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_across_displays_and_back_keeps_the_width() {
     use crate::config::MainOptions;
@@ -4219,7 +4161,6 @@ fn test_layout_op_place_across_displays_and_back_keeps_the_width() {
     assert!((before - after).abs() <= 1, "width {before} became {after}");
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_a_window_placed_on_a_display_is_no_wider_than_it() {
     use crate::tests::EXT_WORKSPACE_ID;
@@ -4257,7 +4198,6 @@ fn test_a_window_placed_on_a_display_is_no_wider_than_it() {
     let _ = EXT_WORKSPACE_ID;
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_floating_onto_column_adopts_its_width_share() {
     use crate::config::{InitialWindowWidth, MainOptions, WindowParams};
@@ -4300,7 +4240,6 @@ fn test_layout_op_place_floating_onto_column_adopts_its_width_share() {
     assert!((frame_width(&mut harness, 2) - expected_px).abs() <= 2);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_onto_column_on_another_display_adopts_its_width_share() {
     use crate::tests::{EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
@@ -4358,7 +4297,6 @@ fn test_layout_op_place_onto_column_on_another_display_adopts_its_width_share() 
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_floating_onto_fullscreen_strip_is_refused() {
     use crate::ecs::NativeFullscreenMarker;
@@ -4415,7 +4353,6 @@ fn test_layout_op_place_floating_onto_fullscreen_strip_is_refused() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_onto_same_active_workspace_keeps_focus() {
     use crate::tests::harness::{TestHarness, find_window_entity};
@@ -4454,7 +4391,6 @@ fn test_layout_op_place_onto_same_active_workspace_keeps_focus() {
     );
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_layout_op_place_onto_rejects_same_display_other_space() {
     use crate::ecs::Position;
@@ -4507,7 +4443,6 @@ fn test_layout_op_place_onto_rejects_same_display_other_space() {
 /// Unplugs the other display as macOS does: it destroys its space, and puts
 /// its windows on the space the test display shows. `space_first` says the
 /// space's end is heard before the display's.
-#[cfg(feature = "lua")]
 fn unplug(harness: &mut crate::tests::harness::TestHarness, space_first: bool) {
     use crate::tests::{EXT_DISPLAY_ID, EXT_WORKSPACE_ID};
 
@@ -4534,7 +4469,6 @@ fn unplug(harness: &mut crate::tests::harness::TestHarness, space_first: bool) {
 }
 
 /// Each window's width, as a share of its display's viewport.
-#[cfg(feature = "lua")]
 fn width_shares(
     harness: &mut crate::tests::harness::TestHarness,
     windows: &[WinID],
@@ -4551,7 +4485,6 @@ fn width_shares(
         .collect()
 }
 
-#[cfg(feature = "lua")]
 fn assert_unmanaged_none(harness: &mut crate::tests::harness::TestHarness, windows: &[WinID]) {
     for &id in windows {
         let world = harness.world();
@@ -4563,7 +4496,6 @@ fn assert_unmanaged_none(harness: &mut crate::tests::harness::TestHarness, windo
     }
 }
 
-#[cfg(feature = "lua")]
 fn test_unplug_moves_workspaces_whole(space_first: bool) {
     use crate::tests::{EXT_DISPLAY_WIDTH, TEST_DISPLAY_WIDTH};
 
@@ -4593,19 +4525,16 @@ fn test_unplug_moves_workspaces_whole(space_first: bool) {
     }
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_unplug_moves_a_displays_workspaces_whole() {
     test_unplug_moves_workspaces_whole(false);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_unplug_moves_workspaces_whole_when_their_space_ends_first() {
     test_unplug_moves_workspaces_whole(true);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_unplug_shows_the_workspace_worked_in() {
     use crate::tests::EXT_DISPLAY_ID;
@@ -4638,7 +4567,6 @@ fn test_unplug_shows_the_workspace_worked_in() {
     assert_unmanaged_none(&mut harness, &[2, 3, 4]);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_unplug_with_windows_on_no_space_moves_workspaces_after_a_wait() {
     use crate::tests::EXT_DISPLAY_ID;
@@ -4671,7 +4599,6 @@ fn test_unplug_with_windows_on_no_space_moves_workspaces_after_a_wait() {
     assert_unmanaged_none(&mut harness, &[2, 3, 4]);
 }
 
-#[cfg(feature = "lua")]
 fn test_unplug_asleep(wait: std::time::Duration) {
     use crate::tests::{EXT_DISPLAY_ID, TEST_DISPLAY_HEIGHT, TEST_DISPLAY_WIDTH};
 
@@ -4730,7 +4657,6 @@ fn test_unplug_asleep(wait: std::time::Duration) {
     assert_unmanaged_none(&mut harness, &[2, 3, 4]);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_a_display_returning_to_its_space_rescales_its_windows() {
     use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
@@ -4765,19 +4691,16 @@ fn test_a_display_returning_to_its_space_rescales_its_windows() {
     }
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_unplug_asleep_moves_workspaces_whole() {
     test_unplug_asleep(std::time::Duration::from_secs(2));
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_unplug_asleep_for_long_moves_workspaces_whole() {
     test_unplug_asleep(std::time::Duration::from_secs(60));
 }
 
-#[cfg(feature = "lua")]
 fn test_unplug_with_the_lid_shut(lid_moves_windows: bool) {
     use crate::tests::{
         EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID, TEST_DISPLAY_HEIGHT,
@@ -4862,19 +4785,16 @@ fn test_unplug_with_the_lid_shut(lid_moves_windows: bool) {
     }
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_unplug_with_the_lid_shut_keeps_workspaces_whole() {
     test_unplug_with_the_lid_shut(false);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_unplug_with_the_lid_shut_after_its_windows_came_keeps_workspaces_whole() {
     test_unplug_with_the_lid_shut(true);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_unplug_while_locked_keeps_workspaces_whole() {
     use crate::events::DestroySource;
@@ -4909,7 +4829,6 @@ fn test_unplug_while_locked_keeps_workspaces_whole() {
     assert_unmanaged_none(&mut harness, &[0, 1, 2, 3, 4]);
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_a_window_closed_while_locked_is_swept_after_unlock() {
     let mut harness = monitor_with_workspaces();
@@ -4930,7 +4849,6 @@ fn test_a_window_closed_while_locked_is_swept_after_unlock() {
     assert!(windows.contains(&2), "its neighbour stays: {after:?}");
 }
 
-#[cfg(feature = "lua")]
 #[test]
 fn test_replug_leaves_the_moved_workspaces_where_they_are() {
     use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};

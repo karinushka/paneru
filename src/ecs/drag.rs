@@ -133,7 +133,8 @@ struct Drag {
     crossed: bool,
     origin: usize,
     /// Original strip `x` captured the first time [`edge_scroll`] translates a
-    /// strip, so canceling the drag (`Escape`) scrolls each touched strip back.
+    /// strip, so it scrolls back once the column leaves it, or the drag is
+    /// canceled (`Escape`).
     scrolled_offsets: Vec<(Entity, i32)>,
     held: Vec<Entity>,
     _tap_guard: DragFlagGuard,
@@ -303,6 +304,7 @@ pub(super) fn register(app: &mut App) {
             (edge_scroll, reorder_column)
                 .chain()
                 .in_set(UpdateSet::Workspace)
+                .after(crate::ecs::workspace::show_active_workspace)
                 .run_if(|drag: Res<WindowDrag>| drag.press.is_some()),
             report_landing
                 .in_set(UpdateSet::Housekeeping)
@@ -520,9 +522,9 @@ type DragStrips<'w, 's> = Query<
         &'static mut LayoutStrip,
         &'static ChildOf,
         &'static Position,
-        Has<RepositionMarker>,
+        Option<&'static RepositionMarker>,
         Has<Scrolling>,
-        Has<PreviousStripPosition>,
+        Option<&'static mut PreviousStripPosition>,
         Has<SelectedVirtualMarker>,
         Entity,
     ),
@@ -598,6 +600,9 @@ fn reorder_column(
         };
         read_drag_snapshot(press, &strips, &windows)
     }) else {
+        if let Some(drag) = state.press.as_ref().and_then(|press| press.drag.as_ref()) {
+            restore_scrolled_strips(drag, &mut strips, &mut commands);
+        }
         finish(
             &mut state,
             &mut strips,
@@ -674,13 +679,7 @@ fn reorder_column(
                 commands.reshuffle_around(press.window);
             }
         } else if let Some(drag) = press.drag.as_ref() {
-            for &(strip_entity, original_x) in &drag.scrolled_offsets {
-                if let Ok((_, _, pos, moving, ..)) = strips.get(strip_entity)
-                    && (pos.0.x != original_x || moving)
-                {
-                    commands.reposition_entity(strip_entity, Origin::new(original_x, pos.0.y));
-                }
-            }
+            restore_scrolled_strips(drag, &mut strips, &mut commands);
         }
         debug!(
             window_id = snapshot.window_id,
@@ -710,8 +709,8 @@ fn read_drag_snapshot(
         window_id: window.id(),
         frame: window.frame(),
         parent_display: parent.parent(),
-        parked,
-        layout_moving: moving || scrolling || repositioning || resizing || writing,
+        parked: parked.is_some(),
+        layout_moving: moving.is_some() || scrolling || repositioning || resizing || writing,
         focused,
     })
 }
@@ -820,20 +819,23 @@ fn apply_drag_move(
     };
     let dest = target.unwrap_or(drag.home);
     let current = press.strip;
-    let drop_slot = strips.get(dest).ok().map(|(strip, _, offset, ..)| {
-        if target.is_some() {
-            slot(
-                strip,
-                (dest == current).then_some(snapshot.index),
-                offset.0.x,
-                snapshot.frame.min.x,
-                &geometry.p0(),
-            )
-        } else {
-            drag.origin
-                .min(strip.len().saturating_sub(usize::from(dest == current)))
-        }
-    });
+    let drop_slot = strips
+        .get(dest)
+        .ok()
+        .map(|(strip, _, offset, target_offset, ..)| {
+            if target.is_some() {
+                slot(
+                    strip,
+                    (dest == current).then_some(snapshot.index),
+                    target_offset.map_or(offset.0, |target| target.0).x,
+                    snapshot.frame.min.x,
+                    &geometry.p0(),
+                )
+            } else {
+                drag.origin
+                    .min(strip.len().saturating_sub(usize::from(dest == current)))
+            }
+        });
 
     if let Some(drop_slot) = drop_slot {
         if dest == current {
@@ -842,26 +844,78 @@ fn apply_drag_move(
             {
                 strip.move_column(snapshot.index, drop_slot);
             }
-        } else if let Ok([mut from, mut to]) = strips.get_many_mut([current, dest])
-            && let Ok((_, target_display, dock)) = env.displays.get(to.1.parent())
-            && from.0.transfer_column(&mut to.0, snapshot.index, drop_slot)
-        {
-            let width = target_display
-                .actual_display_bounds(dock, &env.config)
-                .width();
-            let (_, mut bounds) = geometry.p1();
-            size_column(drag, dest, width, &mut bounds, commands);
-            press.strip = dest;
-            drag.crossed = true;
-            debug!(
-                window_id = snapshot.window_id,
-                display_id = target_display.id(),
-                column = drop_slot,
-                "Carried tiled column to display"
-            );
+        } else {
+            let transferred =
+                strips
+                    .get_many_mut([current, dest])
+                    .ok()
+                    .and_then(|[mut from, mut to]| {
+                        let (_, target_display, dock) = env.displays.get(to.1.parent()).ok()?;
+                        from.0
+                            .transfer_column(&mut to.0, snapshot.index, drop_slot)
+                            .then_some((
+                                target_display.id(),
+                                target_display
+                                    .actual_display_bounds(dock, &env.config)
+                                    .width(),
+                            ))
+                    });
+            if let Some((display_id, width)) = transferred {
+                let (_, mut bounds) = geometry.p1();
+                size_column(drag, dest, width, &mut bounds, commands);
+                leave_strip(drag, current, strips, commands);
+                press.edge = None;
+                press.strip = dest;
+                drag.crossed = true;
+                debug!(
+                    window_id = snapshot.window_id,
+                    display_id,
+                    column = drop_slot,
+                    "Carried tiled column to display"
+                );
+            }
         }
     }
+    if target.is_none() {
+        leave_strip(drag, drag.home, strips, commands);
+        press.edge = None;
+    }
     target
+}
+
+/// Scrolls a strip the dragged column left back to where it was before the
+/// drag scrolled it.
+fn leave_strip(drag: &mut Drag, strip: Entity, strips: &mut DragStrips, commands: &mut Commands) {
+    if let Some(index) = drag
+        .scrolled_offsets
+        .iter()
+        .position(|(entity, _)| *entity == strip)
+    {
+        let (_, original_x) = drag.scrolled_offsets.remove(index);
+        scroll_back(strip, original_x, strips, commands);
+    }
+}
+
+fn restore_scrolled_strips(drag: &Drag, strips: &mut DragStrips, commands: &mut Commands) {
+    for &(strip_entity, original_x) in &drag.scrolled_offsets {
+        scroll_back(strip_entity, original_x, strips, commands);
+    }
+}
+
+fn scroll_back(strip: Entity, original_x: i32, strips: &mut DragStrips, commands: &mut Commands) {
+    let Ok((_, _, position, target, _, parked, ..)) = strips.get_mut(strip) else {
+        return;
+    };
+    if let Some(mut saved) = parked {
+        if saved.origin.x != original_x {
+            saved.origin.x = original_x;
+        }
+        return;
+    }
+    let destination = target.map_or(position.0, |target| target.0);
+    if destination.x != original_x {
+        commands.reposition_entity(strip, Origin::new(original_x, destination.y));
+    }
 }
 
 fn destination(
@@ -893,7 +947,7 @@ fn destination(
         .filter(|(strip, parent, _, _, _, parked, _, _)| {
             parent.parent() == entity
                 && strip.id() == active_space
-                && !parked
+                && parked.is_none()
                 && !strip.is_fullscreen()
         })
         .min_by_key(|(strip, _, _, _, _, _, selected, _)| strip.priority_key(*selected))

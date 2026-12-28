@@ -323,7 +323,10 @@ fn display_change_handler(
 
 /// Raw display bounds (for off-screen parking) paired with the padded,
 /// dock-inset viewport (for visible and restorable strip origins).
-fn display_bounds_and_viewport(world: &World, display_entity: Entity) -> Option<(IRect, IRect)> {
+pub(crate) fn display_bounds_and_viewport(
+    world: &World,
+    display_entity: Entity,
+) -> Option<(IRect, IRect)> {
     let display = world.get::<Display>(display_entity)?;
     let raw = display.bounds();
     let viewport = world.get_resource::<Config>().map_or(raw, |config| {

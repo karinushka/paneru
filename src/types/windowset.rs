@@ -764,6 +764,9 @@ impl WindowSet {
             ) else {
                 return;
             };
+            if to_space != space && from_display == to_display {
+                return;
+            }
             let target = (to_space != space).then(|| numbers(&displays[to_display], to_space));
             let Some(plan) = workspace_move(
                 &numbers(&displays[from_display], space),
@@ -1692,5 +1695,16 @@ mod tests {
             numbers(&set, 1),
             vec![(1, 20, false, vec![1, 2]), (2, 20, false, vec![])]
         );
+    }
+
+    #[test]
+    fn moving_a_workspace_across_spaces_on_the_same_display_leaves_the_snapshot() {
+        let mut displays = (*two_displays().displays).clone();
+        Arc::make_mut(&mut displays[0].workspaces).push(empty_workspace(11, false));
+        let set = WindowSet::new(displays, Some(1));
+        let before = numbers(&set, 0);
+
+        let after = set.move_workspace(10, 1, 11, 1);
+        assert_eq!(numbers(&after, 0), before);
     }
 }

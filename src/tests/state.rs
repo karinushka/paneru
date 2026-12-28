@@ -4883,3 +4883,200 @@ fn test_replug_leaves_the_moved_workspaces_where_they_are() {
         ]
     );
 }
+
+#[test]
+fn test_layout_op_view_refuses_hidden_space_and_flashes_once_on_target_display() {
+    use crate::ecs::{FlashMessage, Position};
+    use crate::manager::Origin;
+    use crate::tests::EXT_DISPLAY_ID;
+    use crate::types::wire::OpOutcome;
+
+    let mut harness = focus_on_the_monitor();
+
+    // Add a hidden native Space on the test display: viewing it must be refused.
+    let hidden_space = TEST_WORKSPACE_ID + 77;
+    {
+        let world = harness.world();
+        let test_display = world
+            .query::<(Entity, &Display)>()
+            .iter(world)
+            .find(|(_, d)| d.id() == TEST_DISPLAY_ID)
+            .map(|(e, _)| e)
+            .expect("test display");
+        world.spawn((
+            LayoutStrip::new(hidden_space, 0),
+            Position(Origin::default()),
+            ChildOf(test_display),
+        ));
+    }
+    let outcomes = apply_answered(&mut harness, vec![view(Some(hidden_space), 1)]);
+    assert!(
+        matches!(outcomes.as_slice(), [OpOutcome::Refused(why)] if why.contains("not shown")),
+        "expected hidden native Space refusal, got {outcomes:?}"
+    );
+
+    // Clear any leftover FlashMessages before switching to TEST_DISPLAY row 2.
+    {
+        let world = harness.world();
+        let existing: Vec<Entity> = world
+            .query_filtered::<Entity, With<FlashMessage>>()
+            .iter(world)
+            .collect();
+        for entity in existing {
+            world.despawn(entity);
+        }
+    }
+
+    let (tx, rx) = async_channel::bounded(1);
+    harness.world().write_message(Event::Apply {
+        ops: vec![view(Some(TEST_WORKSPACE_ID), 2)],
+        respond_to: tx,
+    });
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(
+        rx.try_recv().ok(),
+        Some(crate::types::wire::Response::Applied(vec![
+            OpOutcome::Applied
+        ]))
+    );
+
+    let world = harness.world();
+    let active_display_id = world
+        .query_filtered::<&Display, With<ActiveDisplayMarker>>()
+        .single(world)
+        .map(Display::id)
+        .expect("one active display");
+    assert_eq!(
+        active_display_id, TEST_DISPLAY_ID,
+        "viewing another display's workspace moves ActiveDisplayMarker there"
+    );
+    let flashes: Vec<String> = world
+        .query::<&FlashMessage>()
+        .iter(world)
+        .map(|f| f.0.clone())
+        .collect();
+    assert_eq!(
+        flashes.len(),
+        1,
+        "expected exactly one flash popup (not duplicate), got {flashes:?}"
+    );
+    let _ = EXT_DISPLAY_ID;
+}
+
+#[test]
+fn test_layout_op_view_refuses_past_next_when_renumbered() {
+    use crate::tests::harness::TestHarness;
+    use crate::types::wire::OpOutcome;
+
+    let mut harness = TestHarness::new()
+        .with_config(renumbering())
+        .with_windows(2);
+    harness.advance(std::time::Duration::from_millis(200));
+
+    let outcomes = apply_answered(&mut harness, vec![view(Some(TEST_WORKSPACE_ID), 5)]);
+    assert!(
+        matches!(outcomes.as_slice(), [OpOutcome::Refused(_)]),
+        "expected refusal past next workspace with renumber_workspaces, got {outcomes:?}"
+    );
+}
+
+#[test]
+fn test_layout_op_move_workspace_refuses_invalid_clears_focus_and_batches_with_view() {
+    use crate::config::MainOptions;
+    use crate::ecs::{FocusedMarker, Position};
+    use crate::tests::harness::TestHarness;
+    use crate::tests::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::OpOutcome;
+
+    let config: Config = (
+        MainOptions {
+            padding_top: Some(12),
+            padding_left: Some(8),
+            ..MainOptions::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(2);
+    harness.advance(std::time::Duration::from_secs(1));
+
+    // Missing source workspace reports Refused (not silent Applied).
+    let outcomes = apply_answered(
+        &mut harness,
+        vec![LayoutOp::MoveWorkspace {
+            space: TEST_WORKSPACE_ID,
+            workspace: 9,
+            to_space: EXT_WORKSPACE_ID,
+            to_workspace: 1,
+        }],
+    );
+    assert!(
+        matches!(outcomes.as_slice(), [OpOutcome::Refused(_)]),
+        "expected Refused for missing source workspace, got {outcomes:?}"
+    );
+
+    // Moving the sole active workspace away refills workspace 1 at the padded
+    // viewport origin and clears stale FocusedMarker from the parked windows.
+    let outcomes = apply_answered(
+        &mut harness,
+        vec![LayoutOp::MoveWorkspace {
+            space: TEST_WORKSPACE_ID,
+            workspace: 1,
+            to_space: EXT_WORKSPACE_ID,
+            to_workspace: 2,
+        }],
+    );
+    assert_eq!(outcomes, vec![OpOutcome::Applied]);
+    {
+        let world = harness.world();
+        let focused_count = world
+            .query_filtered::<Entity, With<FocusedMarker>>()
+            .iter(world)
+            .count();
+        assert_eq!(
+            focused_count, 0,
+            "moving the sole active workspace away must not leave FocusedMarker on parked windows"
+        );
+        let refilled_pos = world
+            .query_filtered::<(&LayoutStrip, &Position), With<ActiveWorkspaceMarker>>()
+            .single(world)
+            .map(|(strip, pos)| (strip.id(), pos.0))
+            .expect("active refilled strip");
+        assert_eq!(refilled_pos.0, TEST_WORKSPACE_ID);
+        assert!(
+            refilled_pos.1.x >= 8 && refilled_pos.1.y >= 12,
+            "refilled workspace should respect display padding, got {:?}",
+            refilled_pos.1
+        );
+    }
+
+    // Same-batch [MoveWorkspace, View] executes in order: moves workspace 2 back
+    // from EXT to TEST workspace 2 and activates it there.
+    let outcomes = apply_answered(
+        &mut harness,
+        vec![
+            LayoutOp::MoveWorkspace {
+                space: EXT_WORKSPACE_ID,
+                workspace: 2,
+                to_space: TEST_WORKSPACE_ID,
+                to_workspace: 2,
+            },
+            LayoutOp::View {
+                workspace: 2,
+                snap: true,
+                space: Some(TEST_WORKSPACE_ID),
+            },
+        ],
+    );
+    assert_eq!(outcomes, vec![OpOutcome::Applied, OpOutcome::Applied]);
+    assert_eq!(active_row(&mut harness), Some((TEST_WORKSPACE_ID, 2)));
+}

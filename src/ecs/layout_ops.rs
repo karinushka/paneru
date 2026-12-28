@@ -6,7 +6,7 @@
 //! that can't be resolved is logged at debug and skipped without affecting
 //! the rest.
 
-use crate::types::windowset::LayoutOp;
+use crate::types::windowset::{LayoutOp, workspace_move};
 use bevy::ecs::change_detection::DetectChangesMut;
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
@@ -29,12 +29,13 @@ use crate::ecs::layout::{
 };
 use crate::ecs::params::{LayoutMotion, Windows};
 use crate::ecs::workspace::{
-    PreviousStripPosition, VirtualMoveMarker, move_workspace, view_workspace,
+    CrossDisplayWorkspaceMove, PreviousStripPosition, SnapActivation, VirtualMoveMarker,
+    finish_cross_display_workspace_move,
 };
 use crate::ecs::{
-    Bounds, DockPosition, DroppedResize, FocusedMarker, RepositionMarker, ReshuffleAroundMarker,
-    ResizeAnchor, ResizeMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger,
-    SpawnCommandsExt, Unmanaged, WidthRatio,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, DroppedResize, FocusedMarker,
+    RepositionMarker, ReshuffleAroundMarker, ResizeAnchor, ResizeMarker, Scrolling,
+    SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Unmanaged, WidthRatio,
 };
 use crate::events::{Event, Reply};
 use crate::manager::{Display, Origin, Size, Window, WindowManager};
@@ -47,11 +48,18 @@ pub(crate) struct LayoutDisplays<'w, 's> {
     viewports: DisplayViewports<'w, 's>,
     window_manager: Res<'w, WindowManager>,
     selected: Query<'w, 's, (), With<SelectedVirtualMarker>>,
+    active_displays: Query<'w, 's, (), With<ActiveDisplayMarker>>,
 }
 
 struct LayoutBatch {
     floated: HashSet<Entity>,
     parked: HashSet<Entity>,
+    /// Strips re-homed across displays earlier in this batch: maps the strip
+    /// entity to its new parent display so later ops see it parked there.
+    moved_rows: HashMap<Entity, Entity>,
+    /// Space activated by a `View` or kept active by a `MoveWorkspace` earlier
+    /// in this batch, overriding stale `ActiveWorkspaceMarker` queries.
+    active_space: Option<WorkspaceId>,
     cross_display: HashMap<Entity, InitialColumnWidth>,
     /// Focus commands and marker changes are deferred. Keep the effective
     /// focus available to later placements and commit the last handoff once.
@@ -248,6 +256,8 @@ pub(crate) fn apply_layout_ops(
     let mut batch = LayoutBatch {
         floated: HashSet::new(),
         parked: HashSet::new(),
+        moved_rows: HashMap::new(),
+        active_space: None,
         cross_display: HashMap::new(),
         focused: original_focus,
         focus_change: None,
@@ -406,25 +416,14 @@ fn apply(
             snap,
             space,
         } => {
-            let Some(index) = workspace.checked_sub(1) else {
-                return Err("workspaces are numbered from 1".into());
-            };
-            let target_space = match space {
-                Some(space) => {
-                    if !workspaces.iter().any(|item| item.strip.id() == space) {
-                        return Err(format!("no such space {space}"));
-                    }
-                    space
-                }
-                None => workspaces
-                    .iter()
-                    .find_map(|item| item.active.then(|| item.strip.id()))
-                    .ok_or("no active workspace")?,
-            };
-            commands.queue(move |world: &mut World| {
-                view_workspace(world, target_space, index, snap);
-            });
-            return Ok(());
+            apply_view(
+                (space, workspace, snap),
+                workspaces,
+                displays,
+                config,
+                batch,
+                commands,
+            )?;
         }
 
         LayoutOp::MoveWorkspace {
@@ -433,14 +432,14 @@ fn apply(
             to_space,
             to_workspace,
         } => {
-            let (Some(from), Some(to)) = (workspace.checked_sub(1), to_workspace.checked_sub(1))
-            else {
-                return Err("workspaces are numbered from 1".into());
-            };
-            commands.queue(move |world: &mut World| {
-                move_workspace(world, space, from, to_space, to);
-            });
-            batch.notify_subscribers = true;
+            apply_move_workspace(
+                (space, workspace),
+                (to_space, to_workspace),
+                workspaces,
+                displays,
+                batch,
+                commands,
+            )?;
         }
 
         LayoutOp::SetFloating { .. } | LayoutOp::SetManaged { .. } => {
@@ -646,6 +645,269 @@ fn apply(
             batch.notify_subscribers = true;
         }
     }
+    Ok(())
+}
+
+fn apply_view(
+    (space, workspace, snap): (Option<WorkspaceId>, u32, bool),
+    workspaces: &RemovableStrips,
+    displays: &LayoutDisplays,
+    config: &Config,
+    batch: &mut LayoutBatch,
+    commands: &mut Commands,
+) -> Result<(), String> {
+    let Some(index) = workspace.checked_sub(1) else {
+        return Err("workspaces are numbered from 1".into());
+    };
+    let target_space = match space {
+        Some(space) => space,
+        None => batch
+            .active_space
+            .or_else(|| {
+                workspaces.iter().find_map(|item| {
+                    let active = item.active && !batch.moved_rows.contains_key(&item.entity);
+                    active.then(|| item.strip.id())
+                })
+            })
+            .ok_or("no active workspace")?,
+    };
+    let mut display_entity = None;
+    let mut any_on_space = false;
+    let mut fullscreen = false;
+    let mut next_number = 0u32;
+    let mut existing = None;
+    for item in workspaces.iter() {
+        if item.strip.id() != target_space {
+            continue;
+        }
+        any_on_space = true;
+        fullscreen |= item.strip.is_fullscreen();
+        next_number = next_number.max(item.strip.virtual_index + 1);
+        let moved_to = batch.moved_rows.get(&item.entity).copied();
+        let is_shown =
+            moved_to.is_none() && (item.active || displays.selected.contains(item.entity));
+        let item_display = moved_to.or_else(|| item.child_of.map(ChildOf::parent));
+        if is_shown || display_entity.is_none() {
+            display_entity = item_display.or(display_entity);
+        }
+        if item.strip.virtual_index == index {
+            existing = Some((item.entity, is_shown));
+        }
+    }
+    if !any_on_space {
+        return Err(format!("no such space {target_space}"));
+    }
+    if fullscreen {
+        return Err(format!("space {target_space} is fullscreen"));
+    }
+    let Some(display_entity) = display_entity else {
+        return Err(format!(
+            "space {target_space} has no workspace on a display"
+        ));
+    };
+    let (display, dock) = displays
+        .viewports
+        .get(display_entity)
+        .map_err(|_| "target display is gone")?;
+    if !displays
+        .window_manager
+        .active_display_space(display.id())
+        .is_ok_and(|active| active == target_space)
+    {
+        return Err(format!("native Space {target_space} is not shown"));
+    }
+    if config.renumber_workspaces() && existing.is_none() && index > next_number {
+        return Err(format!(
+            "space {target_space} has no workspace {}",
+            index + 1
+        ));
+    }
+    if existing.is_some_and(|(_, is_shown)| is_shown) {
+        return Ok(());
+    }
+    if let Some((entity, _)) = existing {
+        if let Ok(mut row) = commands.get_entity(entity) {
+            row.try_insert(ActiveWorkspaceMarker);
+            if snap {
+                row.try_insert(SnapActivation);
+            }
+        }
+    } else {
+        let origin = display.actual_display_bounds(dock, config).min;
+        let mut spawned = commands.spawn_layout_strip(
+            LayoutStrip::new(target_space, index),
+            origin,
+            display_entity,
+            true,
+        );
+        if snap {
+            spawned.insert(SnapActivation);
+        }
+    }
+    if !displays.active_displays.contains(display_entity)
+        && let Ok(mut display_cmd) = commands.get_entity(display_entity)
+    {
+        display_cmd.try_insert(ActiveDisplayMarker);
+    }
+    batch.active_space = Some(target_space);
+    Ok(())
+}
+
+fn renumber_strip_space(
+    workspaces: &mut RemovableStrips,
+    space: WorkspaceId,
+    changes: &[(u32, u32)],
+) {
+    let updates: Vec<(Entity, u32)> = changes
+        .iter()
+        .filter_map(|(old, new)| {
+            workspaces
+                .iter()
+                .find(|item| item.strip.id() == space && item.strip.virtual_index == *old)
+                .map(|item| (item.entity, *new))
+        })
+        .collect();
+    for (entity, number) in updates {
+        if let Ok(mut item) = workspaces.get_mut(entity) {
+            item.strip.virtual_index = number;
+        }
+    }
+}
+
+fn pick_neighbour_strip(
+    workspaces: &RemovableStrips,
+    space: WorkspaceId,
+    moved: Entity,
+    from: u32,
+) -> Option<Entity> {
+    let others = || {
+        workspaces
+            .iter()
+            .filter(|item| item.strip.id() == space && item.entity != moved)
+    };
+    others()
+        .filter(|item| item.strip.virtual_index < from)
+        .max_by_key(|item| item.strip.virtual_index)
+        .or_else(|| {
+            others()
+                .filter(|item| item.strip.virtual_index > from)
+                .min_by_key(|item| item.strip.virtual_index)
+        })
+        .map(|item| item.entity)
+}
+
+fn apply_move_workspace(
+    (space, workspace): (WorkspaceId, u32),
+    (to_space, to_workspace): (WorkspaceId, u32),
+    workspaces: &mut RemovableStrips,
+    displays: &LayoutDisplays,
+    batch: &mut LayoutBatch,
+    commands: &mut Commands,
+) -> Result<(), String> {
+    let (Some(from), Some(to)) = (workspace.checked_sub(1), to_workspace.checked_sub(1)) else {
+        return Err("workspaces are numbered from 1".into());
+    };
+
+    let row_display = |entity: Entity, child_of: Option<&ChildOf>| {
+        batch
+            .moved_rows
+            .get(&entity)
+            .copied()
+            .or_else(|| child_of.map(ChildOf::parent))
+    };
+
+    let mut source_numbers = Vec::new();
+    let mut target_numbers = Vec::new();
+    let mut moving = None;
+    let mut to_display = None;
+    let mut to_fullscreen = false;
+
+    for item in workspaces.iter() {
+        let item_space = item.strip.id();
+        let moved_in_batch = batch.moved_rows.contains_key(&item.entity);
+        if item_space == space {
+            source_numbers.push(item.strip.virtual_index);
+            if item.strip.virtual_index == from {
+                moving = Some((
+                    item.entity,
+                    row_display(item.entity, item.child_of),
+                    item.active && !moved_in_batch,
+                    !item.has_previous_position && !moved_in_batch,
+                    item.strip.is_fullscreen(),
+                ));
+            }
+        }
+        if item_space == to_space {
+            target_numbers.push(item.strip.virtual_index);
+            to_fullscreen |= item.strip.is_fullscreen();
+            to_display = to_display.or_else(|| row_display(item.entity, item.child_of));
+        }
+    }
+
+    let Some((moved_entity, from_display, was_active, was_shown, moving_fullscreen)) = moving
+    else {
+        return Err(format!("workspace {workspace} of space {space} is gone"));
+    };
+    if moving_fullscreen || to_fullscreen {
+        return Err("cannot move a fullscreen workspace".into());
+    }
+    let (Some(from_display), Some(to_display)) = (from_display, to_display) else {
+        return Err(format!("no display for space {to_space}"));
+    };
+    if to_space == space && from == to {
+        return Ok(());
+    }
+    if to_space != space {
+        validate_space_move(
+            displays,
+            Some((from_display, space)),
+            (to_display, to_space),
+        )
+        .map_err(str::to_string)?;
+    }
+
+    let target_slice = (to_space != space).then_some(target_numbers.as_slice());
+    let Some(plan) = workspace_move(&source_numbers, from, target_slice, to) else {
+        return Err(format!(
+            "cannot move workspace {workspace} of space {space} to {to_workspace}"
+        ));
+    };
+
+    if target_slice.is_none() {
+        renumber_strip_space(workspaces, space, &plan.source);
+        batch.notify_subscribers = true;
+        return Ok(());
+    }
+
+    let neighbour = was_shown
+        .then(|| pick_neighbour_strip(workspaces, space, moved_entity, from))
+        .flatten();
+    renumber_strip_space(workspaces, to_space, &plan.target);
+    if let Ok(mut item) = workspaces.get_mut(moved_entity) {
+        item.strip.set_id(to_space);
+        item.strip.virtual_index = plan.moved;
+    }
+    batch.moved_rows.insert(moved_entity, to_display);
+    if was_active {
+        batch.active_space = Some(space);
+    }
+
+    let request = CrossDisplayWorkspaceMove {
+        moved: moved_entity,
+        from_space: space,
+        from_display,
+        to_space,
+        to_display,
+        target_number: plan.moved,
+        was_active,
+        was_shown,
+        refill_first: plan.refill_first,
+        neighbour,
+    };
+    commands.queue(move |world: &mut World| {
+        finish_cross_display_workspace_move(world, request);
+    });
+    batch.notify_subscribers = true;
     Ok(())
 }
 

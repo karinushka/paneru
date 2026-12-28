@@ -593,6 +593,13 @@ impl Config {
             .unwrap_or(true)
     }
 
+    pub fn swipe_gesture_follow_pointer(&self) -> bool {
+        self.inner()
+            .swipe_gesture()
+            .and_then(|gesture| gesture.follow_pointer)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn swipe_paging_config(
         &self,
     ) -> (bool, Option<usize>, SwipeGestureDirection, f64, bool) {
@@ -3610,15 +3617,17 @@ fn gesture_paging_defaults_and_overrides_are_resolved() {
     assert_eq!(defaults.swipe_gesture_page_distance_cm(), 2.0);
     assert!(defaults.swipe_gesture_haptics());
     assert!(defaults.swipe_gesture_rubber_band());
+    assert!(!defaults.swipe_gesture_follow_pointer());
 
     let enabled = Config::try_from(
-        "[swipe.gesture]\npaging = true\npage_distance_cm = 3.5\nhaptics = false\nrubber_band = false\n",
+        "[swipe.gesture]\npaging = true\npage_distance_cm = 3.5\nhaptics = false\nrubber_band = false\nfollow_pointer = true\n",
     )
     .unwrap();
     assert!(enabled.swipe_gesture_paging());
     assert_eq!(enabled.swipe_gesture_page_distance_cm(), 3.5);
     assert!(!enabled.swipe_gesture_haptics());
     assert!(!enabled.swipe_gesture_rubber_band());
+    assert!(enabled.swipe_gesture_follow_pointer());
 
     let disabled =
         Config::try_from("[swipe.gesture]\npaging = false\nhaptics = true\nrubber_band = true\n")

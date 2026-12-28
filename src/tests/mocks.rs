@@ -636,6 +636,10 @@ impl MockState {
         self.inner.force_read().cursor_position
     }
 
+    pub fn set_cursor_position(&self, point: IVec2) {
+        self.inner.force_write().cursor_position = point;
+    }
+
     /// The app applies a position write.
     fn move_window(&self, id: WinID, origin: Origin) {
         let mut inner = self.inner.force_write();

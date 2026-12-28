@@ -65,6 +65,10 @@ pub struct GestureOptions {
     /// Set to false to stop hard at the strip edges. Default: true.
     pub rubber_band: Option<bool>,
 
+    /// Scroll the display under the pointer instead of the active one. That
+    /// display becomes the active one as the swipe starts. Default: false.
+    pub follow_pointer: Option<bool>,
+
     /// Finger count whose vertical swipe scrubs the overview open (up) and
     /// closed (down). Unset disables the gesture. Must differ from
     /// `fingers_count`; macOS's own gesture for the same count (Mission

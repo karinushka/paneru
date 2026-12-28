@@ -1218,8 +1218,7 @@ mod tests {
             "focus-only layout batch must not emit spurious WindowsChanged or OnScreenChanged: {focus_events:?}"
         );
 
-        // 2. Focused SetWidth delegates to Operation::SetWidth on the next tick and
-        // emits WindowsChanged when resize_window actually applies the resize.
+        // 2. Focused SetWidth resizes directly in the same tick and emits WindowsChanged.
         harness
             .world()
             .write_message(layout(vec![LayoutOp::SetWidth {
@@ -1229,21 +1228,15 @@ mod tests {
         harness.app.update();
         assert_eq!(
             processed(&mut harness, &mut cursor),
-            0,
-            "focused SetWidth defers to Operation::SetWidth on the next tick"
-        );
-        harness.app.update();
-        assert_eq!(
-            processed(&mut harness, &mut cursor),
             1,
-            "resize_window must emit LayoutOpsProcessed on the tick Operation::SetWidth runs"
+            "focused SetWidth must apply directly and emit LayoutOpsProcessed in the same tick"
         );
         let resize_events = drain_subscriber(&rx);
         assert!(
             resize_events
                 .iter()
                 .any(|event| matches!(event, StateEvent::WindowsChanged { .. })),
-            "focused SetWidth must notify subscribers once resize_window applies: {resize_events:?}"
+            "focused SetWidth must notify subscribers immediately: {resize_events:?}"
         );
 
         // 3. View-only layout batch switches workspaces without emitting WindowsChanged.

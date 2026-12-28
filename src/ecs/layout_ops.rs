@@ -20,12 +20,12 @@ use bevy::platform::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
 
-use crate::commands::{Command, MoveFocus, Operation, schedule_cross_display_resize};
+use crate::commands::{Command, MoveFocus, schedule_cross_display_resize};
 use crate::config::Config;
 use crate::ecs::drag::ColumnInTransit;
 use crate::ecs::layout::{
     Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, RemovableStrips,
-    adopt_column_width_share, compensate_left_removal, resize_column_width,
+    compensate_left_removal, resize_column_width,
 };
 use crate::ecs::params::{LayoutMotion, Windows};
 use crate::ecs::workspace::{
@@ -35,7 +35,7 @@ use crate::ecs::workspace::{
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, DroppedResize, FocusedMarker,
     RepositionMarker, ReshuffleAroundMarker, ResizeAnchor, ResizeMarker, Scrolling,
-    SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Unmanaged, WidthRatio,
+    SelectedVirtualMarker, SpawnCommandsExt, Unmanaged, WidthRatio,
 };
 use crate::events::{Event, Reply};
 use crate::manager::{Display, Origin, Size, Window, WindowManager};
@@ -59,32 +59,51 @@ struct PendingStrip {
     activate: Option<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivationTarget {
+    Existing(Entity),
+    Pending(u32),
+}
+
+struct PendingActivation {
+    space: WorkspaceId,
+    target: ActivationTarget,
+    display: Entity,
+    snap: bool,
+}
+
 struct LayoutBatch {
     floated: HashSet<Entity>,
     /// Floating windows tiled earlier in this batch so later ops see them as tiled.
     tiled: HashSet<Entity>,
     /// Deferred floating→tiled transitions flushed after newly created strips
     /// are spawned so `window_managed_trigger` finds the placed strip.
-    placed_floats: Vec<(Entity, bool)>,
+    /// Value is `keep_width_share`.
+    placed_floats: HashMap<Entity, bool>,
     /// Same-display width syncs queued after `placed_floats` / `set_width_share`.
     immediate_width_sync: Vec<(Entity, Entity)>,
+    /// Deferred `WidthRatio` values written earlier in this batch so later ops
+    /// read the updated share instead of stale component data.
+    width_shares: HashMap<Entity, f64>,
     parked: HashSet<Entity>,
     /// Strips re-homed across displays earlier in this batch: maps the strip
     /// entity to its new parent display so later ops see it parked there.
     moved_rows: HashMap<Entity, Entity>,
-    /// New workspaces created by `Place` in this batch, merged so multiple ops
-    /// targeting the same new `(space, virtual_index)` populate one strip.
+    /// New workspaces created by `Place` or `View` in this batch, merged so
+    /// multiple ops targeting the same `(space, virtual_index)` populate one strip.
     created_strips: HashMap<(WorkspaceId, u32), PendingStrip>,
+    /// Single deferred workspace activation for this batch (at most one strip
+    /// can receive `ActiveWorkspaceMarker` in a tick).
+    pending_activation: Option<PendingActivation>,
     /// Space activated by a `View` or kept active by a `MoveWorkspace` earlier
     /// in this batch, overriding stale `ActiveWorkspaceMarker` queries.
     active_space: Option<WorkspaceId>,
     cross_display: HashMap<Entity, InitialColumnWidth>,
     /// Focus commands and marker changes are deferred. Keep the effective
-    /// focus available to later placements and commit the last handoff once.
+    /// focus available to later ops and commit the last handoff once.
     focused: Option<Entity>,
     focus_change: Option<FocusChange>,
     ensure_visible: Option<Entity>,
-    has_placement: bool,
     notify_subscribers: bool,
 }
 
@@ -102,6 +121,44 @@ impl LayoutBatch {
     fn set_focus(&mut self, window: Option<Entity>, raise: bool) {
         self.focused = window;
         self.focus_change = Some(FocusChange { window, raise });
+    }
+
+    fn width_ratio(&self, entity: Entity, windows: &Windows) -> Option<f64> {
+        self.width_shares
+            .get(&entity)
+            .copied()
+            .or_else(|| windows.width_ratio(entity))
+    }
+
+    fn record_width_share(&mut self, entity: Entity, share: f64) {
+        self.width_shares.insert(entity, share);
+        if let Some(keep) = self.placed_floats.get_mut(&entity) {
+            *keep = true;
+        }
+        if let Some(initial) = self.cross_display.get_mut(&entity) {
+            initial.ratio = Some(share);
+        }
+    }
+
+    fn clear_pending_activation(&mut self) {
+        if let Some(activation) = self.pending_activation.take()
+            && let ActivationTarget::Pending(index) = activation.target
+            && let Some(pending) = self.created_strips.get_mut(&(activation.space, index))
+        {
+            pending.activate = None;
+        }
+    }
+
+    fn is_existing_activated(&self, entity: Entity) -> bool {
+        self.pending_activation
+            .as_ref()
+            .is_some_and(|activation| activation.target == ActivationTarget::Existing(entity))
+    }
+
+    fn replaces_space_activation(&self, space: WorkspaceId) -> bool {
+        self.pending_activation
+            .as_ref()
+            .is_some_and(|activation| activation.space == space)
     }
 
     fn finish(
@@ -142,6 +199,22 @@ impl LayoutBatch {
                         focus: pending.focus,
                     },
                 );
+            }
+        }
+
+        if let Some(activation) = self.pending_activation {
+            if let ActivationTarget::Existing(entity) = activation.target
+                && let Ok(mut row) = commands.get_entity(entity)
+            {
+                row.try_insert(ActiveWorkspaceMarker);
+                if activation.snap {
+                    row.try_insert(SnapActivation);
+                }
+            }
+            if !displays.active_displays.contains(activation.display)
+                && let Ok(mut display_cmd) = commands.get_entity(activation.display)
+            {
+                display_cmd.try_insert(ActiveDisplayMarker);
             }
         }
 
@@ -306,10 +379,9 @@ pub(crate) fn answer_layout_waiters(
         if waiter.reply.is_closed() {
             return false;
         }
-        // Wait at least one full frame after arrival so follow-up commands
-        // emitted via `SendMessageTrigger` (e.g. focused `LayoutOp::SetWidth`,
-        // handled on the next frame's PreUpdate) insert their motion markers
-        // before settling.
+        // Wait at least one full frame after arrival so deferred layout ops
+        // (e.g. `ResizeMarker`, `VirtualMoveMarker`, workspace activation, or
+        // cross-display transit) insert their motion markers before settling.
         if (std::mem::take(&mut waiter.first_tick) || moving) && now < waiter.deadline {
             return true;
         }
@@ -342,34 +414,26 @@ pub(crate) fn apply_layout_ops(
         return;
     }
 
-    let has_placement = batches
-        .iter()
-        .flat_map(|(ops, _)| ops)
-        .any(|op| matches!(op, LayoutOp::Place { .. }));
-    let original_focus = has_placement
-        .then(|| windows.focused().map(|(_, entity)| entity))
-        .flatten();
+    let original_focus = windows.focused().map(|(_, entity)| entity);
     let mut batch = LayoutBatch {
         floated: HashSet::new(),
         tiled: HashSet::new(),
-        placed_floats: Vec::new(),
+        placed_floats: HashMap::new(),
         immediate_width_sync: Vec::new(),
+        width_shares: HashMap::new(),
         parked: HashSet::new(),
         moved_rows: HashMap::new(),
         created_strips: HashMap::new(),
+        pending_activation: None,
         active_space: None,
         cross_display: HashMap::new(),
         focused: original_focus,
         focus_change: None,
         ensure_visible: None,
-        has_placement,
         notify_subscribers: false,
     };
     let mut replies = Vec::new();
     for (ops, reply) in batches {
-        // Unmanaged inserts are deferred. Keep the existing per-request
-        // tracking for SetFrame and Place.
-        batch.floated.clear();
         let mut outcomes = reply.as_ref().map(|_| Vec::with_capacity(ops.len()));
         for op in ops {
             let result = apply(
@@ -438,11 +502,7 @@ fn apply(
     match *op {
         LayoutOp::Focus(_) => {
             let entity = entity.expect("Focus names a window");
-            if batch.has_placement {
-                batch.set_focus(Some(entity), true);
-            } else {
-                commands.focus_entity(entity, true);
-            }
+            batch.set_focus(Some(entity), true);
         }
 
         LayoutOp::Swap(_, other) => {
@@ -528,7 +588,6 @@ fn apply(
                 displays,
                 config,
                 batch,
-                commands,
             )?;
         }
 
@@ -541,6 +600,7 @@ fn apply(
             apply_move_workspace(
                 (space, workspace),
                 (to_space, to_workspace),
+                windows,
                 workspaces,
                 displays,
                 batch,
@@ -558,6 +618,25 @@ fn apply(
             if floating {
                 batch.floated.insert(entity);
                 batch.tiled.remove(&entity);
+                let was_placed_float = batch.placed_floats.remove(&entity).is_some();
+                batch.immediate_width_sync.retain(|(e, _)| *e != entity);
+                batch.cross_display.remove(&entity);
+                batch.width_shares.remove(&entity);
+                batch.created_strips.retain(|_, pending| {
+                    pending.strip.remove(entity);
+                    pending.strip.len() > 0 || pending.activate.is_some()
+                });
+                if was_placed_float {
+                    // `entity` still has `Unmanaged::Floating` (its removal was
+                    // deferred), so `On<Add<Unmanaged>>` won't fire to remove it
+                    // from the strip `Place` inserted it into.
+                    for mut item in workspaces.iter_mut() {
+                        if item.strip.contains(entity) {
+                            item.strip.remove(entity);
+                            break;
+                        }
+                    }
+                }
             } else {
                 batch.floated.remove(&entity);
             }
@@ -590,34 +669,6 @@ fn apply(
                 } else {
                     return Err("the window is in no strip".into());
                 };
-            // If this window crossed displays earlier in the batch, carry the
-            // explicit width ratio forward so the delayed cross-display resize
-            // does not overwrite it with the pre-move ratio.
-            if !batch.cross_display.is_empty() {
-                for member in strip_ref.column_members(entity) {
-                    if let Some(initial) = batch.cross_display.get_mut(&member) {
-                        initial.ratio = Some(ratio);
-                    }
-                }
-            }
-            let is_focused = if batch.has_placement {
-                batch.focused == Some(entity)
-            } else {
-                windows
-                    .focused()
-                    .is_some_and(|(_, focused)| focused == entity)
-            };
-            // The interactive resize path (`resize_window`, used by the menubar
-            // width picker) does the real work for the focused window: pixel
-            // size, viewport clamping, stacked siblings, reshuffle.
-            if is_focused {
-                commands.trigger(SendMessageTrigger(Event::Command {
-                    command: Command::Window(Operation::SetWidth(ratio)),
-                }));
-                return Ok(());
-            }
-            // Any other window is resized here, against the usable width of
-            // the display its strip is on, and given that share.
             let Some(viewport) =
                 strip_display.and_then(|display| displays.viewports.viewport(display, config))
             else {
@@ -625,6 +676,14 @@ fn apply(
             };
             let width = round_px(ratio * f64::from(viewport.width()));
             resize_column_width(strip_ref, entity, width, ratio, windows, commands);
+            let members = strip_ref.column_members(entity);
+            if members.is_empty() {
+                batch.record_width_share(entity, ratio);
+            } else {
+                for member in members {
+                    batch.record_width_share(member, ratio);
+                }
+            }
             commands.reshuffle_around(entity);
             batch.notify_subscribers = true;
         }
@@ -696,9 +755,8 @@ fn apply(
                     return Err("one of the windows is missing from its strip".into());
                 };
                 let strip = &mut item.strip;
-                let active = windows
-                    .focused()
-                    .map(|(_, focused)| focused)
+                let active = batch
+                    .focused
                     .filter(|&focused| strip.index_of(focused).ok() == Some(entity_index))
                     .unwrap_or(onto_entity);
                 if strip.toggle_tabbed_display(active).is_none() {
@@ -724,13 +782,17 @@ fn apply(
             if strip.stack(entity).is_err() {
                 return Err("the layout refused the stack".into());
             }
-            if let Some(column) = strip.column(index) {
-                adopt_column_width_share(column, [entity], windows, commands);
+            if let Some(share) = strip
+                .column(index)
+                .and_then(Column::top)
+                .and_then(|master| batch.width_ratio(master, windows))
+            {
+                commands.set_width_share(entity, share);
+                batch.record_width_share(entity, share);
             }
             if tabs != strip.is_tabbed_display(entity) {
-                let active = windows
-                    .focused()
-                    .map(|(_, focused)| focused)
+                let active = batch
+                    .focused
                     .filter(|&focused| strip.index_of(focused).ok() == Some(index))
                     .unwrap_or(onto_entity);
                 strip.toggle_tabbed_display(active);
@@ -836,7 +898,6 @@ fn apply_view(
     displays: &LayoutDisplays,
     config: &Config,
     batch: &mut LayoutBatch,
-    commands: &mut Commands,
 ) -> Result<(), String> {
     let Some(index) = workspace.checked_sub(1) else {
         return Err("workspaces are numbered from 1".into());
@@ -854,7 +915,7 @@ fn apply_view(
             .ok_or("no active workspace")?,
     };
     let info = inspect_view_space(target_space, index, workspaces, displays, batch)?;
-    let (display, dock) = displays
+    let (display, _) = displays
         .viewports
         .get(info.display)
         .map_err(|_| "target display is gone")?;
@@ -876,34 +937,50 @@ fn apply_view(
             index + 1
         ));
     }
-    if info.existing.is_some_and(|(_, is_shown)| is_shown) {
-        return Ok(());
-    }
-    if let Some((entity, _)) = info.existing {
-        if let Ok(mut row) = commands.get_entity(entity) {
-            row.try_insert(ActiveWorkspaceMarker);
-            if snap {
-                row.try_insert(SnapActivation);
-            }
+    if let Some((entity, originally_shown)) = info.existing {
+        let already_shown = batch.is_existing_activated(entity)
+            || (originally_shown && !batch.replaces_space_activation(target_space));
+        if already_shown {
+            return Ok(());
         }
-    } else if let Some(pending) = batch.created_strips.get_mut(&(target_space, index)) {
-        pending.activate = Some(snap);
+        batch.clear_pending_activation();
+        let already_active_in_world = workspaces
+            .get(entity)
+            .is_ok_and(|item| item.active && !batch.moved_rows.contains_key(&entity))
+            && displays.active_displays.contains(info.display);
+        if !already_active_in_world {
+            batch.pending_activation = Some(PendingActivation {
+                space: target_space,
+                target: ActivationTarget::Existing(entity),
+                display: info.display,
+                snap,
+            });
+        }
     } else {
-        let origin = display.actual_display_bounds(dock, config).min;
-        let mut spawned = commands.spawn_layout_strip(
-            LayoutStrip::new(target_space, index),
-            origin,
-            info.display,
-            true,
-        );
-        if snap {
-            spawned.insert(SnapActivation);
+        if batch
+            .created_strips
+            .get(&(target_space, index))
+            .is_some_and(|pending| pending.activate.is_some())
+        {
+            return Ok(());
         }
-    }
-    if !displays.active_displays.contains(info.display)
-        && let Ok(mut display_cmd) = commands.get_entity(info.display)
-    {
-        display_cmd.try_insert(ActiveDisplayMarker);
+        batch.clear_pending_activation();
+        let pending = batch
+            .created_strips
+            .entry((target_space, index))
+            .or_insert_with(|| PendingStrip {
+                strip: LayoutStrip::new(target_space, index),
+                display: info.display,
+                focus: None,
+                activate: None,
+            });
+        pending.activate = Some(snap);
+        batch.pending_activation = Some(PendingActivation {
+            space: target_space,
+            target: ActivationTarget::Pending(index),
+            display: info.display,
+            snap,
+        });
     }
     batch.active_space = Some(target_space);
     Ok(())
@@ -911,6 +988,7 @@ fn apply_view(
 
 fn renumber_strip_space(
     workspaces: &mut RemovableStrips,
+    batch: &mut LayoutBatch,
     space: WorkspaceId,
     changes: &[(u32, u32)],
 ) {
@@ -927,6 +1005,22 @@ fn renumber_strip_space(
         if let Ok(mut item) = workspaces.get_mut(entity) {
             item.strip.virtual_index = number;
         }
+    }
+    let mut pending_updates = Vec::new();
+    for &(old, new) in changes {
+        if let Some(mut pending) = batch.created_strips.remove(&(space, old)) {
+            pending.strip.virtual_index = new;
+            pending_updates.push((old, new, pending));
+        }
+    }
+    for (old, new, pending) in pending_updates {
+        if let Some(activation) = &mut batch.pending_activation
+            && activation.space == space
+            && activation.target == ActivationTarget::Pending(old)
+        {
+            activation.target = ActivationTarget::Pending(new);
+        }
+        batch.created_strips.insert((space, new), pending);
     }
 }
 
@@ -952,9 +1046,125 @@ fn pick_neighbour_strip(
         .map(|item| item.entity)
 }
 
+enum MovingWorkspace {
+    Existing {
+        entity: Entity,
+        from_display: Option<Entity>,
+        was_active: bool,
+        was_shown: bool,
+        fullscreen: bool,
+    },
+    Pending {
+        from_display: Entity,
+    },
+}
+
+struct MoveWorkspaceInfo {
+    source_numbers: Vec<u32>,
+    target_numbers: Vec<u32>,
+    moving: Option<MovingWorkspace>,
+    to_display: Option<Entity>,
+    to_fullscreen: bool,
+}
+
+fn inspect_move_workspace(
+    space: WorkspaceId,
+    from: u32,
+    to_space: WorkspaceId,
+    workspaces: &RemovableStrips,
+    batch: &LayoutBatch,
+) -> MoveWorkspaceInfo {
+    let row_display = |entity: Entity, child_of: Option<&ChildOf>| {
+        batch
+            .moved_rows
+            .get(&entity)
+            .copied()
+            .or_else(|| child_of.map(ChildOf::parent))
+    };
+    let mut info = MoveWorkspaceInfo {
+        source_numbers: Vec::new(),
+        target_numbers: Vec::new(),
+        moving: None,
+        to_display: None,
+        to_fullscreen: false,
+    };
+    for item in workspaces.iter() {
+        let item_space = item.strip.id();
+        let moved_in_batch = batch.moved_rows.contains_key(&item.entity);
+        if item_space == space {
+            info.source_numbers.push(item.strip.virtual_index);
+            if item.strip.virtual_index == from {
+                info.moving = Some(MovingWorkspace::Existing {
+                    entity: item.entity,
+                    from_display: row_display(item.entity, item.child_of),
+                    was_active: item.active && !moved_in_batch,
+                    was_shown: !item.has_previous_position && !moved_in_batch,
+                    fullscreen: item.strip.is_fullscreen(),
+                });
+            }
+        }
+        if item_space == to_space {
+            info.target_numbers.push(item.strip.virtual_index);
+            info.to_fullscreen |= item.strip.is_fullscreen();
+            info.to_display = info
+                .to_display
+                .or_else(|| row_display(item.entity, item.child_of));
+        }
+    }
+    for (&(pending_space, pending_index), pending) in &batch.created_strips {
+        if pending_space == space {
+            info.source_numbers.push(pending_index);
+            if pending_index == from && info.moving.is_none() {
+                info.moving = Some(MovingWorkspace::Pending {
+                    from_display: pending.display,
+                });
+            }
+        }
+        if pending_space == to_space {
+            info.target_numbers.push(pending_index);
+            info.to_display = info.to_display.or(Some(pending.display));
+        }
+    }
+    info
+}
+
+fn move_pending_workspace(
+    (space, from): (WorkspaceId, u32),
+    (to_space, to_number): (WorkspaceId, u32),
+    (from_display, to_display): (Entity, Entity),
+    windows: &Windows,
+    batch: &mut LayoutBatch,
+) {
+    if batch
+        .pending_activation
+        .as_ref()
+        .is_some_and(|a| a.space == space && a.target == ActivationTarget::Pending(from))
+    {
+        batch.clear_pending_activation();
+    }
+    if let Some(mut pending) = batch.created_strips.remove(&(space, from)) {
+        pending.strip.set_id(to_space);
+        pending.strip.virtual_index = to_number;
+        pending.display = to_display;
+        pending.activate = None;
+        for window in pending.strip.all_windows() {
+            let ratio = batch.width_ratio(window, windows);
+            batch
+                .cross_display
+                .entry(window)
+                .or_insert(InitialColumnWidth {
+                    display: from_display,
+                    ratio,
+                });
+        }
+        batch.created_strips.insert((to_space, to_number), pending);
+    }
+}
+
 fn apply_move_workspace(
     (space, workspace): (WorkspaceId, u32),
     (to_space, to_workspace): (WorkspaceId, u32),
+    windows: &Windows,
     workspaces: &mut RemovableStrips,
     displays: &LayoutDisplays,
     batch: &mut LayoutBatch,
@@ -964,50 +1174,22 @@ fn apply_move_workspace(
         return Err("workspaces are numbered from 1".into());
     };
 
-    let row_display = |entity: Entity, child_of: Option<&ChildOf>| {
-        batch
-            .moved_rows
-            .get(&entity)
-            .copied()
-            .or_else(|| child_of.map(ChildOf::parent))
-    };
-
-    let mut source_numbers = Vec::new();
-    let mut target_numbers = Vec::new();
-    let mut moving = None;
-    let mut to_display = None;
-    let mut to_fullscreen = false;
-
-    for item in workspaces.iter() {
-        let item_space = item.strip.id();
-        let moved_in_batch = batch.moved_rows.contains_key(&item.entity);
-        if item_space == space {
-            source_numbers.push(item.strip.virtual_index);
-            if item.strip.virtual_index == from {
-                moving = Some((
-                    item.entity,
-                    row_display(item.entity, item.child_of),
-                    item.active && !moved_in_batch,
-                    !item.has_previous_position && !moved_in_batch,
-                    item.strip.is_fullscreen(),
-                ));
-            }
-        }
-        if item_space == to_space {
-            target_numbers.push(item.strip.virtual_index);
-            to_fullscreen |= item.strip.is_fullscreen();
-            to_display = to_display.or_else(|| row_display(item.entity, item.child_of));
-        }
-    }
-
-    let Some((moved_entity, from_display, was_active, was_shown, moving_fullscreen)) = moving
-    else {
+    let info = inspect_move_workspace(space, from, to_space, workspaces, batch);
+    let Some(moving) = info.moving else {
         return Err(format!("workspace {workspace} of space {space} is gone"));
     };
-    if moving_fullscreen || to_fullscreen {
+    let (from_display, moving_fullscreen) = match moving {
+        MovingWorkspace::Existing {
+            from_display,
+            fullscreen,
+            ..
+        } => (from_display, fullscreen),
+        MovingWorkspace::Pending { from_display } => (Some(from_display), false),
+    };
+    if moving_fullscreen || info.to_fullscreen {
         return Err("cannot move a fullscreen workspace".into());
     }
-    let (Some(from_display), Some(to_display)) = (from_display, to_display) else {
+    let (Some(from_display), Some(to_display)) = (from_display, info.to_display) else {
         return Err(format!("no display for space {to_space}"));
     };
     if to_space == space && from == to {
@@ -1022,47 +1204,68 @@ fn apply_move_workspace(
         .map_err(str::to_string)?;
     }
 
-    let target_slice = (to_space != space).then_some(target_numbers.as_slice());
-    let Some(plan) = workspace_move(&source_numbers, from, target_slice, to) else {
+    let target_slice = (to_space != space).then_some(info.target_numbers.as_slice());
+    let Some(plan) = workspace_move(&info.source_numbers, from, target_slice, to) else {
         return Err(format!(
             "cannot move workspace {workspace} of space {space} to {to_workspace}"
         ));
     };
 
     if target_slice.is_none() {
-        renumber_strip_space(workspaces, space, &plan.source);
+        renumber_strip_space(workspaces, batch, space, &plan.source);
         batch.notify_subscribers = true;
         return Ok(());
     }
 
-    let neighbour = was_shown
-        .then(|| pick_neighbour_strip(workspaces, space, moved_entity, from))
-        .flatten();
-    renumber_strip_space(workspaces, to_space, &plan.target);
-    if let Ok(mut item) = workspaces.get_mut(moved_entity) {
-        item.strip.set_id(to_space);
-        item.strip.virtual_index = plan.moved;
-    }
-    batch.moved_rows.insert(moved_entity, to_display);
-    if was_active {
-        batch.active_space = Some(space);
-    }
+    renumber_strip_space(workspaces, batch, to_space, &plan.target);
+    match moving {
+        MovingWorkspace::Existing {
+            entity: moved_entity,
+            was_active,
+            was_shown,
+            ..
+        } => {
+            if batch.is_existing_activated(moved_entity) {
+                batch.clear_pending_activation();
+            }
+            let neighbour = was_shown
+                .then(|| pick_neighbour_strip(workspaces, space, moved_entity, from))
+                .flatten();
+            if let Ok(mut item) = workspaces.get_mut(moved_entity) {
+                item.strip.set_id(to_space);
+                item.strip.virtual_index = plan.moved;
+            }
+            batch.moved_rows.insert(moved_entity, to_display);
+            if was_active {
+                batch.active_space = Some(space);
+            }
 
-    let request = CrossDisplayWorkspaceMove {
-        moved: moved_entity,
-        from_space: space,
-        from_display,
-        to_space,
-        to_display,
-        target_number: plan.moved,
-        was_active,
-        was_shown,
-        refill_first: plan.refill_first,
-        neighbour,
-    };
-    commands.queue(move |world: &mut World| {
-        finish_cross_display_workspace_move(world, request);
-    });
+            let request = CrossDisplayWorkspaceMove {
+                moved: moved_entity,
+                from_space: space,
+                from_display,
+                to_space,
+                to_display,
+                target_number: plan.moved,
+                was_active,
+                was_shown,
+                refill_first: plan.refill_first,
+                neighbour,
+            };
+            commands.queue(move |world: &mut World| {
+                finish_cross_display_workspace_move(world, request);
+            });
+        }
+        MovingWorkspace::Pending { from_display } => {
+            move_pending_workspace(
+                (space, from),
+                (to_space, plan.moved),
+                (from_display, to_display),
+                windows,
+                batch,
+            );
+        }
+    }
     batch.notify_subscribers = true;
     Ok(())
 }
@@ -1131,6 +1334,7 @@ enum PlaceTargetKind {
     },
     Pending {
         len: usize,
+        active: bool,
     },
     CreateNew,
 }
@@ -1143,13 +1347,17 @@ struct PlaceTarget {
 impl PlaceTarget {
     fn len(&self) -> usize {
         match self.kind {
-            PlaceTargetKind::Existing { len, .. } | PlaceTargetKind::Pending { len } => len,
+            PlaceTargetKind::Existing { len, .. } | PlaceTargetKind::Pending { len, .. } => len,
             PlaceTargetKind::CreateNew => 0,
         }
     }
 
     fn is_active(&self) -> bool {
-        matches!(self.kind, PlaceTargetKind::Existing { active: true, .. })
+        matches!(
+            self.kind,
+            PlaceTargetKind::Existing { active: true, .. }
+                | PlaceTargetKind::Pending { active: true, .. }
+        )
     }
 }
 
@@ -1233,8 +1441,10 @@ fn resolve_place_target(
         display = display.or_else(|| effective_row_display(item.entity, item.child_of, batch));
         if item.strip.virtual_index == target_index {
             let moved = batch.moved_rows.contains_key(&item.entity);
-            let active = item.active && !moved;
-            let park_target = !active
+            let active = (item.active && !moved && !batch.replaces_space_activation(space))
+                || batch.is_existing_activated(item.entity);
+            let park_target = !item.active
+                && !active
                 && !item.has_previous_position
                 && !moved
                 && !displays.selected.contains(item.entity);
@@ -1266,6 +1476,7 @@ fn resolve_place_target(
     } else if let Some(pending) = batch.created_strips.get(&(space, target_index)) {
         PlaceTargetKind::Pending {
             len: pending.strip.len(),
+            active: pending.activate.is_some(),
         }
     } else {
         if config.renumber_workspaces() && target_index != next_number {
@@ -1301,7 +1512,8 @@ fn resolve_place_source(
         let column = item.strip.get(from).map_err(|_| "source column is gone")?;
         let is_stack = column.window_iter().count() > 1;
         let moved = batch.moved_rows.contains_key(&item.entity);
-        let active = item.active && !moved;
+        let active = (item.active && !moved && !batch.replaces_space_activation(item.strip.id()))
+            || batch.is_existing_activated(item.entity);
         let source_focus = batch.focused.filter(|_| active);
         let moved_focus =
             source_focus.filter(|focused| column.window_iter().any(|member| member == *focused));
@@ -1380,7 +1592,9 @@ fn resolve_place_onto(
         if matches!(column, Column::Fullscren(_)) {
             return Err("cannot place a column in or out of a fullscreen strip".into());
         }
-        Ok(column.top().and_then(|master| windows.width_ratio(master)))
+        Ok(column
+            .top()
+            .and_then(|master| batch.width_ratio(master, windows)))
     };
     let share = match *target_kind {
         PlaceTargetKind::Existing {
@@ -1491,9 +1705,10 @@ fn apply_place(
                 }
                 return Ok(());
             }
-            (Some(SourceLocation::Pending { key, from, .. }), PlaceTargetKind::Pending { len })
-                if *key == (request.space, target_index) =>
-            {
+            (
+                Some(SourceLocation::Pending { key, from, .. }),
+                PlaceTargetKind::Pending { len, .. },
+            ) if *key == (request.space, target_index) => {
                 let slot = request.index.unwrap_or_else(|| len.saturating_sub(1));
                 if slot >= *len {
                     return Err("column index is outside the destination".into());
@@ -1563,7 +1778,7 @@ fn apply_place(
                 .batch
                 .created_strips
                 .get(key)
-                .is_some_and(|pending| pending.strip.len() == 0)
+                .is_some_and(|pending| pending.strip.len() == 0 && pending.activate.is_none())
             {
                 env.batch.created_strips.remove(key);
             }
@@ -1624,6 +1839,7 @@ fn apply_place(
         }
         if let Some(share) = onto_share {
             env.commands.set_width_share(request.entity, share);
+            env.batch.record_width_share(request.entity, share);
         }
         env.commands.clear_full_width(request.entity);
         if target.is_active() {
@@ -1669,6 +1885,9 @@ fn apply_place(
                         focus: Some(request.entity),
                         activate: None,
                     });
+                if pending.focus.is_none() {
+                    pending.focus = Some(request.entity);
+                }
                 pending.strip.insert_column(slot, column, tabbed);
             }
         }
@@ -1678,7 +1897,11 @@ fn apply_place(
         env.batch.tiled.insert(request.entity);
         env.batch
             .placed_floats
-            .push((request.entity, onto_target.is_some()));
+            .insert(request.entity, onto_target.is_some());
+    } else if onto_target.is_some()
+        && let Some(keep) = env.batch.placed_floats.get_mut(&request.entity)
+    {
+        *keep = true;
     }
 
     // Hand focus off when moving focus out of an active workspace.
@@ -1714,7 +1937,7 @@ fn apply_place(
     } else if let Some(src_display) = source.as_ref().map(SourceLocation::display) {
         if src_display != target.display {
             for &member in &members {
-                let ratio = onto_share.or_else(|| windows.width_ratio(member));
+                let ratio = onto_share.or_else(|| env.batch.width_ratio(member, windows));
                 env.batch
                     .cross_display
                     .entry(member)

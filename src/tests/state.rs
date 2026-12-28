@@ -2741,9 +2741,8 @@ fn layout_waiter_observes_motion_from_focused_set_width() {
         answer_within(&mut harness, &applied, 1),
         Some(Response::Applied(vec![OpOutcome::Applied]))
     );
-    // Focused SetWidth dispatches Event::Command via SendMessageTrigger for the
-    // next frame; the first_tick grace frame ensures the resulting ResizeMarker
-    // keeps the waiter parked until the resize animation settles.
+    // Focused SetWidth inserts ResizeMarker immediately; the waiter stays
+    // parked until the resize animation settles.
     assert_eq!(answer_within(&mut harness, &settled, 2), None);
     harness.advance(Duration::from_secs(1));
     assert_eq!(settled.try_recv().ok(), Some(Response::LayoutWaitComplete));
@@ -5469,4 +5468,184 @@ fn test_virtual_move_south_crosses_gap_without_auto_create() {
     assert_eq!(workspace_numbers(harness.world()), vec![1, 4]);
     let state = extract_query_state(harness.world()).expect("query state extraction");
     assert_eq!(state.active.virtual_workspace_number, Some(4));
+}
+
+#[test]
+fn test_layout_batch_focused_set_width_followed_by_focus_resizes_named_window() {
+    use crate::tests::harness::TestHarness;
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(std::time::Duration::from_millis(200));
+    let before_1 = width_share(&mut harness, 1);
+
+    apply_layout(
+        &mut harness,
+        vec![
+            LayoutOp::SetWidth {
+                window: 0,
+                ratio: 0.75,
+            },
+            LayoutOp::Focus(1),
+        ],
+    );
+    harness.advance(std::time::Duration::from_millis(500));
+
+    assert!(
+        (width_share(&mut harness, 0) - 0.75).abs() < 0.02,
+        "window 0 must keep its requested 0.75 width share"
+    );
+    assert!(
+        (width_share(&mut harness, 1) - before_1).abs() < 0.02,
+        "window 1 must not be resized by window 0's SetWidth"
+    );
+    let state = extract_query_state(harness.world()).expect("query state");
+    assert_eq!(state.active.focused_window_id, Some(1));
+}
+
+#[test]
+fn test_layout_batch_place_float_then_set_floating_stays_floating_and_unstripped() {
+    use crate::ecs::Unmanaged;
+    use crate::tests::harness::{TestHarness, find_window_entity};
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(std::time::Duration::from_millis(200));
+    apply_layout(
+        &mut harness,
+        vec![LayoutOp::SetFloating {
+            window: 1,
+            floating: true,
+        }],
+    );
+
+    apply_layout(
+        &mut harness,
+        vec![
+            place(1, 1, Some(0), None),
+            LayoutOp::SetFloating {
+                window: 1,
+                floating: true,
+            },
+        ],
+    );
+    let world = harness.world();
+    let e1 = find_window_entity(1, world);
+    assert!(
+        matches!(world.get::<Unmanaged>(e1), Some(Unmanaged::Floating)),
+        "window floated after Place in the same batch must remain floating"
+    );
+    assert!(
+        !world
+            .query::<&LayoutStrip>()
+            .iter(world)
+            .any(|strip| strip.contains(e1)),
+        "window floated after Place in the same batch must not linger in any strip"
+    );
+}
+
+#[test]
+fn test_layout_batch_view_new_workspace_then_place_merges_into_one_strip() {
+    use crate::tests::harness::TestHarness;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(std::time::Duration::from_millis(200));
+
+    apply_layout(&mut harness, vec![view(None, 2), place(1, 2, None, None)]);
+    assert_eq!(workspace_numbers(harness.world()), vec![1, 2]);
+    let state = extract_query_state(harness.world()).expect("query state");
+    assert_eq!(state.active.virtual_workspace_number, Some(2));
+    assert_eq!(
+        boards(&mut harness),
+        vec![(
+            crate::tests::TEST_DISPLAY_ID,
+            vec![(1, false, vec![vec![0]]), (2, true, vec![vec![1]])]
+        )]
+    );
+}
+
+#[test]
+fn test_layout_batch_view_twice_keeps_final_workspace_active() {
+    use crate::tests::harness::TestHarness;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(std::time::Duration::from_millis(200));
+    apply_layout(&mut harness, vec![place(1, 2, None, None)]);
+
+    // Viewing workspace 2 then workspace 1 in one batch must end on workspace 1
+    // without inserting two ActiveWorkspaceMarkers in the same tick.
+    apply_layout(&mut harness, vec![view(None, 2), view(None, 1)]);
+    let state = extract_query_state(harness.world()).expect("query state");
+    assert_eq!(state.active.virtual_workspace_number, Some(1));
+}
+
+#[test]
+fn test_layout_batch_set_width_then_cross_display_place_carries_new_share() {
+    use crate::tests::harness::find_window_entity;
+    use crate::tests::{EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = two_displays(EXT_DISPLAY_WIDTH);
+    apply_layout(
+        &mut harness,
+        vec![
+            LayoutOp::SetWidth {
+                window: 0,
+                ratio: 0.75,
+            },
+            LayoutOp::Place {
+                window: 0,
+                space: EXT_WORKSPACE_ID,
+                workspace: 1,
+                index: Some(0),
+                onto: None,
+            },
+        ],
+    );
+    harness.advance(std::time::Duration::from_millis(900));
+    let e0 = find_window_entity(0, harness.world());
+    let width = harness
+        .world()
+        .get::<crate::manager::Window>(e0)
+        .expect("window 0")
+        .frame()
+        .width();
+    assert_eq!(
+        width,
+        crate::util::round_px(f64::from(EXT_DISPLAY_WIDTH) * 0.75),
+        "cross-display Place must carry SetWidth share from earlier in the same batch"
+    );
+}
+
+#[test]
+fn test_layout_batch_place_float_then_place_onto_keeps_onto_width_share() {
+    use crate::tests::harness::TestHarness;
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(std::time::Duration::from_millis(200));
+    apply_layout(
+        &mut harness,
+        vec![
+            LayoutOp::SetWidth {
+                window: 0,
+                ratio: 0.75,
+            },
+            LayoutOp::SetFloating {
+                window: 1,
+                floating: true,
+            },
+        ],
+    );
+    harness.advance(std::time::Duration::from_millis(400));
+
+    apply_layout(
+        &mut harness,
+        vec![place(1, 1, None, None), place(1, 1, None, Some(0))],
+    );
+    harness.advance(std::time::Duration::from_millis(400));
+    assert!(
+        (width_share(&mut harness, 1) - 0.75).abs() < 0.02,
+        "re-placing a just-tiled float onto a column must preserve the target's width share"
+    );
 }

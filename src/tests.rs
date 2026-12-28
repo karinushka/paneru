@@ -13,6 +13,7 @@ mod position_writes;
 mod session_restore;
 mod setups;
 mod state;
+mod swipe;
 mod tabbed_display;
 mod tabs;
 mod tiling;

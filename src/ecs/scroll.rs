@@ -402,9 +402,7 @@ fn swipe_gesture(
                 touchpad_up = false;
                 total_delta = 0.0;
             }
-            Event::TouchpadUp => {
-                touchpad_up = true;
-            }
+            Event::TouchpadUp => touchpad_up = true,
             Event::Scroll { delta } if delta.is_finite() => {
                 total_delta += *delta * scroll_scale;
                 has_scroll_event = true;
@@ -430,7 +428,10 @@ fn swipe_gesture(
         }
     }
 
-    if !touchpad_down && !touchpad_up && !has_scroll_event {
+    // A full-screen window fills its Space, so there is nothing to scroll.
+    if active_display.fullscreen().is_some()
+        || (!touchpad_down && !touchpad_up && !has_scroll_event)
+    {
         return;
     }
 

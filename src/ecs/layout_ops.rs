@@ -18,10 +18,11 @@ use bevy::ecs::system::{Commands, Query, Res, ResMut, SystemParam};
 use bevy::ecs::world::World;
 use bevy::platform::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-use tracing::{debug, info};
+use tracing::debug;
 
 use crate::commands::{Command, MoveFocus, schedule_cross_display_resize};
 use crate::config::Config;
+use crate::ecs::display::convert_widths;
 use crate::ecs::drag::ColumnInTransit;
 use crate::ecs::layout::{
     Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, RemovableStrips,
@@ -33,12 +34,12 @@ use crate::ecs::workspace::{
     finish_cross_display_workspace_move,
 };
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, DroppedResize, FocusedMarker,
-    RepositionMarker, ReshuffleAroundMarker, ResizeAnchor, ResizeMarker, Scrolling,
-    SelectedVirtualMarker, SpawnCommandsExt, Unmanaged, WidthRatio,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, FocusedMarker, RepositionMarker,
+    ReshuffleAroundMarker, ResizeAnchor, Scrolling, SelectedVirtualMarker, SpawnCommandsExt,
+    Unmanaged,
 };
 use crate::events::{Event, Reply};
-use crate::manager::{Display, Origin, Size, Window, WindowManager};
+use crate::manager::{Origin, Size, WindowManager};
 use crate::platform::{WinID, WorkspaceId};
 use crate::types::wire::{OpOutcome, Response};
 use crate::util::round_px;
@@ -1985,52 +1986,5 @@ fn set_floating(
     {
         item.strip.append(entity);
         commands.reshuffle_around(entity);
-    }
-}
-
-/// Gives `windows`, arriving on `display` from another, their width there for
-/// their [`WidthRatio`], at once: their height is the new display's layout's
-/// to set, and a `ResizeMarker` would fight it with a height of its own. A
-/// resize under way is dropped, its target being of the display they left.
-/// `path` names what moved them, for the log.
-pub(crate) fn convert_widths(world: &mut World, windows: &[Entity], display: Entity, path: &str) {
-    if windows.is_empty() {
-        return;
-    }
-    let Some(found) = world.get::<Display>(display) else {
-        return;
-    };
-    let (display_id, display_width) = (
-        found.id(),
-        found
-            .actual_display_bounds(
-                world.get::<DockPosition>(display),
-                world.resource::<Config>(),
-            )
-            .width(),
-    );
-    if display_width <= 0 {
-        return;
-    }
-    for &window in windows {
-        let Ok(mut entity) = world.get_entity_mut(window) else {
-            continue;
-        };
-        let Some(share) = entity.get::<WidthRatio>().map(|share| share.0) else {
-            continue;
-        };
-        let width = round_px(share * f64::from(display_width)).max(1);
-        if entity.take::<ResizeMarker>().is_some() {
-            entity.insert(DroppedResize);
-        }
-        let id = entity.get::<Window>().map(|window| window.id());
-        if let Some(mut bounds) = entity.get_mut::<Bounds>()
-            && bounds.0.x != width
-        {
-            bounds.0.x = width;
-        }
-        info!(
-            "width: window {id:?} share {share:.3} -> {width} px on display {display_id} ({path})"
-        );
     }
 }

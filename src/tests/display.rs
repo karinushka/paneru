@@ -2915,14 +2915,6 @@ fn assert_hotplug_width_and_order(world: &mut World, expected_width: i32) {
         second_x >= first_x + expected_width - 2,
         "columns must not overlap after resizing"
     );
-    assert_eq!(
-        world
-            .query::<&crate::ecs::display::OrphanedWindowWidths>()
-            .iter(world)
-            .count(),
-        0,
-        "all temporary width snapshots must be consumed"
-    );
     for id in [100, 101] {
         assert_hotplug_window_width(world, id, expected_width);
     }
@@ -3221,7 +3213,7 @@ fn test_hotplug_reparents_a_surviving_space_once() {
     assert_eq!(
         harness
             .world()
-            .query::<&crate::ecs::display::OrphanedWindowWidths>()
+            .query_filtered::<&LayoutStrip, With<crate::ecs::Timeout>>()
             .iter(harness.app.world())
             .count(),
         1
@@ -3244,7 +3236,7 @@ fn test_hotplug_reparents_a_surviving_space_once() {
     assert_eq!(
         harness
             .world()
-            .query::<&crate::ecs::display::OrphanedWindowWidths>()
+            .query_filtered::<&LayoutStrip, With<crate::ecs::Timeout>>()
             .iter(harness.app.world())
             .count(),
         0
@@ -3331,13 +3323,6 @@ fn test_hotplug_consumes_each_width_once_when_windows_arrive_late() {
     let world = harness.world();
     let entity = find_window_entity(100, world);
     assert!((world.get::<Window>(entity).expect("window").frame().width() - expected).abs() <= 2);
-    assert_eq!(
-        world
-            .query::<&crate::ecs::display::OrphanedWindowWidths>()
-            .iter(world)
-            .count(),
-        0
-    );
     harness
         .mock_state
         .update_window(101, |window| window.workspace_id = TEST_WORKSPACE_ID);
@@ -3350,19 +3335,12 @@ fn test_hotplug_consumes_each_width_once_when_windows_arrive_late() {
         );
         assert_on_workspace!(world, id, TEST_WORKSPACE_ID);
     }
-    assert_eq!(
-        world
-            .query::<&crate::ecs::display::OrphanedWindowWidths>()
-            .iter(world)
-            .count(),
-        0
-    );
 }
 
 #[test]
-fn test_hotplug_width_snapshot_expires_with_unresolved_orphan() {
+fn test_hotplug_orphan_timeout_expires_and_adopts_with_rescaled_widths() {
     let mut harness = hotplug_harness(hotplug_config(false));
-    set_hotplug_widths(&mut harness, 0.5);
+    let expected = set_hotplug_widths(&mut harness, 0.5);
     harness.mock_state.remove_display(EXT_DISPLAY_ID);
     harness.world().write_message(Event::SpaceDestroyed {
         space_id: EXT_WORKSPACE_ID,
@@ -3374,7 +3352,7 @@ fn test_hotplug_width_snapshot_expires_with_unresolved_orphan() {
     let world = harness.world();
     assert_eq!(
         world
-            .query::<&crate::ecs::display::OrphanedWindowWidths>()
+            .query_filtered::<&LayoutStrip, With<crate::ecs::Timeout>>()
             .iter(world)
             .count(),
         1
@@ -3383,11 +3361,25 @@ fn test_hotplug_width_snapshot_expires_with_unresolved_orphan() {
     let world = harness.world();
     assert_eq!(
         world
-            .query::<&crate::ecs::display::OrphanedWindowWidths>()
+            .query_filtered::<&LayoutStrip, With<crate::ecs::Timeout>>()
             .iter(world)
             .count(),
         0
     );
+    assert_eq!(
+        world
+            .query_filtered::<&LayoutStrip, With<crate::ecs::display::OrphanTimeoutExpired>>()
+            .iter(world)
+            .count(),
+        0
+    );
+    for id in [100, 101] {
+        let entity = find_window_entity(id, world);
+        assert!(
+            (world.get::<Window>(entity).expect("window").frame().width() - expected).abs() <= 2
+        );
+        assert_on_workspace!(world, id, TEST_WORKSPACE_ID);
+    }
 }
 
 const THIRD_DISPLAY_ID: u32 = 3;

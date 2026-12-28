@@ -27,13 +27,13 @@ use crate::commands::{
     get_window_in_direction,
 };
 use crate::config::Config;
+use crate::ecs::display::convert_widths;
 use crate::ecs::drag::{ColumnInTransit, WindowDrag};
 use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{
     LayoutStrip, PARKED_STRIP_SLIVER, compensate_left_removal, origin_exposing,
     remove_left_column_width, shift_origin_after_left_removal, strip_origin_for_window,
 };
-use crate::ecs::layout_ops::convert_widths;
 use crate::ecs::overview::OverviewInput;
 use crate::ecs::params::{ActiveDisplay, WindowCtx, Windows};
 use crate::ecs::{
@@ -1343,11 +1343,7 @@ fn adopt_orphans(
             continue;
         }
         if let Ok(mut entity) = world.get_entity_mut(row) {
-            entity.remove::<(
-                Timeout,
-                crate::ecs::display::OrphanTimeoutExpired,
-                crate::ecs::display::OrphanedWindowWidths,
-            )>();
+            entity.remove::<(Timeout, crate::ecs::display::OrphanTimeoutExpired)>();
         }
         let windows = rehome_row(world, row, to_space, to_display, number);
         if focused.is_some_and(|focused| windows.contains(&focused)) {
@@ -1390,11 +1386,6 @@ fn adopt_orphans(
 /// A workspace an orphan found its display again, not by `rehome_row`: its
 /// windows take their share of the new display's width, as `rehome_row`'s do.
 pub(crate) fn rescale_reparented(world: &mut World, row: Entity, to_display: Entity) {
-    if let Ok(mut entity) = world.get_entity_mut(row) {
-        let _ = entity.take::<crate::ecs::display::OrphanedWindowWidths>();
-    } else {
-        return;
-    }
     let Some(windows) = world
         .get::<LayoutStrip>(row)
         .filter(|strip| !strip.is_fullscreen())

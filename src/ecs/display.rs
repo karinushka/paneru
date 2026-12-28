@@ -25,17 +25,17 @@ use crate::config::Config;
 use crate::ecs::layout::{LayoutStrip, PARKED_STRIP_SLIVER};
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker,
-    FocusedMarker, Initializing, LayoutPosition, ManualStripOffset, NativeFullscreenMarker,
-    Position, ReadDisplayProperties, ReparkSuppressed, RepositionMarker, ResizeMarker, Scrolling,
-    SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged,
-    VerifyWindowPosition, VerifyWindowSize, WidthRatio,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, DroppedResize,
+    EnsureVisibleMarker, FocusedMarker, Initializing, LayoutPosition, ManualStripOffset,
+    NativeFullscreenMarker, Position, ReadDisplayProperties, ReparkSuppressed, RepositionMarker,
+    ResizeMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Timeout,
+    Unmanaged, VerifyWindowPosition, VerifyWindowSize, WidthRatio,
 };
 use crate::events::Event;
 use crate::manager::{Display, Window, WindowManager, irect_from};
 use crate::platform::{PlatformCallbacks, WinID, WorkspaceId};
 use crate::util::{read_screen_property, round_px};
-use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
+use bevy::ecs::entity::EntityHashSet;
 use bevy::ecs::resource::Resource;
 
 const ORPHANED_SPACES_TIMEOUT_SEC: u64 = 30;
@@ -50,112 +50,103 @@ const DISPLAY_RETRY_DELAYS: [Duration; 4] = [
     Duration::from_secs(4),
 ];
 
-/// Width shares awaiting an orphan's destination. Owned by the strip so its
-/// existing 30-second timeout also bounds this snapshot's lifetime.
-#[derive(Component)]
-pub(crate) struct OrphanedWindowWidths(EntityHashMap<f64>);
-
 /// Marks a non-fullscreen orphaned strip whose wait [`Timeout`] has finished.
 /// Removing `Timeout` on expiry keeps `timeout_ticker` idle while
 /// `find_orphaned_workspaces` (1 Hz) still sees that fallback adoption is due.
 #[derive(Component)]
 pub(crate) struct OrphanTimeoutExpired;
 
-fn strip_width_ratios(world: &World, strip: &LayoutStrip) -> EntityHashMap<f64> {
-    if strip.is_fullscreen() {
-        return EntityHashMap::default();
-    }
-    strip
-        .all_windows()
-        .into_iter()
-        .filter(|entity| world.get::<Unmanaged>(*entity).is_none())
-        .filter_map(|entity| {
-            world
-                .get::<WidthRatio>(entity)
-                .map(|share| (entity, share.0))
-        })
-        .collect()
+enum InFlightResizePolicy {
+    /// Keep any active `ResizeMarker` and adjust its target width in place
+    /// (same-display viewport width change, e.g. Dock auto-hide).
+    UpdateInPlace,
+    /// Drop any active `ResizeMarker` (marking `DroppedResize`) and cancel
+    /// `AwaitResize` because their target belongs to a previous display,
+    /// then write the new width directly into `Bounds`.
+    DropAndApplyBounds,
 }
 
-fn remember_strip_widths(world: &mut World, strip_entity: Entity) {
-    // SpaceDestroyed and DisplayRemoved can both orphan a strip in one frame.
-    if world.get::<OrphanedWindowWidths>(strip_entity).is_some() {
-        return;
-    }
-    let Some(strip) = world.get::<LayoutStrip>(strip_entity) else {
-        return;
-    };
-    let ratios = strip_width_ratios(world, strip);
-    if !ratios.is_empty() {
-        world
-            .entity_mut(strip_entity)
-            .insert(OrphanedWindowWidths(ratios));
-    }
-}
-
-fn take_migrating_widths(
+fn rescale_window_widths(
     world: &mut World,
-    source: Entity,
-    target: Entity,
-    windows: &EntityHashSet,
-) -> EntityHashMap<f64> {
-    let saved = world.entity_mut(source).take::<OrphanedWindowWidths>();
-    let was_orphan = saved.is_some();
-    let mut ratios = saved.map_or_else(
-        || {
-            let Some(parent) = world.get::<ChildOf>(source).map(ChildOf::parent) else {
-                return EntityHashMap::default();
-            };
-            if parent == target {
-                return EntityHashMap::default();
-            }
-            world
-                .get::<LayoutStrip>(source)
-                .map_or_else(EntityHashMap::default, |strip| {
-                    strip_width_ratios(world, strip)
-                })
-        },
-        |saved| saved.0,
-    );
-    let moved = windows
-        .iter()
-        .filter_map(|entity| ratios.remove(entity).map(|ratio| (*entity, ratio)))
-        .collect();
-    if was_orphan && !ratios.is_empty() {
-        world
-            .entity_mut(source)
-            .insert(OrphanedWindowWidths(ratios));
+    windows: &[Entity],
+    viewport_width: i32,
+    policy: InFlightResizePolicy,
+    log_context: Option<(CGDirectDisplayID, &str)>,
+) {
+    if windows.is_empty() || viewport_width <= 0 {
+        return;
     }
-    moved
+    for &window in windows {
+        let Ok(mut entity) = world.get_entity_mut(window) else {
+            continue;
+        };
+        if entity.contains::<Unmanaged>() {
+            continue;
+        }
+        let Some(share) = entity
+            .get::<WidthRatio>()
+            .map(|share| share.0)
+            .filter(|share| share.is_finite() && *share > 0.0)
+        else {
+            continue;
+        };
+        let width = round_px(share * f64::from(viewport_width)).max(1);
+        match policy {
+            InFlightResizePolicy::UpdateInPlace => {
+                if let Some(mut resize) = entity.get_mut::<ResizeMarker>() {
+                    if resize.0.x != width {
+                        resize.0.x = width;
+                    }
+                    continue;
+                }
+            }
+            InFlightResizePolicy::DropAndApplyBounds => {
+                if entity.take::<ResizeMarker>().is_some() {
+                    entity.insert(DroppedResize);
+                }
+                entity.remove::<AwaitResize>();
+            }
+        }
+        let id = entity.get::<Window>().map(|window| window.id());
+        if let Some(mut bounds) = entity.get_mut::<Bounds>()
+            && bounds.0.x != width
+        {
+            bounds.0.x = width;
+        }
+        if let Some((display_id, path)) = log_context {
+            info!(
+                "width: window {id:?} share {share:.3} -> {width} px on display {display_id} ({path})"
+            );
+        }
+    }
 }
 
-fn apply_width_ratios(world: &mut World, display_entity: Entity, ratios: EntityHashMap<f64>) {
-    let Some(display) = world.get::<Display>(display_entity) else {
+/// Gives `windows`, arriving on `display` from another, their width there for
+/// their [`WidthRatio`], at once: their height is the new display's layout's
+/// to set, and a `ResizeMarker` would fight it with a height of its own. A
+/// resize under way is dropped, its target being of the display they left.
+/// `path` names what moved them, for the log.
+pub(crate) fn convert_widths(world: &mut World, windows: &[Entity], display: Entity, path: &str) {
+    if windows.is_empty() {
+        return;
+    }
+    let Some(found) = world.get::<Display>(display) else {
         return;
     };
-    let width = display
+    let display_id = found.id();
+    let display_width = found
         .actual_display_bounds(
-            world.get::<DockPosition>(display_entity),
+            world.get::<DockPosition>(display),
             world.resource::<Config>(),
         )
         .width();
-    if width <= 0 {
-        return;
-    }
-    for (entity, ratio) in ratios {
-        if world.get::<Unmanaged>(entity).is_some() {
-            continue;
-        }
-        let Some(size) = world.get::<Bounds>(entity).map(|bounds| bounds.0) else {
-            continue;
-        };
-        let size = world
-            .get::<ResizeMarker>(entity)
-            .map_or(size, |resize| resize.0);
-        world
-            .commands()
-            .resize_entity(entity, size.with_x(round_px(ratio * f64::from(width))));
-    }
+    rescale_window_widths(
+        world,
+        windows,
+        display_width,
+        InFlightResizePolicy::DropAndApplyBounds,
+        Some((display_id, path)),
+    );
 }
 
 #[derive(Default, Resource)]
@@ -668,23 +659,60 @@ fn migrate_moved_windows_to_space(
 
     for (src_entity, src_space_id, _, moved_in_src) in source_groups {
         affected_source_spaces.insert(src_space_id);
-        let ratios = take_migrating_widths(world, src_entity, display_entity, &moved_in_src);
-        let mut extracted = LayoutStrip::new(target_space_id, 0);
-        if let Some(mut src_strip) = world.get_mut::<LayoutStrip>(src_entity) {
-            src_strip.extract_windows_into(&moved_in_src, &mut extracted);
-        }
-        if extracted.len() > 0 {
-            place_extracted_strip(
-                world,
-                display_entity,
-                display_bounds,
-                viewport,
-                target_space_id,
-                extracted,
-                reset_origins,
-            );
-            apply_width_ratios(world, display_entity, ratios);
-        }
+        migrate_source_group(
+            world,
+            src_entity,
+            &moved_in_src,
+            display_entity,
+            display_bounds,
+            viewport,
+            target_space_id,
+            reset_origins,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn migrate_source_group(
+    world: &mut World,
+    src_entity: Entity,
+    moved_in_src: &EntityHashSet,
+    display_entity: Entity,
+    display_bounds: IRect,
+    viewport: IRect,
+    target_space_id: WorkspaceId,
+    reset_origins: &mut EntityHashSet,
+) {
+    let crossing = world
+        .get::<ChildOf>(src_entity)
+        .is_none_or(|parent| parent.parent() != display_entity);
+    let src_fullscreen = world
+        .get::<LayoutStrip>(src_entity)
+        .is_some_and(LayoutStrip::is_fullscreen);
+    let mut extracted = LayoutStrip::new(target_space_id, 0);
+    if let Some(mut src_strip) = world.get_mut::<LayoutStrip>(src_entity) {
+        src_strip.extract_windows_into(moved_in_src, &mut extracted);
+    }
+    if extracted.len() == 0 {
+        return;
+    }
+    let extracted_windows = extracted.all_windows();
+    place_extracted_strip(
+        world,
+        display_entity,
+        display_bounds,
+        viewport,
+        target_space_id,
+        extracted,
+        reset_origins,
+    );
+    if crossing && !src_fullscreen {
+        convert_widths(
+            world,
+            &extracted_windows,
+            display_entity,
+            "windows migrated",
+        );
     }
 }
 
@@ -952,12 +980,6 @@ fn refresh_strip_layout(
     else {
         return;
     };
-    if let Some(saved) = world
-        .entity_mut(strip_entity)
-        .take::<OrphanedWindowWidths>()
-    {
-        apply_width_ratios(world, display_entity, saved.0);
-    }
     if previous_viewport.is_none()
         && let Ok(mut entity) = world.get_entity_mut(strip_entity)
     {
@@ -1043,28 +1065,13 @@ fn refresh_strip_layout(
 }
 
 fn resize_to_shares(world: &mut World, windows: &[Entity], viewport_width: i32) {
-    for &window in windows {
-        if world.get::<Unmanaged>(window).is_some() {
-            continue;
-        }
-        let Some(share) = world
-            .get::<WidthRatio>(window)
-            .map(|share| share.0)
-            .filter(|share| share.is_finite() && *share > 0.0)
-        else {
-            continue;
-        };
-        let new_width = round_px(share * f64::from(viewport_width)).max(1);
-        if let Some(mut resize) = world.get_mut::<ResizeMarker>(window) {
-            if resize.0.x != new_width {
-                resize.0.x = new_width;
-            }
-        } else if let Some(mut bounds) = world.get_mut::<Bounds>(window)
-            && bounds.0.x != new_width
-        {
-            bounds.0.x = new_width;
-        }
-    }
+    rescale_window_widths(
+        world,
+        windows,
+        viewport_width,
+        InFlightResizePolicy::UpdateInPlace,
+        None,
+    );
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(display_id))]
@@ -1107,10 +1114,6 @@ pub(crate) fn orphan_strip(
     fullscreen: bool,
     commands: &mut Commands,
 ) {
-    // Queue this before detaching ChildOf or despawning the source Display.
-    commands.queue(move |world: &mut World| {
-        remember_strip_widths(world, entity);
-    });
     let on_expire: Option<fn(&mut bevy::ecs::system::EntityCommands<'_>)> = if fullscreen {
         None
     } else {

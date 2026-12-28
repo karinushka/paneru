@@ -5,6 +5,7 @@ mod drag;
 mod focus_or_virtual;
 mod harness;
 mod interaction;
+mod layout_ops;
 mod mocks;
 mod mouse_focus;
 mod mouse_warp;
@@ -15,7 +16,9 @@ mod state;
 mod tabbed_display;
 mod tabs;
 mod tiling;
+mod unplug;
 mod width;
+mod workspaces;
 
 pub(crate) use harness::*;
 pub(crate) use mocks::*;

@@ -586,7 +586,7 @@ impl QueryStateParams<'_, '_> {
             .map(|(display, entity, active)| {
                 let bounds = display.bounds();
                 let mut workspaces = strips_by_display.remove(&entity).unwrap_or_default();
-                workspaces.sort_by_key(|workspace| workspace.number);
+                workspaces.sort_by_key(|workspace| (workspace.native_id, workspace.number));
                 DisplaySet {
                     id: display.id(),
                     frame: crate::util::frame_from_irect(bounds),

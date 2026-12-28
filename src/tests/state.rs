@@ -5423,3 +5423,50 @@ fn test_timeout_fallback_orphan_adoption_prefers_shown_space_and_clears_timeout(
         "adopted orphans must clear Timeout and OrphanTimeoutExpired"
     );
 }
+
+#[test]
+fn test_reap_emptied_reaps_strip_populated_before_reaping_enabled() {
+    use crate::tests::harness::TestHarness;
+
+    // Populate two workspaces while reap_empty_workspaces is off, then switch
+    // to workspace 2, enable reaping via config update, and empty workspace 1.
+    let mut harness = TestHarness::new()
+        .with_config(reaping(false))
+        .with_windows(2);
+    harness.advance(std::time::Duration::from_millis(200));
+    apply_layout(&mut harness, vec![place(1, 2, None, None), view(None, 2)]);
+    assert_eq!(workspace_numbers(harness.world()), vec![1, 2]);
+
+    *harness.world().resource_mut::<Config>() = reaping(true);
+    harness.app.update();
+
+    // Closing window 0 on parked workspace 1 (populated before reaping was on)
+    // must reap workspace 1 immediately via HadWindows.
+    harness.mock_state.os_close_window(0);
+    harness.advance(std::time::Duration::from_millis(300));
+    assert_eq!(workspace_numbers(harness.world()), vec![2]);
+}
+
+#[test]
+fn test_virtual_move_south_crosses_gap_without_auto_create() {
+    use crate::commands::{Command, Direction, MoveFocus, Operation};
+    use crate::tests::harness::TestHarness;
+
+    let mut harness = TestHarness::new()
+        .with_config(reaping(false))
+        .with_windows(2);
+    harness.advance(std::time::Duration::from_millis(200));
+    // Create workspace 4 with a gap at 2..=3, staying on workspace 1.
+    apply_layout(&mut harness, vec![place(1, 4, None, None)]);
+    assert_eq!(workspace_numbers(harness.world()), vec![1, 4]);
+
+    // Moving sole remaining window on workspace 1 South crosses the gap to 4
+    // rather than creating workspace 2 in the gap.
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::VirtualMove(Direction::South, MoveFocus::Follow)),
+    });
+    harness.advance(std::time::Duration::from_millis(300));
+    assert_eq!(workspace_numbers(harness.world()), vec![1, 4]);
+    let state = extract_query_state(harness.world()).expect("query state extraction");
+    assert_eq!(state.active.virtual_workspace_number, Some(4));
+}

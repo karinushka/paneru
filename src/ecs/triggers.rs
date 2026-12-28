@@ -1160,12 +1160,39 @@ fn insert_unplaced_window(
     Some((strip_entity, true))
 }
 
+fn resolve_managed_display_bounds(
+    placed_display: Option<Entity>,
+    previous: Option<PreviousManagedStrip>,
+    workspaces: &ManagedStrips,
+    displays: &crate::ecs::params::DisplayViewports,
+    active_display: Option<&ActiveDisplayViewport>,
+    config: &Config,
+) -> Option<IRect> {
+    let target_display = placed_display
+        .or_else(|| {
+            previous.and_then(|prev| {
+                workspaces.iter().find_map(|(_, strip, _, parent, _)| {
+                    prev.came_from(strip).then_some(parent.map(ChildOf::parent))
+                })?
+            })
+        })
+        .or_else(|| {
+            workspaces
+                .iter()
+                .find_map(|(_, _, _, parent, active)| active.then_some(parent.map(ChildOf::parent)))
+                .flatten()
+        });
+    target_display
+        .and_then(|parent| displays.viewport(parent, config))
+        .or_else(|| active_display.map(|active| active.0.actual_display_bounds(active.1, config)))
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn window_managed_trigger(
     trigger: On<Remove<Unmanaged>>,
     window_component: ComponentIdFor<Window>,
-    active_display: Single<(&Display, Option<&DockPosition>), With<ActiveDisplayMarker>>,
+    active_display: Option<ActiveDisplayViewport>,
     displays: crate::ecs::params::DisplayViewports,
     apps: Query<(Entity, &Application)>,
     mut workspaces: ManagedStrips,
@@ -1203,14 +1230,6 @@ pub(super) fn window_managed_trigger(
                 ))
             })
     });
-    let display_bounds = placed
-        .and_then(|(_, parent, _, _)| parent)
-        .and_then(|parent| displays.viewport(parent, &ctx.config))
-        .unwrap_or_else(|| {
-            active_display
-                .0
-                .actual_display_bounds(active_display.1, &ctx.config)
-        });
     let previous = previous_strips
         .get(entity)
         .ok()
@@ -1221,9 +1240,18 @@ pub(super) fn window_managed_trigger(
                     .iter()
                     .any(|(_, strip, _, _, active)| active && previous.came_from(strip))
         });
+    let display_bounds = resolve_managed_display_bounds(
+        placed.and_then(|(_, parent, _, _)| parent),
+        previous,
+        &workspaces,
+        &displays,
+        active_display.as_ref(),
+        &ctx.config,
+    );
     let mut insert_at = previous.map(|previous| previous.index);
 
-    if let Some(window) = ctx.windows.get(entity)
+    if let Some(display_bounds) = display_bounds
+        && let Some(window) = ctx.windows.get(entity)
         && let Some((_, app)) = ctx
             .windows
             .parent(entity)

@@ -152,6 +152,9 @@ pub(crate) struct ColumnInTransit {
 
 impl ColumnInTransit {
     pub(crate) fn spawn(members: Vec<Entity>, commands: &mut Commands) {
+        if members.is_empty() {
+            return;
+        }
         let timeout = Timeout::new(COLUMN_IN_TRANSIT_TTL, None, commands);
         commands.spawn((timeout, Self { members }));
     }

@@ -302,8 +302,9 @@ pub fn workspace_move(
     let mut shifted = Vec::new();
     let mut number = to;
     while target.contains(&number) {
-        shifted.push((number, number + 1));
-        number += 1;
+        let next = number.checked_add(1)?;
+        shifted.push((number, next));
+        number = next;
     }
     Some(WorkspaceMove {
         target: shifted,
@@ -697,7 +698,7 @@ impl WindowSet {
         )
     }
 
-    /// Shows virtual workspace `workspace` on its display.
+    /// Shows virtual workspace `workspace` on the active display's active space.
     #[must_use]
     pub fn view(&self, workspace: u32) -> Self {
         self.with(
@@ -707,17 +708,40 @@ impl WindowSet {
                 space: None,
             },
             |displays| {
-                let on_display = displays.iter().position(|display| {
-                    display
-                        .workspaces
-                        .iter()
-                        .any(|candidate| candidate.number == workspace)
-                });
-                let Some(index) = on_display else {
+                let Some((display_idx, target_space)) = displays
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, display)| {
+                        display.active.then(|| {
+                            display
+                                .workspaces
+                                .iter()
+                                .find(|candidate| candidate.active)
+                                .or_else(|| display.workspaces.first())
+                                .map(|candidate| (i, candidate.native_id))
+                        })?
+                    })
+                    .or_else(|| {
+                        displays.iter().enumerate().find_map(|(i, display)| {
+                            display
+                                .workspaces
+                                .iter()
+                                .find(|candidate| candidate.active)
+                                .map(|candidate| (i, candidate.native_id))
+                        })
+                    })
+                else {
                     return;
                 };
-                for candidate in Arc::make_mut(&mut displays[index].workspaces) {
-                    candidate.active = candidate.number == workspace;
+                if !displays[display_idx].workspaces.iter().any(|candidate| {
+                    candidate.native_id == target_space && candidate.number == workspace
+                }) {
+                    return;
+                }
+                for candidate in Arc::make_mut(&mut displays[display_idx].workspaces) {
+                    if candidate.native_id == target_space {
+                        candidate.active = candidate.number == workspace;
+                    }
                 }
             },
         )
@@ -1171,7 +1195,7 @@ mod tests {
                     },
                     WorkspaceSet {
                         number: 2,
-                        native_id: 11,
+                        native_id: 10,
                         active: false,
                         columns: Arc::new(Vec::new()),
                         floating: Arc::new(Vec::new()),
@@ -1706,5 +1730,40 @@ mod tests {
 
         let after = set.move_workspace(10, 1, 11, 1);
         assert_eq!(numbers(&after, 0), before);
+    }
+
+    #[test]
+    fn workspace_move_overflow_returns_none() {
+        assert_eq!(workspace_move(&[0], 0, Some(&[u32::MAX]), u32::MAX), None);
+    }
+
+    #[test]
+    fn view_targets_active_display_active_space_only() {
+        let mut displays = (*two_displays().displays).clone();
+        // Add a second native Space (11) on display 0 and a second workspace on display 1,
+        // and make display 1 active so display 0 must not be picked first.
+        Arc::make_mut(&mut displays[0].workspaces).push(empty_workspace(11, false));
+        displays[0].active = false;
+        Arc::make_mut(&mut displays[0].workspaces)[0].active = false;
+        displays[1].active = true;
+        Arc::make_mut(&mut displays[1].workspaces)[0].active = true;
+        let mut ws2 = empty_workspace(20, false);
+        ws2.number = 2;
+        Arc::make_mut(&mut displays[1].workspaces).push(ws2);
+        let mut other_space_ws2 = empty_workspace(21, false);
+        other_space_ws2.number = 2;
+        Arc::make_mut(&mut displays[1].workspaces).push(other_space_ws2);
+
+        let after = WindowSet::new(displays, None).view(2);
+        assert!(
+            after.displays()[0].workspaces.iter().all(|w| !w.active),
+            "inactive display 0 must stay untouched"
+        );
+        let d1: Vec<(u64, u32, bool)> = after.displays()[1]
+            .workspaces
+            .iter()
+            .map(|w| (w.native_id, w.number, w.active))
+            .collect();
+        assert_eq!(d1, vec![(20, 1, false), (20, 2, true), (21, 2, false)]);
     }
 }

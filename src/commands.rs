@@ -1520,7 +1520,7 @@ pub(crate) fn schedule_cross_display_resize(
     reshuffle: bool,
     commands: &mut Commands,
 ) {
-    let refresh_size = move |windows: Query<(&Bounds, &WidthRatio), With<Window>>,
+    let refresh_size = move |windows: Query<(&Bounds, Option<&WidthRatio>), With<Window>>,
                              strips: Query<(&LayoutStrip, &ChildOf)>,
                              displays: Query<(&Display, Option<&DockPosition>)>,
                              mut commands: Commands,
@@ -1537,9 +1537,12 @@ pub(crate) fn schedule_cross_display_resize(
         if viewport_bounds.width() <= 0 || viewport_bounds.height() <= 0 {
             return;
         }
-        if let Ok((_, share)) = windows.get(moved_window) {
+        if let Ok((_, share)) = windows.get(moved_window)
+            && let Some(ratio) = width_ratio
+                .or_else(|| share.map(|s| s.0))
+                .filter(|r| r.is_finite() && *r > 0.0)
+        {
             debug!("Refreshing size of window {moved_window}");
-            let ratio = width_ratio.unwrap_or(share.0);
             let width = round_px(ratio * f64::from(viewport_bounds.width()))
                 .clamp(1, viewport_bounds.width());
             let size = Size::new(width, viewport_bounds.height());

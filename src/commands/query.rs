@@ -1,7 +1,7 @@
 use bevy::app::{App, PostUpdate, PreUpdate};
 use bevy::ecs::entity::Entity;
 use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::Added;
+use bevy::ecs::query::{Added, Changed, With};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs;
 use bevy::ecs::system::{Query, Res, ResMut};
@@ -14,6 +14,7 @@ use tracing::warn;
 use super::{Command, DesktopOperation, Operation};
 
 use crate::ecs::drag::WindowDrag;
+use crate::ecs::layout::LayoutStrip;
 use crate::ecs::layout_ops::LayoutOpsProcessed;
 use crate::ecs::params::LayoutMotion;
 use crate::ecs::state::{
@@ -316,6 +317,18 @@ fn defer_geometry_intent(
     false
 }
 
+fn active_strip_renumbered(
+    active_strip_changed: &Query<&LayoutStrip, (With<ActiveWorkspaceMarker>, Changed<LayoutStrip>)>,
+    cache: &StateBroadcastCache,
+) -> bool {
+    active_strip_changed.iter().any(|strip| {
+        cache.workspace.as_ref().is_some_and(|prev| {
+            prev.native_workspace_id != Some(strip.id())
+                || prev.virtual_workspace_number != Some(strip.virtual_index + 1)
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn state_broadcast_needed(
     subscribers: Option<Res<StateSubscribers>>,
@@ -325,6 +338,7 @@ fn state_broadcast_needed(
     mut layout_ops: MessageReader<LayoutOpsProcessed>,
     focused_changes: Query<(), Added<FocusedMarker>>,
     active_workspace_changes: Query<(), Added<ActiveWorkspaceMarker>>,
+    active_strip_changed: Query<&LayoutStrip, (With<ActiveWorkspaceMarker>, Changed<LayoutStrip>)>,
     census: Option<Res<crate::ecs::desktop::DesktopCensus>>,
     motion: LayoutMotion,
 ) -> bool {
@@ -345,6 +359,7 @@ fn state_broadcast_needed(
         || has_layout_ops
         || !focused_changes.is_empty()
         || !active_workspace_changes.is_empty()
+        || active_strip_renumbered(&active_strip_changed, &cache)
         || census.is_some_and(|census| census.is_changed())
         || (cache.pending_on_screen && !motion.is_moving())
 }
@@ -572,6 +587,7 @@ fn state_event_broadcast_handler(
     mut cache: ResMut<StateBroadcastCache>,
     focused_changes: Query<Entity, Added<FocusedMarker>>,
     active_workspace_changes: Query<Entity, Added<ActiveWorkspaceMarker>>,
+    active_strip_changed: Query<&LayoutStrip, (With<ActiveWorkspaceMarker>, Changed<LayoutStrip>)>,
     motion: LayoutMotion,
     drag: Res<WindowDrag>,
     state: QueryStateParams,
@@ -618,7 +634,9 @@ fn state_event_broadcast_handler(
 
     let census_changed = state.desktop_census_changed();
     let signals = StateBroadcastSignals {
-        virtual_workspace_changed: !active_workspace_changes.is_empty() || census_changed,
+        virtual_workspace_changed: !active_workspace_changes.is_empty()
+            || active_strip_renumbered(&active_strip_changed, &cache)
+            || census_changed,
         desktops_changed: census_changed,
         windows_changed: layout_ops_processed,
         window_focused: !focused_changes.is_empty(),
@@ -1712,6 +1730,47 @@ mod tests {
                 .world()
                 .resource::<StateBroadcastCache>()
                 .pending_on_screen
+        );
+    }
+
+    #[test]
+    fn test_active_workspace_renumber_broadcasts_virtual_workspace_changed() {
+        use crate::tests::{TEST_WORKSPACE_ID, TestHarness};
+        use crate::types::windowset::LayoutOp;
+
+        let mut harness = TestHarness::new().with_windows(2);
+        harness.advance(std::time::Duration::from_millis(200));
+        // Create workspace 2 behind active workspace 1.
+        harness.world().write_message(Event::Command {
+            command: Command::Layout(vec![LayoutOp::Place {
+                window: 1,
+                space: TEST_WORKSPACE_ID,
+                workspace: 2,
+                index: None,
+                onto: None,
+            }]),
+        });
+        harness.advance(std::time::Duration::from_millis(200));
+
+        let (_, rx) = attach_primed_subscriber(&mut harness);
+        harness.world().write_message(Event::Command {
+            command: Command::Layout(vec![LayoutOp::MoveWorkspace {
+                space: TEST_WORKSPACE_ID,
+                workspace: 1,
+                to_space: TEST_WORKSPACE_ID,
+                to_workspace: 2,
+            }]),
+        });
+        harness.app.update();
+
+        let delivered = drain_subscriber(&rx);
+        assert!(
+            delivered.iter().any(|event| matches!(
+                event,
+                StateEvent::VirtualWorkspaceChanged { active }
+                    if active.virtual_workspace_number == Some(2)
+            )),
+            "reordering the active workspace must broadcast VirtualWorkspaceChanged: {delivered:?}"
         );
     }
 }

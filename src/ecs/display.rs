@@ -723,15 +723,14 @@ fn place_extracted_strip(
             .query::<(&LayoutStrip, Has<SelectedVirtualMarker>)>()
             .iter(world)
             .any(|(strip, selected)| strip.id() == target_space_id && selected);
-        if !any_selected {
-            world
-                .entity_mut(dst_entity)
+        if !any_selected && let Ok(mut entity) = world.get_entity_mut(dst_entity) {
+            entity
                 .remove::<PreviousStripPosition>()
                 .insert((Position(viewport.min), SelectedVirtualMarker));
             reset_origins.insert(dst_entity);
         }
-        if holds_focus {
-            world.entity_mut(dst_entity).insert(ActiveWorkspaceMarker);
+        if holds_focus && let Ok(mut entity) = world.get_entity_mut(dst_entity) {
+            entity.insert(ActiveWorkspaceMarker);
         }
         return;
     }
@@ -746,7 +745,7 @@ fn place_extracted_strip(
 
     extracted.virtual_index = next_virtual_index;
     let focus = extracted.first();
-    let strip_entity = if next_virtual_index == 0 {
+    let mut spawned = if next_virtual_index == 0 {
         world.spawn((
             Position(viewport.min),
             extracted,
@@ -763,10 +762,9 @@ fn place_extracted_strip(
             extracted,
             ChildOf(display_entity),
         ))
-    }
-    .id();
+    };
     if holds_focus {
-        world.entity_mut(strip_entity).insert(ActiveWorkspaceMarker);
+        spawned.insert(ActiveWorkspaceMarker);
     }
 }
 
@@ -881,10 +879,11 @@ fn promote_strip_to_first(
     make_active: bool,
     reset_origins: Option<&mut EntityHashSet>,
 ) {
-    if let Some(prev) = world
-        .entity_mut(strip_entity)
-        .take::<PreviousStripPosition>()
-    {
+    let Ok(mut entity) = world.get_entity_mut(strip_entity) else {
+        return;
+    };
+    let prev = entity.take::<PreviousStripPosition>();
+    if let Some(prev) = prev {
         if let Some(mut pos) = world.get_mut::<Position>(strip_entity) {
             pos.0 = prev.origin;
         }
@@ -897,11 +896,13 @@ fn promote_strip_to_first(
             reset_origins.insert(strip_entity);
         }
     }
-    if make_selected {
-        world.entity_mut(strip_entity).insert(SelectedVirtualMarker);
-    }
-    if make_active {
-        world.entity_mut(strip_entity).insert(ActiveWorkspaceMarker);
+    if let Ok(mut entity) = world.get_entity_mut(strip_entity) {
+        if make_selected {
+            entity.insert(SelectedVirtualMarker);
+        }
+        if make_active {
+            entity.insert(ActiveWorkspaceMarker);
+        }
     }
 }
 
@@ -957,9 +958,11 @@ fn refresh_strip_layout(
     {
         apply_width_ratios(world, display_entity, saved.0);
     }
-    if previous_viewport.is_none() {
+    if previous_viewport.is_none()
+        && let Ok(mut entity) = world.get_entity_mut(strip_entity)
+    {
         // A rescued orphan has no usable display-relative scroll offset.
-        world.entity_mut(strip_entity).remove::<ManualStripOffset>();
+        entity.remove::<ManualStripOffset>();
     }
     let hidden = world.get::<PreviousStripPosition>(strip_entity).is_some();
     let scrolling = !hidden && world.get::<Scrolling>(strip_entity).is_some();
@@ -1017,10 +1020,9 @@ fn refresh_strip_layout(
     if !hidden
         && !scrolling
         && let Some(focused) = focused.filter(|focused| windows.contains(focused))
+        && let Ok(mut entity) = world.get_entity_mut(focused)
     {
-        world
-            .entity_mut(focused)
-            .insert(EnsureVisibleMarker { snap: true });
+        entity.insert(EnsureVisibleMarker { snap: true });
     }
     for window in windows {
         if let Some(mut layout) = world.get_mut::<LayoutPosition>(window) {
@@ -1029,9 +1031,11 @@ fn refresh_strip_layout(
         if let Some(mut position) = world.get_mut::<Position>(window) {
             position.set_changed();
         }
-        if !scrolling && world.get::<Unmanaged>(window).is_none() {
-            world
-                .entity_mut(window)
+        if !scrolling
+            && world.get::<Unmanaged>(window).is_none()
+            && let Ok(mut entity) = world.get_entity_mut(window)
+        {
+            entity
                 .remove::<ReparkSuppressed>()
                 .insert(VerifyWindowPosition::after_slide());
         }

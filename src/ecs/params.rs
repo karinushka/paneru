@@ -195,14 +195,11 @@ impl ActiveDisplay<'_, '_> {
         self.display().bounds()
     }
 
-    pub fn dock(&self) -> Option<&DockPosition> {
-        self.current().2
-    }
-
     /// Returns the `IRect` representing the bounds of the active display, correctly padded by
     /// potential dock position and or padding configuration.
     pub fn actual_bounds(&self, config: &Config) -> IRect {
-        self.display().actual_display_bounds(self.dock(), config)
+        let (display, _, dock) = self.current();
+        display.actual_display_bounds(dock, config)
     }
 }
 
@@ -218,37 +215,31 @@ pub struct ActiveDisplayMut<'w, 's> {
         With<ActiveWorkspaceMarker>,
     >,
     /// The display macOS says is active, marked with `ActiveDisplayMarker`.
-    marked: Single<'w, 's, Entity, (With<ActiveDisplayMarker>, With<Display>)>,
+    marked: Single<
+        'w,
+        's,
+        (&'static Display, Entity, Option<&'static DockPosition>),
+        With<ActiveDisplayMarker>,
+    >,
     displays: Query<'w, 's, (&'static Display, Entity, Option<&'static DockPosition>)>,
 }
 
 impl ActiveDisplayMut<'_, '_> {
-    /// The active strip's display entity.
-    fn current(&self) -> Entity {
+    /// The active strip's display, its entity and its dock.
+    fn current(&self) -> (&Display, Entity, Option<&DockPosition>) {
         self.strip
             .1
-            .map(ChildOf::parent)
-            .filter(|parent| self.displays.contains(*parent))
+            .and_then(|parent| self.displays.get(parent.parent()).ok())
             .unwrap_or(*self.marked)
     }
 
     pub fn display(&self) -> &Display {
-        self.displays
-            .get(self.current())
-            .map(|(display, _, _)| display)
-            .expect("the active display has a Display")
-    }
-
-    pub fn dock(&self) -> Option<&DockPosition> {
-        self.displays
-            .get(self.current())
-            .ok()
-            .and_then(|(_, _, dock)| dock)
+        self.current().0
     }
 
     /// Returns an iterator over immutable references to all other displays (non-active).
     pub fn other(&self) -> impl Iterator<Item = &Display> {
-        let current = self.current();
+        let current = self.current().1;
         self.displays
             .iter()
             .filter(move |(_, entity, _)| *entity != current)
@@ -275,7 +266,8 @@ impl ActiveDisplayMut<'_, '_> {
     /// Returns the `IRect` representing the bounds of the active display, correctly padded by
     /// potential dock position and or padding configuration.
     pub fn actual_bounds(&self, config: &Config) -> IRect {
-        self.display().actual_display_bounds(self.dock(), config)
+        let (display, _, dock) = self.current();
+        display.actual_display_bounds(dock, config)
     }
 }
 

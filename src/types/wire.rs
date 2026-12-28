@@ -247,14 +247,33 @@ mod tests {
         round_trip(&Request::WindowSet);
         round_trip(&Request::WindowSetApply(vec![LayoutOp::Focus(7)]));
         round_trip(&Request::Apply(Vec::new()));
-        round_trip(&Request::Apply(vec![LayoutOp::Focus(7)]));
-        round_trip(&Request::WindowSetApply(vec![LayoutOp::Place {
-            window: 7,
-            space: 123,
-            workspace: 2,
-            index: Some(0),
-            onto: None,
-        }]));
+        round_trip(&Request::WindowSetApply(vec![
+            LayoutOp::Place {
+                window: 7,
+                space: 123,
+                workspace: 2,
+                index: Some(0),
+                onto: None,
+            },
+            LayoutOp::Place {
+                window: 8,
+                space: 123,
+                workspace: 2,
+                index: None,
+                onto: Some(7),
+            },
+            LayoutOp::View {
+                workspace: 2,
+                snap: true,
+                space: Some(123),
+            },
+            LayoutOp::MoveWorkspace {
+                space: 123,
+                workspace: 2,
+                to_space: 456,
+                to_workspace: 1,
+            },
+        ]));
         round_trip(&Request::Subscribe);
         round_trip(&Request::ScriptState(ScriptStateRequest::Get {
             key: "pads.term".to_string(),
@@ -332,7 +351,8 @@ mod tests {
                 }]),
             }],
             Some(1),
-        );
+        )
+        .renumbering(true);
 
         let bytes = MessagePack
             .encode(&Response::WindowSet(Box::new(set)))
@@ -346,6 +366,15 @@ mod tests {
         // Ops are deliberately not carried: a set off the wire is one nothing
         // has been asked of yet.
         assert_eq!(decoded.ops(), []);
+        // `renumbering` survives the wire so local snapshot moves close up gaps.
+        assert_eq!(
+            decoded
+                .move_workspace(10, 1, 10, 3)
+                .workspace(1)
+                .expect("renumbered back to 1")
+                .number,
+            1
+        );
     }
 
     #[test]

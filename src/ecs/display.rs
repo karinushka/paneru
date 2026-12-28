@@ -8,7 +8,7 @@ use bevy::ecs::message::MessageReader;
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With};
 use bevy::ecs::schedule::IntoScheduleConfigs;
-use bevy::ecs::schedule::common_conditions::{not, on_message, resource_exists};
+use bevy::ecs::schedule::common_conditions::{not, resource_exists};
 use bevy::ecs::system::{Commands, NonSend, Query, Res, ResMut, SystemParam};
 use bevy::ecs::world::World;
 use bevy::math::IRect;
@@ -225,6 +225,16 @@ fn is_reconcile_event(event: &Event) -> bool {
     )
 }
 
+fn is_viewport_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::ScreenParametersChanged
+            | Event::DockDidChangePref { .. }
+            | Event::DockDidRestart { .. }
+            | Event::MenuBarHiddenChanged { .. }
+    )
+}
+
 pub struct DisplayEventsPlugin;
 
 impl Plugin for DisplayEventsPlugin {
@@ -239,6 +249,9 @@ impl Plugin for DisplayEventsPlugin {
             let has_event = crate::ecs::drain_any_message(&mut events, is_reconcile_event);
             has_event || !state.is_idle()
         };
+        let has_viewport_event = |mut events: MessageReader<Event>| {
+            crate::ecs::drain_any_message(&mut events, is_viewport_event)
+        };
 
         app.init_resource::<DisplayReconcileState>()
             .add_systems(
@@ -250,7 +263,7 @@ impl Plugin for DisplayEventsPlugin {
                         .run_if(resource_exists::<PendingViewportRefresh>)
                         .run_if(not(resource_exists::<Initializing>)),
                     handle_viewport_events
-                        .run_if(on_message::<Event>)
+                        .run_if(has_viewport_event)
                         .run_if(not(resource_exists::<Initializing>)),
                 )
                     .chain()
@@ -344,6 +357,19 @@ pub(crate) struct ReconcileContext<'w, 's> {
 type ReconcileDisplays<'w, 's> =
     Query<'w, 's, (&'static mut Display, Entity, Option<&'static DockPosition>)>;
 
+fn snapshot_strip_viewports_from(
+    workspaces: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    display_viewports: &HashMap<Entity, IRect>,
+) -> HashMap<Entity, IRect> {
+    workspaces
+        .iter()
+        .filter_map(|(_, entity, child)| {
+            let viewport = display_viewports.get(&child?.parent())?;
+            Some((entity, *viewport))
+        })
+        .collect()
+}
+
 fn snapshot_strip_viewports(
     workspaces: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
     displays: &ReconcileDisplays,
@@ -353,13 +379,7 @@ fn snapshot_strip_viewports(
         .iter()
         .map(|(display, entity, dock)| (entity, display.actual_display_bounds(dock, config)))
         .collect();
-    workspaces
-        .iter()
-        .filter_map(|(_, entity, child)| {
-            let viewport = display_viewports.get(&child?.parent())?;
-            Some((entity, *viewport))
-        })
-        .collect()
+    snapshot_strip_viewports_from(workspaces, &display_viewports)
 }
 
 /// Full reconciliation of the ECS display set against the OS truth.
@@ -427,11 +447,11 @@ pub(crate) fn reconcile_displays(
 
     // Displays that vanished while we were away (e.g. unplugged during sleep).
     for display_id in existing_ids.difference(&present_ids) {
-        let Some((display, _)) = existing_displays.get(display_id) else {
+        let Some(&(display, display_entity)) = existing_displays.get(display_id) else {
             error!("Unable to find removed display: {display_id}");
             continue;
         };
-        remove_display(display, &workspaces, &displays, &mut ctx.commands);
+        remove_display(display.id(), display_entity, &workspaces, &mut ctx.commands);
     }
 
     // Displays that appeared while we were away.
@@ -552,9 +572,8 @@ pub(crate) fn migrate_moved_windows_for_space(
     }
 }
 
-fn listed_spaces(world: &World) -> HashSet<WorkspaceId> {
-    world
-        .resource::<WindowManager>()
+pub(crate) fn listed_spaces(window_manager: &WindowManager) -> HashSet<WorkspaceId> {
+    window_manager
         .present_displays()
         .into_iter()
         .flat_map(|(_, spaces)| spaces)
@@ -615,7 +634,7 @@ fn migrate_moved_windows_to_space(
 
     // The workspaces of a space no display lists, gone with its display, are
     // moved whole by `find_orphaned_workspaces`, not window by window here.
-    let listed = listed.get_or_insert_with(|| listed_spaces(world));
+    let listed = listed.get_or_insert_with(|| listed_spaces(world.resource::<WindowManager>()));
     let mut source_strips = world.query::<(
         Entity,
         &LayoutStrip,
@@ -854,8 +873,11 @@ fn compact_workspace_strips_inner(
         }
 
         for (idx, (entity, _, _, _)) in populated_rows.iter().enumerate() {
-            if let Some(mut strip) = world.get_mut::<LayoutStrip>(*entity) {
-                strip.virtual_index = u32::try_from(idx).unwrap_or(0);
+            let new_index = u32::try_from(idx).unwrap_or(0);
+            if let Some(mut strip) = world.get_mut::<LayoutStrip>(*entity)
+                && strip.virtual_index != new_index
+            {
+                strip.virtual_index = new_index;
             }
         }
 
@@ -885,7 +907,9 @@ fn compact_workspace_strips_inner(
             had_selected |= selected;
             world.despawn(entity);
         }
-        if let Some(mut strip) = world.get_mut::<LayoutStrip>(first_entity) {
+        if let Some(mut strip) = world.get_mut::<LayoutStrip>(first_entity)
+            && strip.virtual_index != 0
+        {
             strip.virtual_index = 0;
         }
         promote_strip_to_first(
@@ -912,14 +936,18 @@ fn promote_strip_to_first(
     };
     let prev = entity.take::<PreviousStripPosition>();
     if let Some(prev) = prev {
-        if let Some(mut pos) = world.get_mut::<Position>(strip_entity) {
+        if let Some(mut pos) = world.get_mut::<Position>(strip_entity)
+            && pos.0 != prev.origin
+        {
             pos.0 = prev.origin;
         }
     } else if let Some(display_entity) = parent
         && let Some((_, viewport)) = display_bounds_and_viewport(world, display_entity)
         && let Some(mut pos) = world.get_mut::<Position>(strip_entity)
     {
-        pos.0 = viewport.min;
+        if pos.0 != viewport.min {
+            pos.0 = viewport.min;
+        }
         if let Some(reset_origins) = reset_origins {
             reset_origins.insert(strip_entity);
         }
@@ -1140,26 +1168,17 @@ pub(crate) fn orphan_strip(
 
 #[instrument(level = Level::DEBUG, skip_all, fields(display_id))]
 fn remove_display(
-    display: &Display,
+    display_id: CGDirectDisplayID,
+    display_entity: Entity,
     workspaces: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
-    displays: &ReconcileDisplays,
     commands: &mut Commands,
 ) {
-    let display_id = display.id();
     debug!("Display Removed: {display_id:?}");
-    let Some((display, display_entity, _)) = displays
-        .into_iter()
-        .find(|(display, _, _)| display.id() == display_id)
-    else {
-        error!("Unable to find removed display!");
-        return;
-    };
 
     for (strip, entity, _) in workspaces
         .into_iter()
         .filter(|(_, _, child)| child.is_some_and(|child| child.parent() == display_entity))
     {
-        let display_id = display.id();
         info!(
             "orphaning strip {} after removal of display {display_id}.",
             strip.id(),
@@ -1263,13 +1282,8 @@ fn queue_viewport_refresh(
         .iter()
         .map(|(entity, display, dock)| (entity, display.actual_display_bounds(dock, config)))
         .collect();
-    let previous_strip_viewports: HashMap<Entity, IRect> = workspaces
-        .iter()
-        .filter_map(|(_, entity, child)| {
-            let viewport = previous_display_viewports.get(&child?.parent())?;
-            Some((entity, *viewport))
-        })
-        .collect();
+    let previous_strip_viewports =
+        snapshot_strip_viewports_from(workspaces, &previous_display_viewports);
 
     for (display_entity, _, _) in displays {
         commands.trigger(ReadDisplayProperties(display_entity));

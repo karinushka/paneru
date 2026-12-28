@@ -256,8 +256,8 @@ pub struct WorkspaceMove {
 /// `from` isn't one of them, or it goes nowhere.
 ///
 /// The numbers are worked out as they are, gaps and all. With
-/// `renumber_workspaces` they are closed up after, by
-/// `compact_virtual_indexes`. A reorder onto a number in use shifts the ones between towards where it came from, keeping every
+/// `renumber_workspaces` they are closed up afterwards. A reorder onto a number
+/// in use shifts the ones between towards where it came from, keeping every
 /// number in use. Onto a free number or another space, it takes `to` and
 /// shifts any contiguous run starting there up by one.
 #[must_use]
@@ -314,14 +314,18 @@ pub fn workspace_move(
     })
 }
 
-/// Numbers `workspaces`, in order, 1, 2, 3… within each space, as Paneru
-/// closes them up after a move with `renumber_workspaces`.
-fn close_up(workspaces: &mut [WorkspaceSet]) {
-    let mut next: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
-    for workspace in workspaces.iter_mut() {
-        let number = next.entry(workspace.native_id).or_insert(0);
-        *number += 1;
-        workspace.number = *number;
+/// Sorts `workspaces` by number and, when `renumbers` is set, closes up gaps
+/// within `space` to 1, 2, 3….
+fn finalize_space(workspaces: &mut [WorkspaceSet], space: u64, renumbers: bool) {
+    workspaces.sort_by_key(|c| (c.native_id, c.number));
+    if renumbers {
+        let mut next = 0u32;
+        for workspace in workspaces.iter_mut() {
+            if workspace.native_id == space {
+                next += 1;
+                workspace.number = next;
+            }
+        }
     }
 }
 
@@ -348,22 +352,24 @@ fn renumber_display_space(display: &mut DisplaySet, space: u64, changes: &[(u32,
 }
 
 fn activate_workspace_neighbour(workspaces: &mut [WorkspaceSet], space: u64, removed: u32) {
-    let before = workspaces
-        .iter()
-        .filter(|c| c.native_id == space && c.number < removed)
-        .map(|c| c.number)
-        .max();
-    let after = workspaces
-        .iter()
-        .filter(|c| c.native_id == space && c.number > removed)
-        .map(|c| c.number)
-        .min();
-    if let Some(neighbour) = before.or(after) {
-        for candidate in workspaces {
-            if candidate.native_id == space && candidate.number == neighbour {
-                candidate.active = true;
-            }
+    let mut best_before: Option<(u32, usize)> = None;
+    let mut best_after: Option<(u32, usize)> = None;
+    for (idx, candidate) in workspaces.iter().enumerate() {
+        if candidate.native_id != space {
+            continue;
         }
+        if candidate.number < removed {
+            if best_before.is_none_or(|(num, _)| candidate.number > num) {
+                best_before = Some((candidate.number, idx));
+            }
+        } else if candidate.number > removed
+            && best_after.is_none_or(|(num, _)| candidate.number < num)
+        {
+            best_after = Some((candidate.number, idx));
+        }
+    }
+    if let Some((_, idx)) = best_before.or(best_after) {
+        workspaces[idx].active = true;
     }
 }
 
@@ -803,10 +809,7 @@ impl WindowSet {
             if target.is_none() {
                 renumber_display_space(&mut displays[from_display], space, &plan.source);
                 let workspaces = Arc::make_mut(&mut displays[from_display].workspaces);
-                workspaces.sort_by_key(|c| c.number);
-                if renumbers {
-                    close_up(workspaces);
-                }
+                finalize_space(workspaces, space, renumbers);
                 return;
             }
 
@@ -819,17 +822,12 @@ impl WindowSet {
             };
             let mut moved = workspaces.remove(index);
             let shown = moved.active;
-            if shown {
+            if plan.refill_first {
+                workspaces.push(empty_workspace(space, shown));
+            } else if shown {
                 activate_workspace_neighbour(workspaces, space, workspace);
             }
-            if plan.refill_first {
-                let shown_here = shown && !workspaces.iter().any(|c| c.native_id == space);
-                workspaces.push(empty_workspace(space, shown_here));
-                workspaces.sort_by_key(|c| c.number);
-            }
-            if renumbers {
-                close_up(workspaces);
-            }
+            finalize_space(workspaces, space, renumbers);
 
             renumber_display_space(&mut displays[to_display], to_space, &plan.target);
             moved.active = false;
@@ -837,10 +835,7 @@ impl WindowSet {
             moved.number = plan.moved + 1;
             let workspaces = Arc::make_mut(&mut displays[to_display].workspaces);
             workspaces.push(moved);
-            workspaces.sort_by_key(|c| c.number);
-            if renumbers {
-                close_up(workspaces);
-            }
+            finalize_space(workspaces, to_space, renumbers);
         })
     }
 

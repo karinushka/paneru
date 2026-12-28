@@ -1166,7 +1166,7 @@ pub(super) fn window_managed_trigger(
     trigger: On<Remove<Unmanaged>>,
     window_component: ComponentIdFor<Window>,
     active_display: Single<(&Display, Option<&DockPosition>), With<ActiveDisplayMarker>>,
-    displays: Query<(&Display, Option<&DockPosition>)>,
+    displays: crate::ecs::params::DisplayViewports,
     apps: Query<(Entity, &Application)>,
     mut workspaces: ManagedStrips,
     previous_strips: Query<&PreviousManagedStrip>,
@@ -1203,11 +1203,14 @@ pub(super) fn window_managed_trigger(
                 ))
             })
     });
-    let (display, dock) = placed
+    let display_bounds = placed
         .and_then(|(_, parent, _, _)| parent)
-        .and_then(|parent| displays.get(parent).ok())
-        .unwrap_or(*active_display);
-    let display_bounds = display.actual_display_bounds(dock, &ctx.config);
+        .and_then(|parent| displays.viewport(parent, &ctx.config))
+        .unwrap_or_else(|| {
+            active_display
+                .0
+                .actual_display_bounds(active_display.1, &ctx.config)
+        });
     let previous = previous_strips
         .get(entity)
         .ok()

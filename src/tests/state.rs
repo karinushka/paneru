@@ -5080,3 +5080,220 @@ fn test_layout_op_move_workspace_refuses_invalid_clears_focus_and_batches_with_v
     assert_eq!(outcomes, vec![OpOutcome::Applied, OpOutcome::Applied]);
     assert_eq!(active_row(&mut harness), Some((TEST_WORKSPACE_ID, 2)));
 }
+
+#[test]
+fn test_layout_op_place_refuses_new_workspace_on_fullscreen_space() {
+    use crate::ecs::NativeFullscreenMarker;
+    use crate::tests::harness::{TestHarness, find_window_entity};
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::OpOutcome;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(std::time::Duration::from_secs(1));
+    let fs_space = TEST_WORKSPACE_ID + 60;
+    {
+        let world = harness.world();
+        let display = world
+            .query_filtered::<Entity, With<ActiveDisplayMarker>>()
+            .single(world)
+            .expect("active display");
+        let strip = world
+            .query::<(Entity, &LayoutStrip)>()
+            .iter(world)
+            .find(|(_, s)| s.id() == TEST_WORKSPACE_ID)
+            .map(|(e, _)| e)
+            .expect("strip");
+        let w0 = find_window_entity(0, world);
+        world.spawn((
+            LayoutStrip::fullscreen(fs_space, w0),
+            crate::ecs::Position(crate::manager::Origin::default()),
+            ChildOf(display),
+        ));
+        world.entity_mut(w0).insert(NativeFullscreenMarker {
+            layout_strip: strip,
+            workspace_id: TEST_WORKSPACE_ID,
+            index: 0,
+        });
+    }
+
+    // Targeting workspace 2 on a native fullscreen Space must still be refused.
+    let outcomes = apply_answered(
+        &mut harness,
+        vec![LayoutOp::Place {
+            window: 1,
+            space: fs_space,
+            workspace: 2,
+            index: None,
+            onto: None,
+        }],
+    );
+    assert!(
+        matches!(outcomes.as_slice(), [OpOutcome::Refused(why)] if why.contains("fullscreen")),
+        "expected fullscreen refusal for workspace 2 on fullscreen Space, got {outcomes:?}"
+    );
+    let fs_strips = harness
+        .world()
+        .query::<&LayoutStrip>()
+        .iter(harness.world())
+        .filter(|s| s.id() == fs_space)
+        .count();
+    assert_eq!(fs_strips, 1, "no second strip spawned on fullscreen Space");
+}
+
+#[test]
+fn test_layout_op_place_merges_multiple_columns_into_one_new_workspace_in_batch() {
+    use crate::tests::harness::TestHarness;
+    use crate::types::wire::OpOutcome;
+
+    let mut harness = TestHarness::new()
+        .with_config(renumbering())
+        .with_windows(4);
+    three_workspaces(&mut harness);
+
+    // Three placements targeting the same newly created workspace 4 in one batch
+    // must populate a single strip (not spawn duplicate strips at virtual_index 3).
+    let outcomes = apply_answered(
+        &mut harness,
+        vec![
+            place(0, 4, None, None),
+            place(1, 4, None, None),
+            place(2, 4, None, Some(0)),
+        ],
+    );
+    assert_eq!(
+        outcomes,
+        vec![OpOutcome::Applied, OpOutcome::Applied, OpOutcome::Applied]
+    );
+    // Workspace 2 was emptied (window 2 moved into workspace 4) and reaped,
+    // so workspace 3 closes up to 2 and the single merged workspace 4 closes
+    // up to 3 — rather than spawning duplicate strips.
+    assert_eq!(
+        boards(&mut harness),
+        vec![(
+            TEST_DISPLAY_ID,
+            vec![
+                (1, true, vec![]),
+                (2, false, vec![vec![3]]),
+                (3, false, vec![vec![0, 2], vec![1]]),
+            ]
+        )]
+    );
+}
+
+#[test]
+fn test_layout_op_place_sole_focused_window_to_new_workspace_clears_focus() {
+    use crate::ecs::FocusedMarker;
+    use crate::tests::harness::TestHarness;
+    use crate::types::wire::OpOutcome;
+
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(std::time::Duration::from_millis(200));
+
+    let outcomes = apply_answered(&mut harness, vec![place(0, 2, None, None)]);
+    assert_eq!(outcomes, vec![OpOutcome::Applied]);
+    let focused_count = harness
+        .world()
+        .query_filtered::<Entity, With<FocusedMarker>>()
+        .iter(harness.world())
+        .count();
+    assert_eq!(
+        focused_count, 0,
+        "moving the sole focused window to a new parked workspace must clear FocusedMarker"
+    );
+}
+
+#[test]
+fn test_layout_op_place_floating_across_displays_spawns_column_in_transit() {
+    use crate::ecs::drag::ColumnInTransit;
+    use crate::tests::{EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::OpOutcome;
+
+    let mut harness = two_displays(EXT_DISPLAY_WIDTH);
+    apply_layout(
+        &mut harness,
+        vec![LayoutOp::SetFloating {
+            window: 0,
+            floating: true,
+        }],
+    );
+
+    let (tx, rx) = async_channel::bounded(1);
+    harness.world().write_message(Event::Apply {
+        ops: vec![LayoutOp::Place {
+            window: 0,
+            space: EXT_WORKSPACE_ID,
+            workspace: 1,
+            index: None,
+            onto: None,
+        }],
+        respond_to: tx,
+    });
+    harness.app.update();
+    assert_eq!(
+        rx.try_recv().ok(),
+        Some(crate::types::wire::Response::Applied(vec![
+            OpOutcome::Applied
+        ]))
+    );
+    let in_transit = harness
+        .world()
+        .query::<&ColumnInTransit>()
+        .iter(harness.world())
+        .count();
+    assert!(
+        in_transit >= 1,
+        "placing a floating window onto another display must spawn ColumnInTransit"
+    );
+}
+
+#[test]
+fn test_layout_op_place_onto_cross_display_honors_following_set_width_in_batch() {
+    use crate::tests::{EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::OpOutcome;
+
+    let mut harness = two_displays(EXT_DISPLAY_WIDTH);
+    apply_answered(
+        &mut harness,
+        vec![LayoutOp::Place {
+            window: 2,
+            space: EXT_WORKSPACE_ID,
+            workspace: 1,
+            index: Some(0),
+            onto: None,
+        }],
+    );
+    apply_layout(
+        &mut harness,
+        vec![LayoutOp::SetWidth {
+            window: 2,
+            ratio: 0.65,
+        }],
+    );
+    harness.advance(std::time::Duration::from_secs(1));
+
+    let outcomes = apply_answered(
+        &mut harness,
+        vec![
+            LayoutOp::Place {
+                window: 0,
+                space: EXT_WORKSPACE_ID,
+                workspace: 1,
+                index: None,
+                onto: Some(2),
+            },
+            LayoutOp::SetWidth {
+                window: 0,
+                ratio: 0.8,
+            },
+        ],
+    );
+    assert_eq!(outcomes, vec![OpOutcome::Applied, OpOutcome::Applied]);
+    harness.advance(std::time::Duration::from_secs(1));
+    assert!(
+        (width_share(&mut harness, 0) - 0.8).abs() < 1e-6,
+        "following SetWidth in the same batch must win over onto share, got {}",
+        width_share(&mut harness, 0)
+    );
+}

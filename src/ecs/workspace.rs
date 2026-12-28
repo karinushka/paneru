@@ -1642,17 +1642,21 @@ fn cleanup_selected_space_marker(
 #[derive(SystemParam)]
 struct StripDisplays<'w, 's> {
     parents: Query<'w, 's, &'static ChildOf, With<LayoutStrip>>,
-    displays: Query<'w, 's, (Entity, &'static Display, Option<&'static DockPosition>)>,
+    displays: crate::ecs::params::DisplayViewports<'w, 's>,
     active: Single<'w, 's, Entity, (With<ActiveDisplayMarker>, With<Display>)>,
 }
 
 impl StripDisplays<'_, '_> {
     fn for_strip(&self, strip: Entity) -> Option<(Entity, &Display, Option<&DockPosition>)> {
-        self.parents
+        let display_entity = self
+            .parents
             .get(strip)
             .ok()
-            .and_then(|parent| self.displays.get(parent.parent()).ok())
-            .or_else(|| self.displays.get(*self.active).ok())
+            .map(ChildOf::parent)
+            .filter(|&entity| self.displays.get(entity).is_ok())
+            .unwrap_or(*self.active);
+        let (display, dock) = self.displays.get(display_entity).ok()?;
+        Some((display_entity, display, dock))
     }
 }
 

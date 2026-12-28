@@ -55,6 +55,12 @@ const DISPLAY_RETRY_DELAYS: [Duration; 4] = [
 #[derive(Component)]
 pub(crate) struct OrphanedWindowWidths(EntityHashMap<f64>);
 
+/// Marks a non-fullscreen orphaned strip whose wait [`Timeout`] has finished.
+/// Removing `Timeout` on expiry keeps `timeout_ticker` idle while
+/// `find_orphaned_workspaces` (1 Hz) still sees that fallback adoption is due.
+#[derive(Component)]
+pub(crate) struct OrphanTimeoutExpired;
+
 fn strip_width_ratios(world: &World, strip: &LayoutStrip) -> EntityHashMap<f64> {
     if strip.is_fullscreen() {
         return EntityHashMap::default();
@@ -1085,23 +1091,39 @@ fn add_display(
 }
 
 /// Detaches workspace `entity` from `display_entity`, gone or no longer
-/// showing its space, until `find_orphaned_workspaces` finds it a home. Its
-/// `Timeout` only says how long it has waited: an orphan is never despawned
-/// with its windows.
-pub(crate) fn orphan_strip(entity: Entity, display_entity: Entity, commands: &mut Commands) {
+/// showing its space, until `find_orphaned_workspaces` finds it a home.
+///
+/// Fullscreen strips despawn on timeout (they are macOS-managed and ignored by
+/// `find_orphaned_workspaces`). Regular strips transition `Timeout` into
+/// [`OrphanTimeoutExpired`] on expiry so `timeout_ticker` stops ticking while
+/// fallback adoption still runs without ever dropping tiled windows.
+pub(crate) fn orphan_strip(
+    entity: Entity,
+    display_entity: Entity,
+    fullscreen: bool,
+    commands: &mut Commands,
+) {
     // Queue this before detaching ChildOf or despawning the source Display.
     commands.queue(move |world: &mut World| {
         remember_strip_widths(world, entity);
     });
+    let on_expire: Option<fn(&mut bevy::ecs::system::EntityCommands<'_>)> = if fullscreen {
+        None
+    } else {
+        Some(|ec| {
+            ec.try_remove::<Timeout>().try_insert(OrphanTimeoutExpired);
+        })
+    };
     let timeout = Timeout {
         timer: Timer::new(
             Duration::from_secs(ORPHANED_SPACES_TIMEOUT_SEC),
             TimerMode::Once,
         ),
         system_id: None,
-        on_expire: Some(|_| {}),
+        on_expire,
     };
     if let Ok(mut commands) = commands.get_entity(entity) {
+        commands.try_remove::<OrphanTimeoutExpired>();
         commands.try_insert(timeout);
     }
     if let Ok(mut commands) = commands.get_entity(display_entity) {
@@ -1135,7 +1157,7 @@ fn remove_display(
             "orphaning strip {} after removal of display {display_id}.",
             strip.id(),
         );
-        orphan_strip(entity, display_entity, commands);
+        orphan_strip(entity, display_entity, strip.is_fullscreen(), commands);
     }
 
     if let Ok(mut commands) = commands.get_entity(display_entity) {
@@ -1203,7 +1225,7 @@ fn reparent_existing_workspaces(
                                 display_entity,
                             );
                         });
-                        cmd.try_remove::<Timeout>()
+                        cmd.try_remove::<(Timeout, OrphanTimeoutExpired)>()
                             .try_remove::<ChildOf>()
                             .try_insert(ChildOf(display_entity));
                     }

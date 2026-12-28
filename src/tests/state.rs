@@ -5297,3 +5297,129 @@ fn test_layout_op_place_onto_cross_display_honors_following_set_width_in_batch()
         width_share(&mut harness, 0)
     );
 }
+
+#[test]
+fn test_orphaned_fullscreen_strip_despawns_on_timeout_without_leaking() {
+    use crate::ecs::{NativeFullscreenMarker, Position, Timeout};
+    use crate::manager::Origin;
+    use crate::tests::harness::find_window_entity;
+    use crate::tests::{EXT_DISPLAY_ID, EXT_WORKSPACE_ID};
+
+    let mut harness = monitor_with_workspaces();
+    let fs_space = EXT_WORKSPACE_ID + 99;
+    {
+        let world = harness.world();
+        let ext_display = world
+            .query::<(Entity, &Display)>()
+            .iter(world)
+            .find(|(_, d)| d.id() == EXT_DISPLAY_ID)
+            .map(|(e, _)| e)
+            .expect("ext display");
+        let ext_strip = world
+            .query::<(Entity, &LayoutStrip)>()
+            .iter(world)
+            .find(|(_, s)| s.id() == EXT_WORKSPACE_ID)
+            .map(|(e, _)| e)
+            .expect("ext strip");
+        let w4 = find_window_entity(4, world);
+        world.spawn((
+            LayoutStrip::fullscreen(fs_space, w4),
+            Position(Origin::default()),
+            ChildOf(ext_display),
+            NativeFullscreenMarker {
+                layout_strip: ext_strip,
+                workspace_id: EXT_WORKSPACE_ID,
+                index: 0,
+            },
+        ));
+    }
+
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(std::time::Duration::from_secs(32));
+
+    let world = harness.world();
+    let leftover_fs = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .filter(|s| s.id() == fs_space)
+        .count();
+    assert_eq!(
+        leftover_fs, 0,
+        "expired orphaned fullscreen strip must be despawned"
+    );
+    let leftover_timeouts = world
+        .query_filtered::<&LayoutStrip, With<Timeout>>()
+        .iter(world)
+        .count();
+    assert_eq!(
+        leftover_timeouts, 0,
+        "no orphaned strip may retain an expired Timeout indefinitely"
+    );
+}
+
+#[test]
+fn test_timeout_fallback_orphan_adoption_prefers_shown_space_and_clears_timeout() {
+    use crate::ecs::display::OrphanTimeoutExpired;
+    use crate::ecs::{Position, Timeout};
+    use crate::manager::Origin;
+    use crate::tests::{EXT_DISPLAY_ID, EXT_WORKSPACE_ID};
+
+    let mut harness = monitor_with_workspaces();
+    let second_space = TEST_WORKSPACE_ID + 88;
+    harness
+        .mock_state
+        .activate_workspace(TEST_DISPLAY_ID, second_space, false);
+    {
+        let world = harness.world();
+        let test_display = world
+            .query::<(Entity, &Display)>()
+            .iter(world)
+            .find(|(_, d)| d.id() == TEST_DISPLAY_ID)
+            .map(|(e, _)| e)
+            .expect("test display");
+        world.spawn((
+            LayoutStrip::new(second_space, 0),
+            Position(Origin::default()),
+            ChildOf(test_display),
+        ));
+    }
+    harness.mock_state.set_active_display(TEST_DISPLAY_ID);
+
+    // Unplug EXT_DISPLAY without moving its windows onto any surviving Space so
+    // fallback adoption triggers once the orphan wait expires.
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: EXT_WORKSPACE_ID,
+    });
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(std::time::Duration::from_secs(32));
+
+    let world = harness.world();
+    let adopted_to_second = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .filter(|s| s.id() == second_space && s.len() > 0)
+        .count();
+    assert_eq!(
+        adopted_to_second, 2,
+        "fallback adoption should land on the active display's currently shown Space ({second_space})"
+    );
+    let leftover_timeouts = world
+        .query_filtered::<&LayoutStrip, With<Timeout>>()
+        .iter(world)
+        .count();
+    let leftover_expired = world
+        .query_filtered::<&LayoutStrip, With<OrphanTimeoutExpired>>()
+        .iter(world)
+        .count();
+    assert_eq!(
+        (leftover_timeouts, leftover_expired),
+        (0, 0),
+        "adopted orphans must clear Timeout and OrphanTimeoutExpired"
+    );
+}

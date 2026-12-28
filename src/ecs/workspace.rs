@@ -6,7 +6,7 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::{Add, RemovedComponents};
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{Added, Changed, Has, With, Without};
+use bevy::ecs::query::{Added, Changed, Has, Or, With, Without};
 use bevy::ecs::schedule::common_conditions::{
     not, on_message, resource_exists, resource_exists_and_changed, resource_removed,
 };
@@ -910,7 +910,7 @@ pub(crate) fn workspace_destroyed_handler(
                 if !display_present {
                     debug!("Workspace destroyed {space_id} with its display; keeping its windows");
                     if let Some(parent) = parent {
-                        crate::ecs::display::orphan_strip(entity, parent, &mut commands);
+                        crate::ecs::display::orphan_strip(entity, parent, false, &mut commands);
                     }
                     continue;
                 }
@@ -1037,10 +1037,17 @@ type OrphanStrips<'w, 's> = Populated<
     (
         &'static LayoutStrip,
         Entity,
-        &'static Timeout,
+        Option<&'static Timeout>,
+        Has<crate::ecs::display::OrphanTimeoutExpired>,
         Option<&'static ChildOf>,
     ),
-    (With<Timeout>, Without<NativeFullscreenMarker>),
+    (
+        Or<(
+            With<Timeout>,
+            With<crate::ecs::display::OrphanTimeoutExpired>,
+        )>,
+        Without<NativeFullscreenMarker>,
+    ),
 >;
 
 #[instrument(level = Level::DEBUG, skip_all)]
@@ -1058,7 +1065,7 @@ fn find_orphaned_workspaces(
     // waited its time.
     let mut gone: BTreeMap<WorkspaceId, (Vec<Entity>, bool)> = BTreeMap::new();
 
-    for (orphan, orphan_entity, timeout, child) in &orphans {
+    for (orphan, orphan_entity, timeout, has_expired, child) in &orphans {
         // Row 0 is the baseline row every space starts with, so re-parent it
         // like a populated strip rather than unexpectedly dropping workspace 1
         // across a display reconnect when empty-workspace reaping is off.
@@ -1072,7 +1079,7 @@ fn find_orphaned_workspaces(
         if child.is_some() {
             // Was reparented, remove timer.
             if let Ok(mut cmd) = commands.get_entity(orphan_entity) {
-                cmd.try_remove::<Timeout>();
+                cmd.try_remove::<(Timeout, crate::ecs::display::OrphanTimeoutExpired)>();
             }
             debug!(
                 "layout strip {} was re-parented, removing timeout.",
@@ -1094,7 +1101,7 @@ fn find_orphaned_workspaces(
         let Some((target_display, target_entity)) = target else {
             let (rows, expired) = gone.entry(orphan.id()).or_default();
             rows.push(orphan_entity);
-            *expired |= timeout.timer.is_finished();
+            *expired |= has_expired || timeout.is_some_and(|t| t.timer.is_finished());
             continue;
         };
 
@@ -1105,7 +1112,8 @@ fn find_orphaned_workspaces(
         );
 
         if let Ok(mut cmd) = commands.get_entity(orphan_entity) {
-            cmd.try_remove::<Timeout>().insert(ChildOf(target_entity));
+            cmd.try_remove::<(Timeout, crate::ecs::display::OrphanTimeoutExpired)>()
+                .insert(ChildOf(target_entity));
             commands.queue(move |world: &mut World| {
                 rescale_reparented(world, orphan_entity, target_entity);
                 crate::ecs::display::refresh_reparented_strip(world, orphan_entity);
@@ -1157,22 +1165,54 @@ fn adopt_gone_spaces(
     if !settled || gone.is_empty() {
         return false;
     }
-    let desktops = || {
-        present.iter().flat_map(|(display, spaces)| {
+    let desktop_list: Vec<(u32, WorkspaceId)> = present
+        .iter()
+        .flat_map(|(display, spaces)| {
             spaces
                 .iter()
                 .filter(|space| !fullscreen.contains(space))
                 .map(|space| (display.id(), *space))
         })
-    };
-    let fallback = window_manager.active_display_id().ok().and_then(|active| {
-        desktops()
-            .find(|(display, _)| *display == active)
-            .or_else(|| desktops().next())
-    });
+        .collect();
+    let fallback = window_manager
+        .active_display_id()
+        .ok()
+        .and_then(|active| {
+            let shown = window_manager.active_display_space(active).ok();
+            shown
+                .and_then(|space| {
+                    desktop_list
+                        .iter()
+                        .copied()
+                        .find(|&(display, candidate)| display == active && candidate == space)
+                })
+                .or_else(|| {
+                    desktop_list
+                        .iter()
+                        .copied()
+                        .find(|&(display, _)| display == active)
+                })
+        })
+        .or_else(|| desktop_list.first().copied());
+    let desktop_windows: Vec<(u32, WorkspaceId, HashSet<WinID>)> =
+        if gone.iter().any(|(_, _, _, ids)| !ids.is_empty()) {
+            desktop_list
+                .iter()
+                .filter_map(|&(display, space)| {
+                    let ids: HashSet<WinID> = window_manager
+                        .windows_in_workspace(space)
+                        .ok()?
+                        .into_iter()
+                        .collect();
+                    Some((display, space, ids))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
     let mut rehomed = false;
     for (space, rows, expired, ids) in gone {
-        let landed = landing(window_manager, desktops(), &ids);
+        let landed = landing(&desktop_windows, &ids);
         let Some((display_id, to_space)) = landed.or(fallback.filter(|_| expired)) else {
             debug!("space {space} is gone; waiting for its windows to land");
             continue;
@@ -1180,35 +1220,31 @@ fn adopt_gone_spaces(
         let Some((_, to_display)) = displays.iter().find(|(d, _)| d.id() == display_id) else {
             continue;
         };
-        if landed.is_none() {
+        let fallback_adopted = landed.is_none();
+        if fallback_adopted {
             warn!("space {space} is gone, and its windows are on no space: to the active display");
         }
         commands.queue(move |world: &mut World| {
-            adopt_orphans(world, space, &rows, to_space, to_display);
+            adopt_orphans(world, space, &rows, to_space, to_display, fallback_adopted);
         });
         rehomed = true;
     }
     rehomed
 }
 
-/// The desktop, of those given as (display, space), holding the most of `ids`.
+/// The desktop, of those given as `(display, space, windows)`, holding the most of `ids`.
 fn landing(
-    window_manager: &WindowManager,
-    desktops: impl Iterator<Item = (u32, WorkspaceId)>,
+    desktops: &[(u32, WorkspaceId, HashSet<WinID>)],
     ids: &HashSet<WinID>,
 ) -> Option<(u32, WorkspaceId)> {
     if ids.is_empty() {
         return None;
     }
     desktops
-        .filter_map(|(display, space)| {
-            let count = window_manager
-                .windows_in_workspace(space)
-                .ok()?
-                .into_iter()
-                .filter(|id| ids.contains(id))
-                .count();
-            (count > 0).then_some((display, space, count))
+        .iter()
+        .filter_map(|(display, space, present_ids)| {
+            let count = ids.iter().filter(|id| present_ids.contains(id)).count();
+            (count > 0).then_some((*display, *space, count))
         })
         .max_by_key(|(_, _, count)| *count)
         .map(|(display, space, _)| (display, space))
@@ -1225,6 +1261,7 @@ fn adopt_orphans(
     rows: &[Entity],
     to_space: WorkspaceId,
     to_display: Entity,
+    in_transit: bool,
 ) {
     let mut rows: Vec<_> = rows
         .iter()
@@ -1276,6 +1313,7 @@ fn adopt_orphans(
         .next();
 
     let mut moved = Vec::new();
+    let mut adopted_windows = Vec::new();
     let mut shown = None;
     let mut first = None;
     for (row, _, empty) in rows {
@@ -1283,16 +1321,27 @@ fn adopt_orphans(
             world.despawn(row);
             continue;
         }
-        world
-            .entity_mut(row)
-            .remove::<(Timeout, crate::ecs::display::OrphanedWindowWidths)>();
+        if let Ok(mut entity) = world.get_entity_mut(row) {
+            entity.remove::<(
+                Timeout,
+                crate::ecs::display::OrphanTimeoutExpired,
+                crate::ecs::display::OrphanedWindowWidths,
+            )>();
+        }
         let windows = rehome_row(world, row, to_space, to_display, number);
         if focused.is_some_and(|focused| windows.contains(&focused)) {
             shown = Some(row);
         }
+        if in_transit {
+            adopted_windows.extend(windows);
+        }
         first.get_or_insert(row);
         moved.push(number + 1);
         number += 1;
+    }
+    if in_transit && !adopted_windows.is_empty() {
+        ColumnInTransit::spawn(adopted_windows, &mut world.commands());
+        world.flush();
     }
     if moved.is_empty() {
         info!("space {space} is gone, and none of its workspaces held a window");
@@ -1303,10 +1352,14 @@ fn adopt_orphans(
     }
     let (was_active, was_selected) = replaced;
     if let Some(row) = shown.or(first.filter(|_| was_active)) {
-        world.entity_mut(row).insert(ActiveWorkspaceMarker);
-    } else if was_selected && let Some(row) = first {
-        world
-            .entity_mut(row)
+        if let Ok(mut entity) = world.get_entity_mut(row) {
+            entity.insert(ActiveWorkspaceMarker);
+        }
+    } else if was_selected
+        && let Some(row) = first
+        && let Ok(mut entity) = world.get_entity_mut(row)
+    {
+        entity
             .remove::<PreviousStripPosition>()
             .insert(SelectedVirtualMarker);
         crate::ecs::display::refresh_reparented_strip(world, row);

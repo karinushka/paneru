@@ -24,6 +24,15 @@ fn display_table(lua: &mlua::Lua, display: &DisplaySet) -> mlua::Result<mlua::Ta
     table.set("y", display.frame.y)?;
     table.set("width", display.frame.width)?;
     table.set("height", display.frame.height)?;
+    if let Some(space_id) = display
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.active)
+        .or_else(|| display.workspaces.first())
+        .map(|workspace| workspace.native_id)
+    {
+        table.set("space_id", space_id)?;
+    }
     Ok(table)
 }
 
@@ -128,6 +137,10 @@ impl UserData for WindowSet {
             Ok(this.workspace_of(id).map(|workspace| workspace.number))
         });
 
+        methods.add_method("space_of", |_, this, id: WinID| {
+            Ok(this.workspace_of(id).map(|workspace| workspace.native_id))
+        });
+
         // The whole display record, so a script can work out pixel geometry
         // itself when fractions are not enough.
         methods.add_method("display_of", |lua, this, id: WinID| {
@@ -191,7 +204,17 @@ impl UserData for WindowSet {
             },
         );
 
-        methods.add_method("view", |_, this, workspace: u32| Ok(this.view(workspace)));
+        methods.add_method(
+            "view",
+            |_, this, (workspace, opts): (u32, Option<mlua::Table>)| {
+                let Some(opts) = opts else {
+                    return Ok(this.view(workspace));
+                };
+                let space = opts.get::<Option<u64>>("space")?;
+                let snap = opts.get::<Option<bool>>("snap")?.unwrap_or(false);
+                Ok(this.view_on(space, workspace, snap))
+            },
+        );
 
         methods.add_method(
             "move_workspace",
@@ -273,5 +296,91 @@ mod tests {
         assert_eq!(ids, vec![1, 3]);
         assert_eq!(second_x, 100);
         assert!(first_active);
+    }
+
+    #[test]
+    fn space_helpers_and_view_opts_drive_workspace_ops_purely_in_lua() {
+        use crate::types::windowset::{ColumnSet, LayoutOp, WindowRec, WorkspaceSet};
+
+        let record = |id| WindowRec {
+            id,
+            app_name: "App".to_string(),
+            bundle_id: "com.example.app".to_string(),
+            title: format!("Win {id}"),
+            role: Some("AXWindow".to_string()),
+            subrole: Some("AXStandardWindow".to_string()),
+            frame: None,
+            floating: false,
+            managed: true,
+            visible: true,
+            focused: id == 1,
+        };
+        let d1 = DisplaySet {
+            id: 1,
+            frame: Frame {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            active: true,
+            workspaces: Arc::new(vec![WorkspaceSet {
+                number: 1,
+                native_id: 10,
+                active: true,
+                columns: Arc::new(vec![ColumnSet::single(record(1), 0.5)]),
+                floating: Arc::new(Vec::new()),
+            }]),
+        };
+        let d2 = DisplaySet {
+            id: 2,
+            frame: Frame {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            active: false,
+            workspaces: Arc::new(vec![WorkspaceSet {
+                number: 1,
+                native_id: 20,
+                active: false,
+                columns: Arc::new(Vec::new()),
+                floating: Arc::new(Vec::new()),
+            }]),
+        };
+
+        let lua = mlua::Lua::new();
+        lua.globals()
+            .set("ws", WindowSet::new(vec![d1, d2], Some(1)))
+            .expect("set ws");
+        let returned: mlua::Value = lua
+            .load(
+                "local src_space = ws:space_of(1)
+                 local src_ws = ws:workspace_of(1)
+                 local displays = ws:displays()
+                 assert(ws:display_of(1).space_id == 10)
+                 assert(displays[2].space_id == 20)
+                 local next_ws = ws:move_workspace(src_space, src_ws, displays[2].space_id, 1)
+                 return next_ws:view(1, { space = displays[2].space_id, snap = true })",
+            )
+            .eval()
+            .expect("run lua");
+        assert_eq!(
+            super::returned_ops(&returned).expect("ops"),
+            vec![
+                LayoutOp::MoveWorkspace {
+                    space: 10,
+                    workspace: 1,
+                    to_space: 20,
+                    to_workspace: 1,
+                },
+                LayoutOp::View {
+                    workspace: 1,
+                    snap: true,
+                    space: Some(20),
+                },
+            ]
+        );
     }
 }

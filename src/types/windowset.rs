@@ -40,9 +40,13 @@ pub enum LayoutOp {
     /// Put `window`'s whole column, a stack with all its windows, into
     /// workspace `workspace` of macOS space `space`: at column `index` (once
     /// the column has left its place, so as it will be numbered afterwards),
-    /// or at the end; or, with `onto`, into that window's column. A floating
-    /// window is tiled as it goes. A workspace one past the last is made.
-    /// Focus and what is shown stay as they are.
+    /// or at the end; or, with `onto`, stack a single window (not a multi-window
+    /// stack) into that window's column, adopting its width share. A floating
+    /// window is tiled as it goes; minimized and hidden windows are refused. A
+    /// missing workspace number is created (with `renumber_workspaces`, only
+    /// the number right after the last). What workspace is shown stays as it
+    /// is; moving the focused window off an active workspace hands focus to a
+    /// neighbour.
     Place {
         window: WinID,
         space: u64,
@@ -707,36 +711,53 @@ impl WindowSet {
     /// Shows virtual workspace `workspace` on the active display's active space.
     #[must_use]
     pub fn view(&self, workspace: u32) -> Self {
+        self.view_on(None, workspace, false)
+    }
+
+    /// Shows virtual workspace `workspace` on `space` (or the active display's
+    /// active space when `space` is `None`). When `snap` is `true`, the switch
+    /// skips virtual workspace animations.
+    #[must_use]
+    pub fn view_on(&self, space: Option<u64>, workspace: u32, snap: bool) -> Self {
         self.with(
             LayoutOp::View {
                 workspace,
-                snap: false,
-                space: None,
+                snap,
+                space,
             },
             |displays| {
-                let Some((display_idx, target_space)) = displays
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, display)| {
-                        display.active.then(|| {
-                            display
-                                .workspaces
-                                .iter()
-                                .find(|candidate| candidate.active)
-                                .or_else(|| display.workspaces.first())
-                                .map(|candidate| (i, candidate.native_id))
-                        })?
-                    })
-                    .or_else(|| {
-                        displays.iter().enumerate().find_map(|(i, display)| {
-                            display
-                                .workspaces
-                                .iter()
-                                .find(|candidate| candidate.active)
-                                .map(|candidate| (i, candidate.native_id))
+                let target = match space {
+                    Some(space) => displays.iter().enumerate().find_map(|(i, display)| {
+                        display
+                            .workspaces
+                            .iter()
+                            .any(|candidate| candidate.native_id == space)
+                            .then_some((i, space))
+                    }),
+                    None => displays
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, display)| {
+                            display.active.then(|| {
+                                display
+                                    .workspaces
+                                    .iter()
+                                    .find(|candidate| candidate.active)
+                                    .or_else(|| display.workspaces.first())
+                                    .map(|candidate| (i, candidate.native_id))
+                            })?
                         })
-                    })
-                else {
+                        .or_else(|| {
+                            displays.iter().enumerate().find_map(|(i, display)| {
+                                display
+                                    .workspaces
+                                    .iter()
+                                    .find(|candidate| candidate.active)
+                                    .map(|candidate| (i, candidate.native_id))
+                            })
+                        }),
+                };
+                let Some((display_idx, target_space)) = target else {
                     return;
                 };
                 if !displays[display_idx].workspaces.iter().any(|candidate| {
@@ -744,9 +765,23 @@ impl WindowSet {
                 }) {
                     return;
                 }
-                for candidate in Arc::make_mut(&mut displays[display_idx].workspaces) {
-                    if candidate.native_id == target_space {
-                        candidate.active = candidate.number == workspace;
+                for (i, display) in displays.iter_mut().enumerate() {
+                    if i == display_idx {
+                        display.active = true;
+                        for candidate in Arc::make_mut(&mut display.workspaces) {
+                            if candidate.native_id == target_space {
+                                candidate.active = candidate.number == workspace;
+                            } else if candidate.active {
+                                candidate.active = false;
+                            }
+                        }
+                    } else {
+                        display.active = false;
+                        if display.workspaces.iter().any(|candidate| candidate.active) {
+                            for candidate in Arc::make_mut(&mut display.workspaces) {
+                                candidate.active = false;
+                            }
+                        }
                     }
                 }
             },
@@ -1760,5 +1795,34 @@ mod tests {
             .map(|w| (w.native_id, w.number, w.active))
             .collect();
         assert_eq!(d1, vec![(20, 1, false), (20, 2, true), (21, 2, false)]);
+    }
+
+    #[test]
+    fn view_on_switches_target_space_and_records_options() {
+        let mut displays = (*two_displays().displays).clone();
+        let mut ws2 = empty_workspace(20, false);
+        ws2.number = 2;
+        Arc::make_mut(&mut displays[1].workspaces).push(ws2);
+
+        let after = WindowSet::new(displays, Some(1)).view_on(Some(20), 2, true);
+        assert!(!after.displays()[0].active);
+        assert!(after.displays()[0].workspaces.iter().all(|w| !w.active));
+        assert!(after.displays()[1].active);
+        assert_eq!(
+            after.displays()[1]
+                .workspaces
+                .iter()
+                .map(|w| (w.number, w.active))
+                .collect::<Vec<_>>(),
+            vec![(1, false), (2, true)]
+        );
+        assert_eq!(
+            after.ops(),
+            vec![LayoutOp::View {
+                workspace: 2,
+                snap: true,
+                space: Some(20),
+            }]
+        );
     }
 }

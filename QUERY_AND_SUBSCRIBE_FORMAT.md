@@ -303,17 +303,21 @@ workspace. Workspaces are numbered from 1.
 `view` shows a workspace of the active Space, or of native Space `space` on the
 display that has it, which then becomes the active display. With `snap` it is
 shown at once, whatever `virtual_workspace_animations` says. Both fields are
-optional.
+optional. Viewing a workspace that is already shown on its Space is a no-op.
+`view` is refused if the Space does not exist, is not currently shown on its
+display, is fullscreen, or if `renumber_workspaces` is enabled and `workspace`
+skips past the next number after the last.
 
 `move_workspace` moves a workspace with its windows, stacks and width shares.
 Within one Space it reorders the workspaces. To another display's Space it
-arrives hidden, and if it was the one shown, its old display shows a neighbour.
-Both Spaces must be shown on their displays, and it can't change native Spaces
-on one display.
+arrives hidden; if it was the one shown, its old display shows a neighbour, and
+moving a Space's sole workspace leaves a fresh empty workspace 1 behind.
+Both Spaces must be shown on their displays, neither Space may be fullscreen,
+and moving between two native Spaces on the same display is refused.
 
 ## Placing a tiled column
 
-The IPC request `WindowSetApply` can carry a `place` layout operation.
+The IPC requests `WindowSetApply` and `Apply` can carry a `place` layout operation.
 Name any window in the column and give the destination native Space ID, one-based virtual workspace number and zero-based column index.
 The JSON shows the structure of the MessagePack request.
 The index is measured after lifting the column out of its source and may point just past the last remaining column to append.
@@ -323,16 +327,16 @@ The index is measured after lifting the column out of its source and may point j
 ```
 
 `index` is optional. Without it the column goes to the end.
-With `onto` instead, naming a window of the destination workspace, the window joins that window's column as a stack.
-A floating window is tiled as it is placed.
+With `onto` instead, naming a window of the destination workspace, the window joins that window's column as a stack and adopts its width share. `onto` requires a single window (or a floating window); a multi-window stack is refused (`unstack` a window first).
+A floating window is tiled as it is placed; minimized and hidden windows are refused.
 
-The destination must be on the native Space currently shown on its display. A number that names no virtual workspace creates it out of sight. With `renumber_workspaces`, only the number after the last does.
+The destination must be on the native Space currently shown on its display, and neither source nor destination Space may be fullscreen. A number that names no virtual workspace creates it out of sight. With `renumber_workspaces`, only the number after the last does.
 It can be an unselected virtual workspace within that Space.
 The source native Space must also be shown on its display.
-The operation uses window positioning and skips requests that would require changing native Spaces on one display.
+The operation uses window positioning and refuses requests that would require changing native Spaces on one display.
 This operation is available through IPC.
-The whole column moves, including its stack or tabs, without switching to the destination workspace.
-Stale or invalid destinations are skipped, as with other layout operations.
+The whole column moves, including its stack or tabs, without switching which workspace is shown; moving the focused window out of an active workspace hands focus to a neighbour (or clears focus if no window remains).
+Stale or invalid destinations are skipped (and reported as `Refused` by `Apply`), as with other layout operations.
 
 To move one window out of a stack, send `unstack` before `place` in the same request.
 Paneru applies the operations in order.

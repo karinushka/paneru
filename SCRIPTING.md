@@ -271,9 +271,9 @@ A handler that raises partway through changes nothing either, because it never r
 | `ws:workspaces()` | Every workspace number |
 | `ws:workspace_windows(n)` | The windows on workspace `n` |
 | `ws:columns([n])` | The columns of a workspace, each a list of window IDs |
-| `ws:column_of(id)` / `ws:workspace_of(id)` | The column index / workspace number a window is on |
-| `ws:display_of(id)` | The display a window is on: `{ id, active, x, y, width, height }` |
-| `ws:displays()` | Every display in the same form, also a display with no windows. Pass an `id` to `window displaymove <id>` |
+| `ws:column_of(id)` / `ws:workspace_of(id)` / `ws:space_of(id)` | The column index / workspace number / native macOS Space ID a window is on |
+| `ws:display_of(id)` | The display a window is on: `{ id, active, x, y, width, height, space_id }` |
+| `ws:displays()` | Every display in the same form, also a display with no windows. Pass `id` to `window displaymove <id>` or `space_id` to `ws:view` / `ws:move_workspace` |
 | `ws:east(id)` / `ws:west(id)` | The window one column over |
 | `ws:next(id)` / `ws:prev(id)` | The next/previous window, wrapping |
 
@@ -287,7 +287,7 @@ Each method returns a new window set:
 - `ws:focus(id)`
 - `ws:swap(a, b)`
 - `ws:shift(id, workspace[, follow])`
-- `ws:view(workspace)`
+- `ws:view(workspace[, opts])` — optional `opts = { space = <space_id>, snap = <bool> }`
 - `ws:float(id[, rect])`
 - `ws:sink(id)`
 - `ws:manage(id)`
@@ -298,7 +298,7 @@ Each method returns a new window set:
 - `ws:unstack(id)`
 - `ws:move_workspace(space, workspace, to_space, to_workspace)`
 
-`ws:move_workspace` moves a virtual workspace whole, windows, stacks and widths and all, given by its macOS space (a workspace record's `native_id`) and number. To another number of the same space, it reorders them. To another display's space, it arrives there hidden, and its old display shows its neighbour.
+`ws:move_workspace` moves a virtual workspace whole, windows, stacks and widths and all, given by its native macOS Space ID (`ws:space_of(id)` or a display's `space_id`; use `paneru.query_workspaces()` or `paneru.query_desktops()` to inspect multiple macOS Spaces on one display) and one-based workspace number. To another number of the same Space, it reorders them. To another display's Space, it arrives there hidden, and if it was shown its old display shows its neighbour (moving a Space's sole workspace leaves a fresh empty workspace 1 behind). Both Spaces must currently be shown on their displays, moving across Spaces on the same display is refused, and fullscreen Spaces cannot be moved.
 
 `ws:float(id)` takes a window out of the tiling layout and leaves it where it is. `ws:float(id, rect)` places it relative to display fractions:
 

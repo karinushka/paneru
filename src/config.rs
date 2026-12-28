@@ -1557,7 +1557,7 @@ pub struct MainOptions {
     pub window_resize_step: Option<f64>,
 
     /// If enabled, an empty virtual workspace will be removed.
-    /// Default: true.
+    /// Default: false.
     pub reap_empty_workspaces: Option<bool>,
 
     /// Keeps each space's virtual workspaces numbered 1, 2, 3… without gaps:

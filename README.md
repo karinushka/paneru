@@ -298,6 +298,7 @@ $ paneru send-cmd <command> [args...]
 | Command                    | Description                                      |
 | -------------------------- | ------------------------------------------------ |
 | `window focus <direction\|number\|managed\|unmanaged>` | Move focus by direction, column number, managed or unmanaged. First, last, and numbered jumps restore the last focused window in a split stack |
+| `window focus id <window_id>` | Focus a window by its ID, tiled or floating. IDs come from `window_id` in `paneru query state`; an unknown ID does nothing |
 | `window swap <direction>`  | Swap the focused window with a neighbour         |
 | `window center`            | Center the focused window on screen              |
 | `window snap`              | Snap the focused window into the visible viewport |
@@ -380,6 +381,9 @@ $ paneru send-cmd window focus first
 
 # Jump to the second window from the left.
 $ paneru send-cmd window focus 2
+
+# Focus a specific window, e.g. a floating one or one inside a stack.
+$ paneru send-cmd window focus id 40428
 
 # Switch directly to virtual workspace 3.
 $ paneru send-cmd window virtualnum 3

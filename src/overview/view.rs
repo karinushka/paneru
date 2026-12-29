@@ -7,10 +7,9 @@
 //!    ├─ backdrop                   the wallpaper, blurred (opaque throughout)
 //!    ├─ tint                       opacity 0 → 1
 //!    ├─ container                  vertical scroll
-//!    │  └─ per row: viewport       the row's "screen": wallpaper, shrinks
-//!    │              bar            menu bar, fades out
-//!    │              pan            horizontal pan of the row's columns
-//!    │              └─ tiled cards
+//!    │  ├─ row viewports           each row's "screen": wallpaper + fading bar
+//!    │  ├─ row pans                horizontal pan of each row's tiled cards
+//!    │  └─ row labels              workspace badges above every row
 //!    └─ floating cards             pinned top-right shelf, above every row
 //! ```
 //!
@@ -182,7 +181,8 @@ struct Card {
     /// The window's snapshot.
     content: Retained<CALayer>,
     window_id: i32,
-    floating: bool,
+    /// The row whose `pan` layer holds the card; `None` on the floating shelf.
+    row: Option<usize>,
     /// On the active row (or floating shelf): captured at full resolution, before showing.
     best: bool,
     /// Capture order (lower first), see [`Rank`].
@@ -193,6 +193,30 @@ impl Card {
     fn update_ring(&self, selected: Option<i32>) {
         self.animated
             .show_ring(selected.map_or(self.focused, |id| id == self.window_id));
+    }
+
+    /// Moves the card to `row`'s `pan` layer when its window changed row
+    /// without changing the flat card order, shifting `overview` by the
+    /// difference between the old and new rows' settled pans so the subsequent
+    /// `morph` starts from the same screen `x`.
+    fn follow_row(&mut self, row: Option<usize>, rows: &[RowLayers], old_pans: &[f64]) {
+        if self.row != row
+            && let Some(new_row) = row
+            && let Some(target) = rows.get(new_row)
+        {
+            if let Some(old_row) = self.row
+                && let (Some(&old_pan), Some(&new_pan)) =
+                    (old_pans.get(old_row), old_pans.get(new_row))
+            {
+                let pan_shift = old_pan - new_pan;
+                if pan_shift.abs() > f64::EPSILON {
+                    self.animated.overview = self.animated.overview.offset(pan_shift, 0.0);
+                    self.animated.set(1.0);
+                }
+            }
+            target.pan.layer.addSublayer(&self.animated.layer);
+            self.row = row;
+        }
     }
 
     fn shot(&self) -> Shot {
@@ -244,6 +268,21 @@ struct RowLayers {
     pan: Animated,
     /// The workspace's name above the row, shown once open.
     label: Animated,
+}
+
+/// Stacks row sublayers on `container` in three passes — viewports, then pans,
+/// then labels — so a card sliding upward into an earlier row isn't clipped by
+/// a lower row's wallpaper while in flight.
+fn stack_row_layers(container: &CALayer, rows: &[RowLayers]) {
+    for row in rows {
+        container.addSublayer(&row.viewport.layer);
+    }
+    for row in rows {
+        container.addSublayer(&row.pan.layer);
+    }
+    for row in rows {
+        container.addSublayer(&row.label.layer);
+    }
 }
 
 struct Panel {
@@ -632,28 +671,34 @@ fn visible_set<K>(layout: &DisplayLayout<K>, margin: f64) -> HashSet<i32> {
 }
 
 fn strip_cards<K>(
+    row: usize,
     strip: &super::StripPlacement<K>,
-) -> impl Iterator<Item = (&super::WindowPlacement<K>, bool, bool, Rank)> {
+) -> impl Iterator<Item = (&super::WindowPlacement<K>, Option<usize>, bool, Rank)> {
     let focus = strip.windows.iter().position(|w| w.focused);
     strip.windows.iter().enumerate().map(move |(col, window)| {
         let distance = focus.map(|f| f.abs_diff(col));
         let rank = Rank::of_card(strip.active, window.focused, false, distance);
-        (window, false, strip.active, rank)
+        (window, Some(row), strip.active, rank)
     })
 }
 
 /// Cards in the order the panels hold them: every row's tiled windows,
 /// then every floating shelf window (drawn pinned on top), paired with
-/// `(floating, best, rank)`.
+/// `(row, best, rank)` where `row` is `None` on the floating shelf.
 fn cards_of<K>(
     layout: &DisplayLayout<K>,
-) -> impl Iterator<Item = (&super::WindowPlacement<K>, bool, bool, Rank)> {
-    layout.strips.iter().flat_map(strip_cards).chain(
-        layout
-            .floating
-            .iter()
-            .map(|w| (w, true, true, Rank::of_card(true, w.focused, true, None))),
-    )
+) -> impl Iterator<Item = (&super::WindowPlacement<K>, Option<usize>, bool, Rank)> {
+    layout
+        .strips
+        .iter()
+        .enumerate()
+        .flat_map(|(row, strip)| strip_cards(row, strip))
+        .chain(
+            layout
+                .floating
+                .iter()
+                .map(|w| (w, None, true, Rank::of_card(true, w.focused, true, None))),
+        )
 }
 
 impl OverviewManager {
@@ -1185,63 +1230,65 @@ impl OverviewManager {
         );
         flipped.addSublayer(&container.layer);
 
-        let make_card =
-            |window: &super::WindowPlacement<K>, floating: bool, best: bool, rank: Rank| -> Card {
-                let mut card =
-                    Animated::new(CALayer::new(), window.rest, window.overview, (1.0, 1.0));
-                card.corner = card.open_points(CARD_RADIUS);
-                let content = CALayer::new();
-                content.setFrame(CGRect::new(
-                    CGPoint::new(0.0, 0.0),
-                    CGSize::new(card.base.0, card.base.1),
-                ));
-                content.setContentsGravity(unsafe { kCAGravityResize });
-                content.setContentsScale(scale);
-                // Tiled cards hold their slot with a placeholder until the image
-                // lands. Floating cards start on top of the screen at rest, so one
-                // whose capture never comes (or is blocked) would cover windows
-                // under it: leave it clear instead.
-                if !self.previews {
-                    let label = labels.get(&window.window_id);
-                    let icon = label
-                        .and_then(|l| l.pid)
-                        .and_then(|pid| self.icons.get(&pid))
-                        .and_then(Option::as_deref);
-                    add_tile(
-                        &content,
-                        &card,
-                        label.map(|l| l.title.as_str()),
-                        icon,
-                        scale,
-                    );
-                } else if !floating {
-                    content.setBackgroundColor(Some(&color(0.3, 0.32, 0.36, 1.0)));
-                }
-                card.layer.addSublayer(&content);
-                let (r, g, b) = self.ring_color;
-                card.ring_outside(
-                    content.clone(),
-                    &color(r, g, b, 1.0),
-                    self.ring_width,
-                    self.ring_gap,
+        let make_card = |window: &super::WindowPlacement<K>,
+                         row: Option<usize>,
+                         best: bool,
+                         rank: Rank|
+         -> Card {
+            let mut card = Animated::new(CALayer::new(), window.rest, window.overview, (1.0, 1.0));
+            card.corner = card.open_points(CARD_RADIUS);
+            let content = CALayer::new();
+            content.setFrame(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(card.base.0, card.base.1),
+            ));
+            content.setContentsGravity(unsafe { kCAGravityResize });
+            content.setContentsScale(scale);
+            // Tiled cards hold their slot with a placeholder until the image
+            // lands. Floating cards start on top of the screen at rest, so one
+            // whose capture never comes (or is blocked) would cover windows
+            // under it: leave it clear instead.
+            if !self.previews {
+                let label = labels.get(&window.window_id);
+                let icon = label
+                    .and_then(|l| l.pid)
+                    .and_then(|pid| self.icons.get(&pid))
+                    .and_then(Option::as_deref);
+                add_tile(
+                    &content,
+                    &card,
+                    label.map(|l| l.title.as_str()),
+                    icon,
+                    scale,
                 );
-                let card = Card {
-                    animated: card,
-                    focused: window.focused,
-                    search_label: None,
-                    content,
-                    window_id: window.window_id,
-                    floating,
-                    best,
-                    rank,
-                };
-                card.update_ring(self.selected);
-                card
+            } else if row.is_some() {
+                content.setBackgroundColor(Some(&color(0.3, 0.32, 0.36, 1.0)));
+            }
+            card.layer.addSublayer(&content);
+            let (r, g, b) = self.ring_color;
+            card.ring_outside(
+                content.clone(),
+                &color(r, g, b, 1.0),
+                self.ring_width,
+                self.ring_gap,
+            );
+            let card = Card {
+                animated: card,
+                focused: window.focused,
+                search_label: None,
+                content,
+                window_id: window.window_id,
+                row,
+                best,
+                rank,
             };
+            card.update_ring(self.selected);
+            card
+        };
 
         let mut rows = Vec::new();
         let mut cards = Vec::new();
-        for strip in &layout.strips {
+        for (row, strip) in layout.strips.iter().enumerate() {
             let mut viewport = Animated::new(
                 CALayer::new(),
                 strip.viewport_rest,
@@ -1268,19 +1315,16 @@ impl OverviewManager {
                 bar
             });
             viewport.corner = viewport.open_points(CARD_RADIUS);
-            container.layer.addSublayer(&viewport.layer);
 
             let (pan_rest, pan_open) = pan_frames(size, strip.shown_pan());
             let pan = Animated::new(CALayer::new(), pan_rest, pan_open, (1.0, 1.0));
-            container.layer.addSublayer(&pan.layer);
 
-            for (window, floating, best, rank) in strip_cards(strip) {
-                let entry = make_card(window, floating, best, rank);
+            for (window, row, best, rank) in strip_cards(row, strip) {
+                let entry = make_card(window, row, best, rank);
                 pan.layer.addSublayer(&entry.animated.layer);
                 cards.push(entry);
             }
             let label = row_label(strip.virtual_index, &strip.label, scale);
-            container.layer.addSublayer(&label.layer);
             rows.push(RowLayers {
                 viewport,
                 bar,
@@ -1288,11 +1332,12 @@ impl OverviewManager {
                 label,
             });
         }
+        stack_row_layers(&container.layer, &rows);
         // Pinned floating shelf sits on `flipped` above `container` so vertical
         // row scrolling and horizontal strip panning never move it.
         for window in &layout.floating {
             let rank = Rank::of_card(true, window.focused, true, None);
-            let entry = make_card(window, true, true, rank);
+            let entry = make_card(window, None, true, rank);
             flipped.addSublayer(&entry.animated.layer);
             cards.push(entry);
         }
@@ -1520,8 +1565,8 @@ impl OverviewManager {
             let same_cards = panel
                 .cards
                 .iter()
-                .map(|c| (c.window_id, c.floating))
-                .eq(cards_of(layout).map(|(w, floating, ..)| (w.window_id, floating)));
+                .map(|c| (c.window_id, c.row.is_none()))
+                .eq(cards_of(layout).map(|(w, row, ..)| (w.window_id, row.is_none())));
             if panel.rows.len() != layout.strips.len() || !same_cards {
                 return false;
             }
@@ -1533,6 +1578,7 @@ impl OverviewManager {
         for (panel, layout) in self.panels.iter_mut().zip(layouts) {
             let (rest, open) = container_frames(layout);
             panel.container.morph(rest, open, spring, duration);
+            let old_pans: Vec<f64> = panel.rows.iter().map(|row| row.pan.overview.x).collect();
             for (row, strip) in panel.rows.iter_mut().zip(&layout.strips) {
                 row.viewport.morph(
                     strip.viewport_rest,
@@ -1545,7 +1591,8 @@ impl OverviewManager {
                 let label_rect = row_label_rect(&strip.label, row.label.base);
                 row.label.morph(label_rect, label_rect, spring, duration);
             }
-            for (card, (window, _, best, rank)) in panel.cards.iter_mut().zip(cards_of(layout)) {
+            for (card, (window, row, best, rank)) in panel.cards.iter_mut().zip(cards_of(layout)) {
+                card.follow_row(row, &panel.rows, &old_pans);
                 card.best = best;
                 card.rank = rank;
                 card.focused = window.focused;
@@ -1819,7 +1866,7 @@ mod tests {
 
             let layout = make_layout(0);
             let initial_ranks: Vec<_> = cards_of(&layout)
-                .map(|(window, floating, best, rank)| {
+                .map(|(window, row, best, rank)| {
                     let card = Card {
                         animated: Animated::new(
                             CALayer::new(),
@@ -1831,7 +1878,7 @@ mod tests {
                         search_label: None,
                         content: CALayer::new(),
                         window_id: window.window_id,
-                        floating,
+                        row,
                         best,
                         rank,
                     };
@@ -1870,6 +1917,112 @@ mod tests {
                     (103, true, Rank::Focused),
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn a_card_follows_its_window_to_another_row_when_the_order_stays() {
+        use crate::overview::layers::with_headless_ca;
+        use crate::overview::{Metrics, StripInput, WindowInput, layout_display};
+
+        with_headless_ca(|| {
+            // One window on row 0, and a lone one on row 1 that moves to row 2.
+            let make_layout = |lone_row: u32| {
+                let window = |key: u32, window_id: i32| WindowInput {
+                    key,
+                    window_id,
+                    layout_frame: Rect::new(0.0, 0.0, 1800.0, 1130.0),
+                    real_frame: None,
+                    focused: key == 2,
+                };
+                let strips: Vec<_> = (0..3)
+                    .map(|row| StripInput {
+                        virtual_index: row,
+                        active: row == lone_row,
+                        windows: match row {
+                            0 => vec![window(1, 101)],
+                            _ if row == lone_row => vec![window(2, 102)],
+                            _ => vec![],
+                        },
+                    })
+                    .collect();
+                layout_display((1800.0, 1169.0), &strips, &[], 1.0, &Metrics::default())
+            };
+            let (before, after) = (make_layout(1), make_layout(2));
+            let order = |layout: &DisplayLayout<u32>| -> Vec<_> {
+                cards_of(layout).map(|(w, ..)| w.window_id).collect()
+            };
+            let rows_in = |layout: &DisplayLayout<u32>| -> Vec<_> {
+                cards_of(layout).map(|(_, row, ..)| row).collect()
+            };
+            assert_eq!(order(&before), order(&after));
+            assert_eq!(rows_in(&before), [Some(0), Some(1)]);
+            assert_eq!(rows_in(&after), [Some(0), Some(2)]);
+
+            let layer = |frame: Rect| Animated::new(CALayer::new(), frame, frame, (1.0, 1.0));
+            let unit = Rect::new(0.0, 0.0, 10.0, 10.0);
+            let rows: Vec<_> = (0..3)
+                .map(|_| RowLayers {
+                    viewport: layer(unit),
+                    bar: None,
+                    pan: layer(unit),
+                    label: layer(unit),
+                })
+                .collect();
+
+            // Verify row stacking keeps every viewport behind every pan layer
+            // (and labels on top) so upward card slides aren't clipped.
+            let container = CALayer::new();
+            stack_row_layers(&container, &rows);
+            let stacked = unsafe { container.sublayers() }.expect("container sublayers");
+            let index_of = |needle: &CALayer| {
+                stacked
+                    .iter()
+                    .position(|layer| std::ptr::eq(&raw const *layer, needle))
+                    .expect("layer present in container")
+            };
+            for r in &rows {
+                for other in &rows {
+                    assert!(
+                        index_of(&r.viewport.layer) < index_of(&other.pan.layer),
+                        "all viewports must sit beneath all card pan layers"
+                    );
+                    assert!(
+                        index_of(&r.pan.layer) < index_of(&other.label.layer),
+                        "all pan layers must sit beneath all row labels"
+                    );
+                }
+            }
+
+            // Moving from a panned row (-600) onto an unpanned row (0) must
+            // shift the card's local overview rect by old_pan - new_pan (-600)
+            // so `morph` starts from the same screen x without jumping.
+            let initial_rect = Rect::new(1300.0, 300.0, 200.0, 100.0);
+            let mut card = Card {
+                animated: layer(initial_rect),
+                focused: true,
+                search_label: None,
+                content: CALayer::new(),
+                window_id: 102,
+                row: Some(1),
+                best: true,
+                rank: Rank::Focused,
+            };
+            card.animated.set(1.0);
+            rows[1].pan.layer.addSublayer(&card.animated.layer);
+
+            let old_pans = [0.0, -600.0, 0.0];
+            let target_row = rows_in(&after)[1];
+            card.follow_row(target_row, &rows, &old_pans);
+
+            assert_eq!(card.row, Some(2));
+            let sublayers = |row: usize| {
+                let layers = unsafe { rows[row].pan.layer.sublayers() };
+                layers.map_or(0, |layers| layers.len())
+            };
+            assert_eq!((sublayers(1), sublayers(2)), (0, 1));
+            assert!((card.animated.overview.x - 700.0).abs() < f64::EPSILON);
+            assert!((card.animated.layer.position().x - 800.0).abs() < f64::EPSILON);
         });
     }
 }

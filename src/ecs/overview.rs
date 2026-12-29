@@ -85,6 +85,14 @@ impl OverviewPhase {
     pub fn is_active(self) -> bool {
         self != Self::Closed
     }
+
+    /// Whether the opaque overview panel covers the real windows, so animating
+    /// them through intermediate frames behind it only wastes AX writes.
+    /// Excludes `Scrubbing`, which starts at progress `0.0` before the panel
+    /// is shown.
+    pub fn hides_windows(self) -> bool {
+        matches!(self, Self::Opening | Self::Open | Self::Closing)
+    }
 }
 
 struct DisplayEntry {

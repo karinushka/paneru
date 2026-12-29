@@ -15,6 +15,7 @@ use crate::tests::{
     TEST_MENUBAR_HEIGHT, TEST_PROCESS_ID, TEST_WINDOW_HEIGHT, TEST_WINDOW_WIDTH, TEST_WORKSPACE_ID,
     TestHarness,
 };
+use crate::types::windowset::LayoutOp;
 
 fn tick() -> Event {
     Event::Command {
@@ -2125,4 +2126,88 @@ fn prepare_other_stage_clears_stale_preview_offsets_and_closing_fit_all_keeps_ac
     let other = entry.other_layout.as_ref().unwrap();
     assert_eq!(other.view_scroll, None);
     assert_eq!(other.strips[0].view_pan, None);
+}
+
+#[test]
+fn layout_changes_while_overview_open_snap_immediately_without_reverting_resizes() {
+    use crate::ecs::ResizeMarker;
+    use std::time::Duration;
+
+    let config = crate::config::Config::try_from(
+        "[options]\nanimation_speed = 8.0\nvirtual_workspace_animations = true\n",
+    )
+    .expect("valid test config");
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    // Let initial startup layout settle completely.
+    harness.advance(Duration::from_secs(2));
+
+    let window_state = |world: &mut World, id: i32| {
+        let mut query = world.query::<(
+            &Window,
+            &Position,
+            &Bounds,
+            Has<RepositionMarker>,
+            Has<ResizeMarker>,
+        )>();
+        let (window, pos, bounds, moving, resizing) = query
+            .iter(world)
+            .find(|(w, ..)| w.id() == id)
+            .expect("window exists");
+        (window.frame(), pos.0, bounds.0, moving, resizing)
+    };
+
+    let (frame0_before, ..) = window_state(harness.world(), 0);
+    let (frame1_before, ..) = window_state(harness.world(), 1);
+    assert!(frame0_before.min.x < frame1_before.min.x);
+
+    // With the overview open, swapping and resizing must snap directly to the
+    // final real frame instead of easing over dozens of AX writes, and the
+    // resize verifier on the next frame must confirm (not revert) the resize.
+    harness.world().insert_resource(OverviewPhase::Open);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![
+            LayoutOp::Swap(0, 1),
+            LayoutOp::SetWidth {
+                window: 0,
+                ratio: 0.7,
+            },
+        ]),
+    });
+    // Two single frames: enough for layout -> snap -> commit -> resize verify,
+    // far too short for animation_speed = 8.0 easing to finish.
+    harness.app.update();
+    harness.app.update();
+
+    let (frame0_after, pos0, bounds0, moving0, resizing0) = window_state(harness.world(), 0);
+    let (frame1_after, pos1, bounds1, moving1, resizing1) = window_state(harness.world(), 1);
+    let expected_width = crate::util::round_px(f64::from(TEST_DISPLAY_WIDTH) * 0.7);
+    assert!(!moving0 && !resizing0, "window 0 must finish in one step");
+    assert!(!moving1 && !resizing1, "window 1 must finish in one step");
+    assert_eq!(frame0_after.min, pos0);
+    assert_eq!(frame1_after.min, pos1);
+    assert_eq!(frame0_after.size(), bounds0);
+    assert_eq!(frame1_after.size(), bounds1);
+    assert_eq!(bounds0.x, expected_width);
+    assert!(
+        frame1_after.min.x < frame0_after.min.x,
+        "swapped windows must already be at their swapped origins"
+    );
+
+    // Closing the overview restores normal easing on subsequent layout changes.
+    harness.world().insert_resource(OverviewPhase::Closed);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::SetWidth {
+            window: 0,
+            ratio: 0.3,
+        }]),
+    });
+    harness.app.update();
+
+    let (_, _, bounds0_mid, _, resizing0_mid) = window_state(harness.world(), 0);
+    let target_small = crate::util::round_px(f64::from(TEST_DISPLAY_WIDTH) * 0.3);
+    assert!(
+        resizing0_mid && bounds0_mid.x > target_small && bounds0_mid.x < expected_width,
+        "once closed, resizes must ease smoothly again (got width {}, target {target_small})",
+        bounds0_mid.x
+    );
 }

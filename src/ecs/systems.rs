@@ -1094,6 +1094,19 @@ fn step_animated_property<Marker: bevy::ecs::component::Component>(
     }
 }
 
+fn animation_factor(
+    rate: f64,
+    time: &Time,
+    instant: &InstantMoves,
+    overview: Option<&crate::ecs::overview::OverviewPhase>,
+) -> f32 {
+    if overview.is_some_and(|phase| phase.hides_windows()) {
+        1.0
+    } else {
+        instant.factor(rate, time)
+    }
+}
+
 /// Smoothly moves entities toward their [`RepositionMarker`] target positions.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn animate_entities(
@@ -1105,13 +1118,19 @@ pub(super) fn animate_entities(
     time: Res<Time>,
     config: Res<Config>,
     instant: Res<InstantMoves>,
+    overview: Option<Res<crate::ecs::overview::OverviewPhase>>,
     mut commands: Commands,
     mut progress: Local<EntityHashMap<AnimationProgress>>,
 ) {
     progress.retain(|entity, _| animate.contains(*entity));
     // Frame-rate-independent exponential smoothing (ease-out).
     // `animation_speed` is the decay rate (per second); higher = snappier.
-    let t = instant.factor(config.animation_speed(), &time);
+    let t = animation_factor(
+        config.animation_speed(),
+        &time,
+        &instant,
+        overview.as_deref(),
+    );
 
     for (mut position, entity, marker) in animate {
         step_animated_property::<RepositionMarker>(
@@ -1137,11 +1156,17 @@ pub(super) fn animate_resize_entities(
     time: Res<Time>,
     config: Res<Config>,
     instant: Res<InstantMoves>,
+    overview: Option<Res<crate::ecs::overview::OverviewPhase>>,
     mut commands: Commands,
     mut progress: Local<EntityHashMap<AnimationProgress>>,
 ) {
     progress.retain(|entity, _| animate.contains(*entity));
-    let t = instant.factor(config.animation_speed(), &time);
+    let t = animation_factor(
+        config.animation_speed(),
+        &time,
+        &instant,
+        overview.as_deref(),
+    );
 
     for (mut bounds, entity, marker) in animate {
         step_animated_property::<ResizeMarker>(
@@ -3499,5 +3524,87 @@ mod parked_escape_tests {
         assert!(app.world().get::<ResizeMarker>(eased).is_some());
         assert!(app.world().get::<Position>(eased).unwrap().0.x < 400);
         assert!(app.world().get::<Bounds>(eased).unwrap().0.x < 800);
+    }
+
+    #[test]
+    fn overview_hiding_windows_snaps_reposition_and_resize_in_one_frame() {
+        use super::{
+            Bounds, Config, InstantMoves, Position, RepositionMarker, ResizeMarker,
+            animate_entities, animate_resize_entities,
+        };
+        use crate::ecs::overview::OverviewPhase;
+        use crate::manager::Size;
+        use bevy::app::{App, Update};
+        use bevy::time::Time;
+        use std::time::Duration;
+
+        let mut app = App::new();
+        app.insert_resource(Config::try_from("[options]\nanimation_speed = 12.0\n").unwrap());
+        app.insert_resource(Time::<()>::default());
+        app.init_resource::<InstantMoves>();
+        app.init_resource::<OverviewPhase>();
+        app.add_systems(Update, (animate_entities, animate_resize_entities));
+
+        for phase in [
+            OverviewPhase::Opening,
+            OverviewPhase::Open,
+            OverviewPhase::Closing,
+        ] {
+            app.insert_resource(phase);
+            let entity = app
+                .world_mut()
+                .spawn((
+                    Position(Origin::new(0, 0)),
+                    Bounds(Size::new(100, 100)),
+                    RepositionMarker(Origin::new(400, 200)),
+                    ResizeMarker(Size::new(800, 600)),
+                ))
+                .id();
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(16));
+            app.update();
+
+            assert_eq!(
+                app.world().get::<Position>(entity).unwrap().0,
+                Origin::new(400, 200),
+                "{phase:?} must snap position in one frame"
+            );
+            assert_eq!(
+                app.world().get::<Bounds>(entity).unwrap().0,
+                Size::new(800, 600),
+                "{phase:?} must snap bounds in one frame"
+            );
+            assert!(app.world().get::<RepositionMarker>(entity).is_none());
+            assert!(app.world().get::<ResizeMarker>(entity).is_none());
+        }
+
+        for phase in [OverviewPhase::Closed, OverviewPhase::Scrubbing] {
+            app.insert_resource(phase);
+            let entity = app
+                .world_mut()
+                .spawn((
+                    Position(Origin::new(0, 0)),
+                    Bounds(Size::new(100, 100)),
+                    RepositionMarker(Origin::new(400, 200)),
+                    ResizeMarker(Size::new(800, 600)),
+                ))
+                .id();
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(16));
+            app.update();
+
+            assert!(
+                app.world().get::<RepositionMarker>(entity).is_some(),
+                "{phase:?} must keep easing position"
+            );
+            assert!(
+                app.world().get::<ResizeMarker>(entity).is_some(),
+                "{phase:?} must keep easing bounds"
+            );
+            assert!(app.world().get::<Position>(entity).unwrap().0.x < 400);
+            assert!(app.world().get::<Bounds>(entity).unwrap().0.x < 800);
+        }
     }
 }

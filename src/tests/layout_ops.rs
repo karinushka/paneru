@@ -60,6 +60,47 @@ fn test_layout_ops_apply_to_the_named_window_not_the_focused_one() {
 }
 
 #[test]
+fn test_layout_op_swap_reorders_vertical_stack_members() {
+    use crate::commands::Command;
+    use crate::tests::harness::TestHarness;
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.app.update();
+
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Stack {
+            window: 1,
+            onto: 0,
+            tabs: false,
+        }]),
+    });
+    harness.app.update();
+    harness.app.update();
+
+    let stack_order = |harness: &mut TestHarness| -> Vec<i32> {
+        extract_window_set(harness.world())
+            .expect("window set extraction")
+            .current()
+            .expect("active workspace")
+            .columns[0]
+            .windows
+            .iter()
+            .map(|window| window.id)
+            .collect()
+    };
+    assert_eq!(stack_order(&mut harness), vec![0, 1]);
+
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Swap(0, 1)]),
+    });
+    harness.app.update();
+    harness.app.update();
+
+    assert_eq!(stack_order(&mut harness), vec![1, 0]);
+}
+
+#[test]
 fn test_layout_op_place_reorders_and_ignores_invalid_destinations() {
     use crate::commands::Command;
     use crate::tests::harness::TestHarness;

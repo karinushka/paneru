@@ -1753,26 +1753,32 @@ fn first_and_last_commands_route_as_overview_selection_moves() {
         Operation::Focus(Compass::Last),
         Operation::Virtual(Compass::First),
         Operation::Virtual(Compass::Last),
+        Operation::VirtualMove(Compass::South, MoveFocus::Follow),
+        Operation::VirtualMoveNumber(1, MoveFocus::Stay),
+        Operation::Swap(Compass::East),
+        Operation::ToNextDisplay(MoveFocus::Follow),
+        Operation::ToDisplay(2, MoveFocus::Stay),
     ] {
         assert!(
             Event::Command {
                 command: Command::Window(op.clone()),
             }
-            .moves_overview_selection(),
-            "{op:?} must route to overview selection"
+            .is_overview_command(),
+            "{op:?} must route to overview"
         );
     }
     for op in [
         Operation::Focus(Compass::Nth(0)),
         Operation::Virtual(Compass::Nth(0)),
         Operation::VirtualNumber(0),
+        Operation::Center,
     ] {
         assert!(
             !Event::Command {
                 command: Command::Window(op.clone()),
             }
-            .moves_overview_selection(),
-            "{op:?} must not route to overview selection"
+            .is_overview_command(),
+            "{op:?} must not route to overview"
         );
     }
 }

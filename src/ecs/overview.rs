@@ -46,9 +46,10 @@ use crate::overview::view::{
 };
 use crate::overview::{
     Direction, DisplayLayout, FloatingInput, Hit, Metrics, OVERVIEW_ACCEPTS_KEYS, OVERVIEW_OPEN,
-    OverviewMove, Rect, SPRING_RESPONSE, Spring, StripInput, WindowInput, hit_test, layout_display,
-    layout_display_fit, middle_row, navigate_across_displays, overview_move, reanchor,
-    release_opens, rubber_band, same_geometry, shown_middle_row, zoom_rubber_band,
+    OverviewCommand, OverviewMove, Rect, SPRING_RESPONSE, Spring, StripInput, WindowInput,
+    hit_test, layout_display, layout_display_fit, middle_row, navigate_across_displays,
+    overview_command, reanchor, release_opens, rubber_band, same_geometry, shown_middle_row,
+    zoom_rubber_band,
 };
 use crate::screen_capture;
 
@@ -795,14 +796,14 @@ fn overview_handler(
             Event::Command {
                 command: Command::Window(op),
             } if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening)
-                && overview_move(op).is_some() =>
+                && overview_command(op).is_some() =>
             {
                 // The focus commands move the selection while open; the
                 // usual handlers drop every window command meanwhile (see
                 // `commands::WindowCommands`).
                 if let Some(active) = session.active.as_mut()
                     && !active.committed
-                    && let Some(movement) = overview_move(op)
+                    && let Some(OverviewCommand::Move(movement)) = overview_command(op)
                 {
                     let focused = windows.focused().map(|(_, entity)| entity);
                     let from = active.selection.map(|m| m.key).or(focused);

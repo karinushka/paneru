@@ -909,32 +909,84 @@ pub enum OverviewMove {
     StripLast,
 }
 
-/// The overview move a window command stands for while the overview is
-/// open, if any: focus west/east go left/right, focus first/last jump to the
-/// ends of the current row, focus north/south and directional
-/// virtual-workspace switches go up/down, and virtual first/last jump to the
-/// first/last row.
-pub fn overview_move(op: &crate::commands::Operation) -> Option<OverviewMove> {
-    use crate::commands::{Direction as Towards, Operation};
+/// Destination for a cross-virtual-workspace move triggered while the overview is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VirtualMoveTarget {
+    Direction(crate::commands::Direction),
+    Number(u32),
+}
+
+/// Window commands handled by the open overview instead of the normal handlers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverviewCommand {
+    /// Moves the overview's selection highlight without altering layout.
+    Move(OverviewMove),
+    /// Moves the selected window to another virtual workspace on its display.
+    VirtualMove {
+        target: VirtualMoveTarget,
+        follow: bool,
+    },
+    /// Swaps the selected window within its row (or within its vertical stack).
+    Swap(crate::commands::Direction),
+    /// Moves the selected window to the next display's active row.
+    ToNextDisplay { follow: bool },
+    /// Moves the selected window to a specific display's active row.
+    ToDisplay { display_id: u32, follow: bool },
+}
+
+/// The overview command a window operation stands for while the overview is
+/// open, if any:
+/// - focus west/east go left/right, focus first/last jump to row ends, focus
+///   north/south and directional virtual-workspace switches go up/down, and
+///   virtual first/last jump to the first/last row;
+/// - virtual moves, swaps, and display moves rearrange the selected card.
+pub fn overview_command(op: &crate::commands::Operation) -> Option<OverviewCommand> {
+    use crate::commands::{Direction as Towards, MoveFocus, Operation};
     match op {
         Operation::Focus(towards) => match towards {
-            Towards::West => Some(OverviewMove::Step(Direction::Left)),
-            Towards::East => Some(OverviewMove::Step(Direction::Right)),
-            Towards::North => Some(OverviewMove::Step(Direction::Up)),
-            Towards::South => Some(OverviewMove::Step(Direction::Down)),
-            Towards::First => Some(OverviewMove::RowFirst),
-            Towards::Last => Some(OverviewMove::RowLast),
+            Towards::West => Some(OverviewCommand::Move(OverviewMove::Step(Direction::Left))),
+            Towards::East => Some(OverviewCommand::Move(OverviewMove::Step(Direction::Right))),
+            Towards::North => Some(OverviewCommand::Move(OverviewMove::Step(Direction::Up))),
+            Towards::South => Some(OverviewCommand::Move(OverviewMove::Step(Direction::Down))),
+            Towards::First => Some(OverviewCommand::Move(OverviewMove::RowFirst)),
+            Towards::Last => Some(OverviewCommand::Move(OverviewMove::RowLast)),
             Towards::Nth(_) => None,
         },
         Operation::Virtual(towards) => match towards {
-            Towards::North | Towards::West => Some(OverviewMove::Step(Direction::Up)),
-            Towards::South | Towards::East => Some(OverviewMove::Step(Direction::Down)),
-            Towards::First => Some(OverviewMove::StripFirst),
-            Towards::Last => Some(OverviewMove::StripLast),
+            Towards::North | Towards::West => {
+                Some(OverviewCommand::Move(OverviewMove::Step(Direction::Up)))
+            }
+            Towards::South | Towards::East => {
+                Some(OverviewCommand::Move(OverviewMove::Step(Direction::Down)))
+            }
+            Towards::First => Some(OverviewCommand::Move(OverviewMove::StripFirst)),
+            Towards::Last => Some(OverviewCommand::Move(OverviewMove::StripLast)),
             Towards::Nth(_) => None,
         },
-        Operation::FocusOrVirtual(Towards::North) => Some(OverviewMove::Step(Direction::Up)),
-        Operation::FocusOrVirtual(Towards::South) => Some(OverviewMove::Step(Direction::Down)),
+        Operation::FocusOrVirtual(Towards::North) => {
+            Some(OverviewCommand::Move(OverviewMove::Step(Direction::Up)))
+        }
+        Operation::FocusOrVirtual(Towards::South) => {
+            Some(OverviewCommand::Move(OverviewMove::Step(Direction::Down)))
+        }
+        Operation::VirtualMove(direction, move_focus) if !matches!(direction, Towards::Nth(_)) => {
+            Some(OverviewCommand::VirtualMove {
+                target: VirtualMoveTarget::Direction(direction.clone()),
+                follow: matches!(move_focus, MoveFocus::Follow),
+            })
+        }
+        Operation::VirtualMoveNumber(index, move_focus) => Some(OverviewCommand::VirtualMove {
+            target: VirtualMoveTarget::Number(*index),
+            follow: matches!(move_focus, MoveFocus::Follow),
+        }),
+        Operation::Swap(direction) => Some(OverviewCommand::Swap(direction.clone())),
+        Operation::ToNextDisplay(move_focus) => Some(OverviewCommand::ToNextDisplay {
+            follow: matches!(move_focus, MoveFocus::Follow),
+        }),
+        Operation::ToDisplay(display_id, move_focus) => Some(OverviewCommand::ToDisplay {
+            display_id: *display_id,
+            follow: matches!(move_focus, MoveFocus::Follow),
+        }),
         _ => None,
     }
 }
@@ -1673,53 +1725,93 @@ mod tests {
     }
 
     #[test]
-    fn focus_commands_are_overview_moves() {
-        use crate::commands::{Direction as Towards, Operation};
-        let moved = |op| overview_move(&op);
+    fn window_commands_map_to_overview_commands() {
+        use crate::commands::{Direction as Towards, MoveFocus, Operation};
+        let cmd = |op| overview_command(&op);
         assert_eq!(
-            moved(Operation::Focus(Towards::West)),
-            Some(OverviewMove::Step(Direction::Left))
+            cmd(Operation::Focus(Towards::West)),
+            Some(OverviewCommand::Move(OverviewMove::Step(Direction::Left)))
         );
         assert_eq!(
-            moved(Operation::Focus(Towards::South)),
-            Some(OverviewMove::Step(Direction::Down))
+            cmd(Operation::Focus(Towards::South)),
+            Some(OverviewCommand::Move(OverviewMove::Step(Direction::Down)))
         );
         assert_eq!(
-            moved(Operation::Focus(Towards::First)),
-            Some(OverviewMove::RowFirst)
+            cmd(Operation::Focus(Towards::First)),
+            Some(OverviewCommand::Move(OverviewMove::RowFirst))
         );
         assert_eq!(
-            moved(Operation::Focus(Towards::Last)),
-            Some(OverviewMove::RowLast)
+            cmd(Operation::Focus(Towards::Last)),
+            Some(OverviewCommand::Move(OverviewMove::RowLast))
         );
-        assert_eq!(moved(Operation::Focus(Towards::Nth(0))), None);
+        assert_eq!(cmd(Operation::Focus(Towards::Nth(0))), None);
         assert_eq!(
-            moved(Operation::Virtual(Towards::North)),
-            Some(OverviewMove::Step(Direction::Up))
-        );
-        assert_eq!(
-            moved(Operation::Virtual(Towards::West)),
-            Some(OverviewMove::Step(Direction::Up))
+            cmd(Operation::Virtual(Towards::North)),
+            Some(OverviewCommand::Move(OverviewMove::Step(Direction::Up)))
         );
         assert_eq!(
-            moved(Operation::Virtual(Towards::East)),
-            Some(OverviewMove::Step(Direction::Down))
+            cmd(Operation::Virtual(Towards::West)),
+            Some(OverviewCommand::Move(OverviewMove::Step(Direction::Up)))
         );
         assert_eq!(
-            moved(Operation::Virtual(Towards::First)),
-            Some(OverviewMove::StripFirst)
+            cmd(Operation::Virtual(Towards::East)),
+            Some(OverviewCommand::Move(OverviewMove::Step(Direction::Down)))
         );
         assert_eq!(
-            moved(Operation::Virtual(Towards::Last)),
-            Some(OverviewMove::StripLast)
+            cmd(Operation::Virtual(Towards::First)),
+            Some(OverviewCommand::Move(OverviewMove::StripFirst))
         );
-        assert_eq!(moved(Operation::Virtual(Towards::Nth(0))), None);
-        assert_eq!(moved(Operation::VirtualNumber(0)), None);
         assert_eq!(
-            moved(Operation::FocusOrVirtual(Towards::South)),
-            Some(OverviewMove::Step(Direction::Down))
+            cmd(Operation::Virtual(Towards::Last)),
+            Some(OverviewCommand::Move(OverviewMove::StripLast))
         );
-        assert_eq!(moved(Operation::Swap(Towards::West)), None);
+        assert_eq!(cmd(Operation::Virtual(Towards::Nth(0))), None);
+        assert_eq!(cmd(Operation::VirtualNumber(0)), None);
+        assert_eq!(
+            cmd(Operation::FocusOrVirtual(Towards::South)),
+            Some(OverviewCommand::Move(OverviewMove::Step(Direction::Down)))
+        );
+        assert_eq!(
+            cmd(Operation::VirtualMove(Towards::South, MoveFocus::Follow)),
+            Some(OverviewCommand::VirtualMove {
+                target: VirtualMoveTarget::Direction(Towards::South),
+                follow: true,
+            })
+        );
+        assert_eq!(
+            cmd(Operation::VirtualMove(Towards::North, MoveFocus::Stay)),
+            Some(OverviewCommand::VirtualMove {
+                target: VirtualMoveTarget::Direction(Towards::North),
+                follow: false,
+            })
+        );
+        assert_eq!(
+            cmd(Operation::VirtualMove(Towards::Nth(0), MoveFocus::Follow)),
+            None
+        );
+        assert_eq!(
+            cmd(Operation::VirtualMoveNumber(2, MoveFocus::Stay)),
+            Some(OverviewCommand::VirtualMove {
+                target: VirtualMoveTarget::Number(2),
+                follow: false,
+            })
+        );
+        assert_eq!(
+            cmd(Operation::Swap(Towards::West)),
+            Some(OverviewCommand::Swap(Towards::West))
+        );
+        assert_eq!(
+            cmd(Operation::ToNextDisplay(MoveFocus::Follow)),
+            Some(OverviewCommand::ToNextDisplay { follow: true })
+        );
+        assert_eq!(
+            cmd(Operation::ToDisplay(42, MoveFocus::Stay)),
+            Some(OverviewCommand::ToDisplay {
+                display_id: 42,
+                follow: false,
+            })
+        );
+        assert_eq!(cmd(Operation::Center), None);
     }
 
     #[test]

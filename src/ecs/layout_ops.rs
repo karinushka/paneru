@@ -660,6 +660,36 @@ fn apply_swap(
         return Err("the two windows share no strip".into());
     };
     if left == right {
+        if entity == other_entity {
+            return Ok(());
+        }
+        // Validate stack-swap preconditions on `&LayoutStrip` before mutating
+        // so a no-op (tabbed display, same native-tab group, or non-stack)
+        // never triggers a spurious `Changed<LayoutStrip>`.
+        let stack_positions = ctx.workspaces.get(strip_entity).ok().and_then(|item| {
+            if item.strip.is_tabbed_display(entity) {
+                return None;
+            }
+            let Column::Stack(stack) = item.strip.column(left)? else {
+                return None;
+            };
+            let pos_a = stack.iter().position(|entry| entry.contains(entity))?;
+            let pos_b = stack
+                .iter()
+                .position(|entry| entry.contains(other_entity))?;
+            (pos_a != pos_b).then_some((pos_a, pos_b))
+        });
+        let Some((pos_a, pos_b)) = stack_positions else {
+            return Ok(());
+        };
+        let Ok(mut item) = ctx.workspaces.get_mut(strip_entity) else {
+            return Err("one of the windows is missing from its strip".into());
+        };
+        if let Some(Column::Stack(stack)) = item.strip.get_column_mut(left) {
+            stack.swap(pos_a, pos_b);
+            ctx.commands.reshuffle_around(entity);
+            ctx.batch.notify_subscribers = true;
+        }
         return Ok(());
     }
     let Ok(mut item) = ctx.workspaces.get_mut(strip_entity) else {

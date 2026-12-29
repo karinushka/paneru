@@ -1843,6 +1843,59 @@ fn switch_virtual_workspace_bind(
     );
 }
 
+/// Resolves the target zero-based virtual workspace index for a virtual-move
+/// command given the Space's sorted existing `row_indices`, the source row's
+/// position (`current_index`) and `current_virtual_index`, whether moving past
+/// the last row may create a new row (`can_create_past_last`), and whether
+/// `renumber_workspaces` is enabled.
+pub(crate) fn resolve_virtual_move_target(
+    target: &crate::overview::VirtualMoveTarget,
+    row_indices: &[u32],
+    current_index: usize,
+    current_virtual_index: u32,
+    can_create_past_last: bool,
+    renumber_workspaces: bool,
+) -> Option<u32> {
+    use crate::overview::VirtualMoveTarget;
+    match target {
+        VirtualMoveTarget::Direction(Direction::South | Direction::East) => {
+            if let Some(&next) = row_indices.get(current_index + 1) {
+                Some(next)
+            } else if can_create_past_last {
+                Some(current_virtual_index + 1)
+            } else {
+                None
+            }
+        }
+        VirtualMoveTarget::Direction(Direction::North | Direction::West) => {
+            let prev = current_index.checked_sub(1)?;
+            row_indices.get(prev).copied()
+        }
+        VirtualMoveTarget::Direction(Direction::First) => {
+            let first = row_indices.first().copied().unwrap_or(0);
+            (current_virtual_index != first).then_some(first)
+        }
+        VirtualMoveTarget::Direction(Direction::Last) => {
+            let last = row_indices.last().copied().unwrap_or(0);
+            (current_virtual_index != last).then_some(last)
+        }
+        VirtualMoveTarget::Number(target_virtual_index) => {
+            if *target_virtual_index == current_virtual_index {
+                return None;
+            }
+            // Renumbered, an existing workspace or the next one; one past it
+            // does nothing.
+            let next = row_indices.last().map_or(0, |&last| last + 1);
+            if renumber_workspaces && *target_virtual_index > next {
+                debug!("no workspace {} to move to", target_virtual_index + 1);
+                return None;
+            }
+            Some(*target_virtual_index)
+        }
+        VirtualMoveTarget::Direction(_) => None,
+    }
+}
+
 /// Handles the keybinding to move windows between virtual workspaces.
 /// Missing destinations are created by `handle_virtual_window_moves`. South
 /// advances to the next existing row (crossing gaps), or creates a new row past
@@ -1872,56 +1925,34 @@ fn move_virtual_workspace_bind(
     };
 
     let rows = sorted_space_rows(&workspaces, active_display.active_strip().id());
+    let row_indices: Vec<u32> = rows
+        .iter()
+        .map(|(_, strip, _)| strip.virtual_index)
+        .collect();
 
     let current_virtual_index = active_display.active_strip().virtual_index;
     let current_index = rows.iter().position(|(_, _, active)| *active).unwrap_or(0);
 
-    let (target_virtual_index, move_focus) = match operation {
-        Operation::VirtualMove(Direction::South | Direction::East, move_focus) => {
-            if let Some(next_row) = rows.get(current_index + 1) {
-                (next_row.1.virtual_index, *move_focus)
-            } else if active_display.active_strip().len() > 1 {
-                (current_virtual_index + 1, *move_focus)
-            } else {
-                return;
-            }
-        }
-        Operation::VirtualMove(Direction::North | Direction::West, move_focus) => {
-            let Some(prev_index) = current_index.checked_sub(1) else {
-                return;
-            };
-            (rows[prev_index].1.virtual_index, *move_focus)
-        }
-        Operation::VirtualMove(Direction::First, move_focus) => {
-            let first_virtual_index = rows.first().map_or(0, |(_, strip, _)| strip.virtual_index);
-            if current_virtual_index == first_virtual_index {
-                return;
-            }
-            (first_virtual_index, *move_focus)
-        }
-        Operation::VirtualMove(Direction::Last, move_focus) => {
-            let last_virtual_index = rows.last().map_or(0, |(_, strip, _)| strip.virtual_index);
-            if current_virtual_index == last_virtual_index {
-                return;
-            }
-            (last_virtual_index, *move_focus)
-        }
-        Operation::VirtualMoveNumber(target_virtual_index, move_focus) => {
-            if *target_virtual_index == current_virtual_index {
-                return;
-            }
-            // Renumbered, an existing workspace or the next one; one past it
-            // does nothing.
-            let next = rows
-                .last()
-                .map_or(0, |(_, strip, _)| strip.virtual_index + 1);
-            if config.renumber_workspaces() && *target_virtual_index > next {
-                debug!("no workspace {} to move to", target_virtual_index + 1);
-                return;
-            }
-            (*target_virtual_index, *move_focus)
-        }
+    let (target, move_focus) = match operation {
+        Operation::VirtualMove(direction, move_focus) => (
+            crate::overview::VirtualMoveTarget::Direction(direction.clone()),
+            *move_focus,
+        ),
+        Operation::VirtualMoveNumber(index, move_focus) => (
+            crate::overview::VirtualMoveTarget::Number(*index),
+            *move_focus,
+        ),
         _ => return,
+    };
+    let Some(target_virtual_index) = resolve_virtual_move_target(
+        &target,
+        &row_indices,
+        current_index,
+        current_virtual_index,
+        active_display.active_strip().len() > 1,
+        config.renumber_workspaces(),
+    ) else {
+        return;
     };
 
     if let Ok(mut entity_commands) = commands.get_entity(focused_entity) {

@@ -389,14 +389,14 @@ impl Event {
         )
     }
 
-    /// Whether this is a window command the open overview takes to move its
-    /// selection (see [`overview_move`](crate::overview::overview_move)).
-    pub fn moves_overview_selection(&self) -> bool {
+    /// Whether this is a window command the open overview handles directly
+    /// (see [`overview_command`](crate::overview::overview_command)).
+    pub fn is_overview_command(&self) -> bool {
         matches!(
             self,
             Event::Command {
                 command: Command::Window(op),
-            } if crate::overview::overview_move(op).is_some()
+            } if crate::overview::overview_command(op).is_some()
         )
     }
 

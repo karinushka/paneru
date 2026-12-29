@@ -1203,7 +1203,7 @@ pub(crate) fn demux_input_events(
             overview.write(OverviewEvent(event.clone()));
         } else if overview_active
             && (event.invalidates_overview()
-                || event.moves_overview_selection()
+                || event.is_overview_command()
                 || matches!(event, Event::WindowTitleChanged { .. }))
         {
             overview.write(OverviewEvent(event.clone()));

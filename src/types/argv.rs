@@ -8,6 +8,7 @@ use crate::types::commands::{
     Command, DesktopAssignTarget, DesktopOperation, DesktopPinTarget, DesktopTarget, Direction,
     MouseMove, MoveFocus, Operation, ResizeDirection, parse_virtual_workspace_number,
 };
+use crate::types::windowset::LayoutOp;
 
 /// Why an argv vector is not a command. Consumers wrap this in their own error
 /// type; the message is already user-facing.
@@ -44,7 +45,14 @@ pub fn parse_command(argv: &[&str]) -> Result<Command> {
     let command = *argv.first().unwrap_or(&"");
     Ok(match command {
         "printstate" => Command::PrintState,
-        "window" => Command::Window(parse_operation(&argv[1..])?),
+        "window" => match argv[1..] {
+            // `focus <number>` already means a column, hence the `id` keyword.
+            ["focus", "id", id] => {
+                let id = id.parse().map_err(|_| ParseError::invalid(argv))?;
+                Command::Layout(vec![LayoutOp::Focus(id)])
+            }
+            _ => Command::Window(parse_operation(&argv[1..])?),
+        },
         "desktop" => Command::Desktop(parse_desktop_operation(&argv[1..])?),
         "mouse" => Command::Mouse(parse_mouse_move(&argv[1..])?),
         "quit" => Command::Quit,
@@ -284,8 +292,8 @@ fn parse_desktop_operation(argv: &[&str]) -> Result<DesktopOperation> {
 impl Command {
     /// The argv encoding of this command, as understood by [`parse_command`].
     ///
-    /// [`Command::Lua`] and [`Command::Layout`] have no encoding — they are
-    /// only ever issued in-process — and yield `None`.
+    /// [`Command::Lua`] and [`Command::Layout`] have no encoding and yield
+    /// `None`, even though `window focus id <id>` parses to a layout command.
     #[must_use]
     pub fn to_argv(&self) -> Option<Vec<String>> {
         let argv = match self {
@@ -564,6 +572,21 @@ mod tests {
             parse_command(&["window", "displaymove", "2"]).unwrap(),
             Command::Window(Operation::ToDisplay(2, MoveFocus::Follow))
         );
+    }
+
+    #[test]
+    fn focus_by_window_id_is_distinct_from_focus_by_column() {
+        assert_eq!(
+            parse_command(&["window", "focus", "id", "40428"]).unwrap(),
+            Command::Layout(vec![LayoutOp::Focus(40428)])
+        );
+        assert_eq!(
+            parse_command(&["window", "focus", "3"]).unwrap(),
+            Command::Window(Operation::Focus(Direction::Nth(2)))
+        );
+        assert!(parse_command(&["window", "focus", "id"]).is_err());
+        assert!(parse_command(&["window", "focus", "id", "kitty"]).is_err());
+        assert!(parse_command(&["window", "focus", "id", "1", "2"]).is_err());
     }
 
     #[test]

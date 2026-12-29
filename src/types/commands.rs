@@ -421,7 +421,8 @@ pub enum Command {
     Lua(u32),
     /// Layout operations a Lua handler produced by transforming a `WindowSet`.
     /// Window-addressed, unlike every other command here, and applied
-    /// best-effort: see `ecs::layout_ops`. Never produced by parsing.
+    /// best-effort: see `ecs::layout_ops`. Parsing only produces it for
+    /// `window focus id <id>`.
     Layout(Vec<crate::types::windowset::LayoutOp>),
     /// Shows or hides the menu bar item and remembers the choice.
     MenuBar(bool),

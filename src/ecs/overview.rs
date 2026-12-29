@@ -16,7 +16,7 @@ use bevy::app::{App, Last, PreUpdate, Update};
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
-use bevy::ecs::message::MessageReader;
+use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::query::{Added, Changed, Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::common_conditions::on_message;
@@ -46,12 +46,13 @@ use crate::overview::view::{
 };
 use crate::overview::{
     Direction, DisplayLayout, FloatingInput, Hit, Metrics, OVERVIEW_ACCEPTS_KEYS, OVERVIEW_OPEN,
-    OverviewCommand, OverviewMove, Rect, SPRING_RESPONSE, Spring, StripInput, WindowInput,
-    hit_test, layout_display, layout_display_fit, middle_row, navigate_across_displays,
-    overview_command, reanchor, release_opens, rubber_band, same_geometry, shown_middle_row,
-    zoom_rubber_band,
+    OverviewCommand, OverviewMove, Rect, SPRING_RESPONSE, Spring, StripInput, VirtualMoveTarget,
+    WindowInput, hit_test, layout_display, layout_display_fit, middle_row,
+    navigate_across_displays, overview_command, reanchor, release_opens, rubber_band,
+    same_geometry, shown_middle_row, zoom_rubber_band,
 };
 use crate::screen_capture;
+use crate::types::windowset::LayoutOp;
 
 /// Progress per unit of normalized vertical finger travel: ~55% of the
 /// trackpad's height opens the overview fully.
@@ -247,6 +248,17 @@ impl Motion {
     }
 }
 
+/// Deferred centering of `ActiveSession::selection`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PendingReveal {
+    #[default]
+    None,
+    /// Reveal once the opening or zoom spring settles.
+    OnOpen,
+    /// Center on the next `overview_follow_layout` pass after a rearrange op.
+    OnRelayout,
+}
+
 struct ActiveSession {
     displays: Vec<DisplayEntry>,
     motion: Motion,
@@ -259,10 +271,10 @@ struct ActiveSession {
     /// The window search (`/`), while it is on.
     search: Option<Search>,
     /// The window the keyboard selection is on (ringed; Return focuses it).
-    /// `None` until an arrow key, Tab or the search moves it: then the
-    /// focused window carries the ring.
+    /// `None` until an arrow key, Tab, rearrange command or search moves it:
+    /// then the focused window carries the ring.
     selection: Option<Match>,
-    reveal_on_open: bool,
+    pending_reveal: PendingReveal,
 }
 
 /// The window search: typed with the overview open, it dims every window
@@ -411,18 +423,24 @@ pub(crate) struct OverviewKeyboard<'w> {
 }
 
 impl OverviewKeyboard<'_> {
+    /// Whether the overview panel currently holds macOS key focus (excluding
+    /// same-frame relinquishment after closing).
+    pub(crate) fn holds_key_focus(&self) -> bool {
+        self.phase.as_ref().is_some_and(|phase| {
+            accepts_keys(
+                **phase,
+                self.session
+                    .as_ref()
+                    .and_then(|session| session.active.as_ref()),
+            )
+        })
+    }
+
     pub(crate) fn owns_input(&self) -> bool {
         self.session
             .as_ref()
             .is_some_and(|session| session.relinquished_input)
-            || self.phase.as_ref().is_some_and(|phase| {
-                accepts_keys(
-                    **phase,
-                    self.session
-                        .as_ref()
-                        .and_then(|session| session.active.as_ref()),
-                )
-            })
+            || self.holds_key_focus()
     }
 }
 
@@ -446,7 +464,7 @@ impl OverviewSession {
             committed: false,
             search: None,
             selection: None,
-            reveal_on_open: false,
+            pending_reveal: PendingReveal::None,
         });
         sync_tap_flags(*phase, Some(active));
         active
@@ -558,6 +576,7 @@ type StripQuery<'w, 's> = Query<
         Has<ActiveWorkspaceMarker>,
         &'static ChildOf,
         Has<SelectedVirtualMarker>,
+        Has<crate::ecs::NativeFullscreenMarker>,
     ),
 >;
 
@@ -591,7 +610,11 @@ struct Scene<'w, 's> {
     mission_control: Option<Res<'w, MissionControlActive>>,
 }
 
-#[allow(clippy::too_many_lines, reason = "one arm per overview event")]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one arm per overview event"
+)]
 fn overview_handler(
     mut messages: MessageReader<OverviewEvent>,
     mut phase: ResMut<OverviewPhase>,
@@ -599,6 +622,7 @@ fn overview_handler(
     manager: Option<NonSendMut<OverviewManager>>,
     scene: Scene,
     windows: Windows,
+    mut layout_events: MessageWriter<Event>,
     mut commands: Commands,
 ) {
     let Some(mut manager) = manager else {
@@ -606,6 +630,7 @@ fn overview_handler(
         return;
     };
     let owned_before = accepts_keys(*phase, session.active.as_ref());
+    let mut rearranged = false;
     for OverviewEvent(event) in messages.read() {
         match &event {
             Event::Command {
@@ -731,7 +756,7 @@ fn overview_handler(
                 if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening) =>
             {
                 if let Some(active) = session.active.as_mut() {
-                    active.reveal_on_open = false;
+                    active.pending_reveal = PendingReveal::None;
                     scroll(active, &mut manager, *point, *dx, *dy);
                 }
             }
@@ -798,16 +823,44 @@ fn overview_handler(
             } if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening)
                 && overview_command(op).is_some() =>
             {
-                // The focus commands move the selection while open; the
-                // usual handlers drop every window command meanwhile (see
-                // `commands::WindowCommands`).
+                // Navigation commands move the overview selection and rearrange
+                // commands emit LayoutOps targeting the selected card; normal
+                // window handlers stay suppressed while open (`WindowCommands`).
                 if let Some(active) = session.active.as_mut()
                     && !active.committed
-                    && let Some(OverviewCommand::Move(movement)) = overview_command(op)
+                    && let Some(command) = overview_command(op)
                 {
                     let focused = windows.focused().map(|(_, entity)| entity);
-                    let from = active.selection.map(|m| m.key).or(focused);
-                    move_selection(active, &mut manager, from, movement);
+                    let target = active.selection.map(|m| m.key).or(focused);
+                    match command {
+                        OverviewCommand::Move(movement) => {
+                            move_selection(active, &mut manager, target, movement);
+                        }
+                        ref rearrange if !rearranged => {
+                            if let Some(target) = target
+                                && let Some(plan) = plan_overview_rearrange(
+                                    rearrange,
+                                    target,
+                                    &active.displays,
+                                    &scene.strips,
+                                    &windows,
+                                    &scene.config,
+                                )
+                            {
+                                let next = locate(&active.displays, plan.next_selection);
+                                active.selection = next;
+                                manager.set_selection(next.map(|m| m.window_id));
+                                if plan.center {
+                                    active.pending_reveal = PendingReveal::OnRelayout;
+                                }
+                                layout_events.write(Event::Command {
+                                    command: Command::Layout(plan.ops),
+                                });
+                                rearranged = true;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
 
@@ -891,10 +944,11 @@ fn overview_handler(
                         OverviewPhase::Opening => {
                             *phase = OverviewPhase::Open;
                             active.motion = Motion::Settled;
-                            if std::mem::take(&mut active.reveal_on_open)
-                                && let Some(selection) = active.selection
-                            {
-                                reveal_window(&mut active.displays, &mut manager, selection);
+                            if active.pending_reveal == PendingReveal::OnOpen {
+                                active.pending_reveal = PendingReveal::None;
+                                if let Some(selection) = active.selection {
+                                    reveal_window(&mut active.displays, &mut manager, selection);
+                                }
                             }
                         }
                         _ => {}
@@ -1602,7 +1656,7 @@ fn settle(
 ) {
     let zoom_close = if target < 0.5 {
         dismiss_search(active, manager);
-        active.reveal_on_open = false;
+        active.pending_reveal = PendingReveal::None;
         active.current_zoom_progress()
     } else {
         None
@@ -1667,7 +1721,7 @@ fn settle_zoom(
         open_from,
     };
     if active.selection.is_some() {
-        active.reveal_on_open = true;
+        active.pending_reveal = PendingReveal::OnOpen;
     }
     *phase = OverviewPhase::Opening;
     sync_keyboard_ownership(*phase, Some(active), manager);
@@ -1904,6 +1958,10 @@ fn overview_follow_layout(
             .iter()
             .zip(&active.displays)
             .all(|(new, old)| same_geometry(&new.layout, &old.layout));
+    let center_now = active.pending_reveal == PendingReveal::OnRelayout;
+    if center_now {
+        active.pending_reveal = PendingReveal::None;
+    }
     if unchanged {
         return;
     }
@@ -1919,10 +1977,11 @@ fn overview_follow_layout(
     }
     if let Some(selection) = active.selection
         && let Some(found) = locate(&entries, selection.key)
-        && active.displays.get(selection.display).is_some_and(|old| {
-            old.layout.view_scroll.is_some()
-                || old.layout.strips.iter().any(|s| s.view_pan.is_some())
-        })
+        && (center_now
+            || active.displays.get(selection.display).is_some_and(|old| {
+                old.layout.view_scroll.is_some()
+                    || old.layout.strips.iter().any(|s| s.view_pan.is_some())
+            }))
     {
         entries[found.display].layout.center_window(&found.key);
     }
@@ -2108,15 +2167,17 @@ fn set_selection(
         return;
     }
     if !reveal {
-        active.reveal_on_open = false;
+        active.pending_reveal = PendingReveal::None;
         return;
     }
     // The offset update applies the fully open geometry. Wait until the
     // opening spring lands so keyboard navigation won't snap the panels.
-    active.reveal_on_open = selection.is_some() && !matches!(active.motion, Motion::Settled);
-    if !active.reveal_on_open
-        && let Some(selection) = selection
-    {
+    if selection.is_some() && !matches!(active.motion, Motion::Settled) {
+        active.pending_reveal = PendingReveal::OnOpen;
+        return;
+    }
+    active.pending_reveal = PendingReveal::None;
+    if let Some(selection) = selection {
         reveal_window(&mut active.displays, manager, selection);
     }
 }
@@ -2242,6 +2303,231 @@ fn move_selection(
         virtual_index: Some(strip.virtual_index),
     };
     set_selection(active, manager, Some(next), true);
+}
+
+#[derive(Debug, PartialEq)]
+struct RearrangePlan {
+    ops: Vec<LayoutOp>,
+    next_selection: Entity,
+    center: bool,
+}
+
+struct RearrangeSource<'a> {
+    entity: Entity,
+    window_id: crate::platform::WinID,
+    strip_entity: Entity,
+    strip: &'a LayoutStrip,
+    needs_unstack: bool,
+    stay_target: Entity,
+}
+
+impl<'a> RearrangeSource<'a> {
+    fn resolve(target_entity: Entity, strips: &'a StripQuery, windows: &Windows) -> Option<Self> {
+        let window_id = windows.get(target_entity)?.id();
+        let (strip_entity, strip, is_fullscreen) = strips
+            .iter()
+            .find_map(|s| s.1.contains(target_entity).then_some((s.0, s.1, s.8)))?;
+        if is_fullscreen {
+            return None;
+        }
+        let needs_unstack = strip
+            .position_of(target_entity)
+            .and_then(|idx| strip.column(idx))
+            .is_some_and(|col| matches!(col, Column::Stack(_)))
+            && !strip.is_tabbed_display(target_entity);
+        let stay_target = if needs_unstack {
+            crate::commands::get_window_in_direction(
+                &crate::commands::Direction::North,
+                target_entity,
+                strip,
+            )
+            .or_else(|| {
+                crate::commands::get_window_in_direction(
+                    &crate::commands::Direction::South,
+                    target_entity,
+                    strip,
+                )
+            })
+        } else {
+            None
+        }
+        .or_else(|| strip.left_neighbour(target_entity))
+        .or_else(|| strip.right_neighbour(target_entity))
+        .unwrap_or(target_entity);
+
+        Some(Self {
+            entity: target_entity,
+            window_id,
+            strip_entity,
+            strip,
+            needs_unstack,
+            stay_target,
+        })
+    }
+
+    fn place_plan(&self, space: u64, workspace: u32, follow: bool) -> RearrangePlan {
+        let mut ops = Vec::with_capacity(if self.needs_unstack { 2 } else { 1 });
+        if self.needs_unstack {
+            ops.push(LayoutOp::Unstack(self.window_id));
+        }
+        ops.push(LayoutOp::Place {
+            window: self.window_id,
+            space,
+            workspace,
+            index: None,
+            onto: None,
+        });
+        let next_selection = if follow {
+            self.entity
+        } else {
+            self.stay_target
+        };
+        let center = follow || self.stay_target == self.entity;
+        RearrangePlan {
+            ops,
+            next_selection,
+            center,
+        }
+    }
+}
+
+fn plan_virtual_move(
+    source: &RearrangeSource<'_>,
+    target: &VirtualMoveTarget,
+    follow: bool,
+    strips: &StripQuery,
+    config: &Config,
+) -> Option<RearrangePlan> {
+    let mut space_rows: Vec<(Entity, u32)> = strips
+        .iter()
+        .filter(|s| s.1.id() == source.strip.id())
+        .map(|s| (s.0, s.1.virtual_index))
+        .collect();
+    space_rows.sort_by_key(|&(_, idx)| idx);
+    let row_indices: Vec<u32> = space_rows.iter().map(|&(_, idx)| idx).collect();
+    let current_index = space_rows
+        .iter()
+        .position(|&(entity, _)| entity == source.strip_entity)?;
+    let can_create_past_last = source.strip.len() > 1 || source.needs_unstack;
+    let target_virtual_index = crate::ecs::workspace::resolve_virtual_move_target(
+        target,
+        &row_indices,
+        current_index,
+        source.strip.virtual_index,
+        can_create_past_last,
+        config.renumber_workspaces(),
+    )?;
+    Some(source.place_plan(source.strip.id(), target_virtual_index + 1, follow))
+}
+
+fn plan_swap(
+    source: &RearrangeSource<'_>,
+    direction: &crate::commands::Direction,
+    windows: &Windows,
+) -> Option<RearrangePlan> {
+    if matches!(
+        direction,
+        crate::commands::Direction::North | crate::commands::Direction::South
+    ) && source.strip.is_tabbed_display(source.entity)
+    {
+        return None;
+    }
+    let from_index = source.strip.position_of(source.entity)?;
+    let other_entity =
+        crate::commands::get_window_in_direction(direction, source.entity, source.strip)?;
+    let to_index = source.strip.position_of(other_entity)?;
+    let ops = if from_index == to_index {
+        if other_entity == source.entity {
+            return None;
+        }
+        let other_window_id = windows.get(other_entity)?.id();
+        vec![LayoutOp::Swap(source.window_id, other_window_id)]
+    } else {
+        vec![LayoutOp::Place {
+            window: source.window_id,
+            space: source.strip.id(),
+            workspace: source.strip.virtual_index + 1,
+            index: Some(to_index),
+            onto: None,
+        }]
+    };
+    Some(RearrangePlan {
+        ops,
+        next_selection: source.entity,
+        center: true,
+    })
+}
+
+fn plan_display_move(
+    source: &RearrangeSource<'_>,
+    target_display_id: Option<u32>,
+    follow: bool,
+    displays: &[DisplayEntry],
+    strips: &StripQuery,
+) -> Option<RearrangePlan> {
+    let source_display_idx = displays
+        .iter()
+        .position(|entry| entry.strips.contains(&source.strip_entity))?;
+    let target_strip_of = |display_idx: usize| {
+        let entry = displays.get(display_idx)?;
+        let row = entry
+            .layout
+            .strips
+            .iter()
+            .position(|strip| strip.active)
+            .unwrap_or(0);
+        let strip_entity = *entry.strips.get(row)?;
+        let (_, strip, .., is_fullscreen) = strips.get(strip_entity).ok()?;
+        (!is_fullscreen).then_some(strip)
+    };
+    let target_strip = match target_display_id {
+        None => {
+            if displays.len() < 2 {
+                return None;
+            }
+            (1..displays.len())
+                .map(|offset| (source_display_idx + offset) % displays.len())
+                .find_map(target_strip_of)?
+        }
+        Some(display_id) => {
+            let idx = displays
+                .iter()
+                .position(|entry| entry.display_id == display_id)?;
+            if idx == source_display_idx {
+                return None;
+            }
+            target_strip_of(idx)?
+        }
+    };
+    Some(source.place_plan(target_strip.id(), target_strip.virtual_index + 1, follow))
+}
+
+/// Translates an overview rearrange command targeting `target_entity` into
+/// concrete [`LayoutOp`]s and the post-move overview selection, leaving real
+/// focus and the active workspace untouched while organizing inside the
+/// overview.
+fn plan_overview_rearrange(
+    command: &OverviewCommand,
+    target_entity: Entity,
+    displays: &[DisplayEntry],
+    strips: &StripQuery,
+    windows: &Windows,
+    config: &Config,
+) -> Option<RearrangePlan> {
+    let source = RearrangeSource::resolve(target_entity, strips, windows)?;
+    match command {
+        OverviewCommand::VirtualMove { target, follow } => {
+            plan_virtual_move(&source, target, *follow, strips, config)
+        }
+        OverviewCommand::Swap(direction) => plan_swap(&source, direction, windows),
+        OverviewCommand::ToNextDisplay { follow } => {
+            plan_display_move(&source, None, *follow, displays, strips)
+        }
+        OverviewCommand::ToDisplay { display_id, follow } => {
+            plan_display_move(&source, Some(*display_id), *follow, displays, strips)
+        }
+        OverviewCommand::Move(_) => None,
+    }
 }
 
 /// Deletes the word before the end of `query`, and the spaces after it:
@@ -2531,7 +2817,7 @@ fn gather_inner(
                 .into_iter()
                 .enumerate()
                 .map(
-                    |(index, (entity, strip, position, reposition, previous, _, _, _))| {
+                    |(index, (entity, strip, position, reposition, previous, _, _, _, _))| {
                         let active = index == shown;
                         let strip_origin = if active {
                             let mut base = reposition.map_or(position.0, |t| t.0);

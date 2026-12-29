@@ -177,6 +177,7 @@ pub fn register_commands(app: &mut bevy::app::App) {
         PreUpdate,
         crate::ecs::layout_ops::apply_layout_ops
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .after(OverviewInput)
             .run_if(has_layout_ops_event),
     );
     app.init_resource::<crate::ecs::layout_ops::LayoutWaiters>();

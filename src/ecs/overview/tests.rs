@@ -1314,7 +1314,7 @@ fn mouse_display_commands_respect_overview_keyboard_ownership() {
                     committed: false,
                     search: None,
                     selection: None,
-                    reveal_on_open: false,
+                    pending_reveal: PendingReveal::None,
                 }),
                 relinquished_input: false,
             });
@@ -1971,7 +1971,7 @@ fn current_zoom_progress_preserves_open_from_for_mid_open_double_tap() {
         committed: false,
         search: None,
         selection: None,
-        reveal_on_open: false,
+        pending_reveal: PendingReveal::None,
     };
 
     // Settled and regular open springs report no zoom progress.
@@ -2027,7 +2027,7 @@ fn overview_command_zoom_routes_overflowing_vs_fitting_sessions_and_keeps_search
             ..Search::default()
         }),
         selection: None,
-        reveal_on_open: false,
+        pending_reveal: PendingReveal::None,
     };
     assert!(big_session.can_zoom_out());
     assert_eq!(
@@ -2074,7 +2074,7 @@ fn overview_command_zoom_routes_overflowing_vs_fitting_sessions_and_keeps_search
         committed: false,
         search: None,
         selection: None,
-        reveal_on_open: false,
+        pending_reveal: PendingReveal::None,
     };
     assert!(!small_session.can_zoom_out());
     assert_eq!(
@@ -2215,5 +2215,431 @@ fn layout_changes_while_overview_open_snap_immediately_without_reverting_resizes
         resizing0_mid && bounds0_mid.x > target_small && bounds0_mid.x < expected_width,
         "once closed, resizes must ease smoothly again (got width {}, target {target_small})",
         bounds0_mid.x
+    );
+}
+
+fn plan_rearrange_in(
+    world: &mut World,
+    command: OverviewCommand,
+    target_window_id: i32,
+) -> Option<RearrangePlan> {
+    world
+        .run_system_once(move |scene: Scene, windows: Windows| {
+            let entries = gather(&scene, None);
+            let (_, target_entity) = windows.find(target_window_id)?;
+            plan_overview_rearrange(
+                &command,
+                target_entity,
+                &entries,
+                &scene.strips,
+                &windows,
+                &scene.config,
+            )
+        })
+        .expect("rearrange planner system ran")
+}
+
+fn strip_window_ids(world: &mut World, space: u64, virtual_index: u32) -> Vec<i32> {
+    let mut strips = world.query::<&LayoutStrip>();
+    let Some(strip) = strips
+        .iter(world)
+        .find(|strip| strip.id() == space && strip.virtual_index == virtual_index)
+    else {
+        return Vec::new();
+    };
+    let entities: Vec<Entity> = strip.window_iter().collect();
+    entities
+        .into_iter()
+        .filter_map(|entity| world.get::<Window>(entity).map(|window| window.id()))
+        .collect()
+}
+
+fn entity_for_window(world: &mut World, window_id: i32) -> Entity {
+    let mut windows = world.query::<(Entity, &Window)>();
+    windows
+        .iter(world)
+        .find_map(|(entity, window)| (window.id() == window_id).then_some(entity))
+        .expect("window entity exists")
+}
+
+#[test]
+fn overview_rearrange_virtual_moves_follow_and_stay_without_switching_active_row() {
+    use crate::commands::Direction as Compass;
+    use crate::overview::VirtualMoveTarget;
+    use std::time::Duration;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_secs(1));
+    harness.world().insert_resource(OverviewPhase::Open);
+
+    let entity0 = entity_for_window(harness.world(), 0);
+    let entity1 = entity_for_window(harness.world(), 1);
+
+    // Follow: moving window 1 south creates row 1, keeps active workspace on
+    // row 0, and follows window 1 with selection + centering.
+    let plan = plan_rearrange_in(
+        harness.world(),
+        OverviewCommand::VirtualMove {
+            target: VirtualMoveTarget::Direction(Compass::South),
+            follow: true,
+        },
+        1,
+    )
+    .expect("moving window 1 south from 2-window row creates row 1");
+    assert_eq!(plan.next_selection, entity1);
+    assert!(plan.center);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(plan.ops),
+    });
+    harness.app.update();
+    harness.app.update();
+
+    assert_eq!(strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 0), [0]);
+    assert_eq!(strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 1), [1]);
+    assert_eq!(
+        laptop_rows(harness.world()),
+        vec![(0, 1, true), (1, 1, false)],
+        "active workspace must stay on row 0 while rearranging in overview"
+    );
+
+    // Lone window on the last row cannot spawn another empty row past it.
+    assert_eq!(
+        plan_rearrange_in(
+            harness.world(),
+            OverviewCommand::VirtualMove {
+                target: VirtualMoveTarget::Direction(Compass::South),
+                follow: true,
+            },
+            1,
+        ),
+        None
+    );
+
+    // Stay from a lone row falls back to following the moved window (and centering).
+    let plan = plan_rearrange_in(
+        harness.world(),
+        OverviewCommand::VirtualMove {
+            target: VirtualMoveTarget::Direction(Compass::North),
+            follow: false,
+        },
+        1,
+    )
+    .expect("moving window 1 north back to row 0");
+    assert_eq!(plan.next_selection, entity1);
+    assert!(plan.center);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(plan.ops),
+    });
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(
+        strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 0),
+        [0, 1]
+    );
+
+    // Stay from a multi-window row leaves selection on the remaining neighbor.
+    let plan = plan_rearrange_in(
+        harness.world(),
+        OverviewCommand::VirtualMove {
+            target: VirtualMoveTarget::Direction(Compass::South),
+            follow: false,
+        },
+        0,
+    )
+    .expect("sending window 0 south");
+    assert_eq!(plan.next_selection, entity1);
+    assert!(!plan.center);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(plan.ops),
+    });
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 0), [1]);
+    assert_eq!(strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 1), [0]);
+
+    // Numbered move creates workspace 3 (0-based index 2) and moves window 0 there.
+    let plan = plan_rearrange_in(
+        harness.world(),
+        OverviewCommand::VirtualMove {
+            target: VirtualMoveTarget::Number(2),
+            follow: true,
+        },
+        0,
+    )
+    .expect("moving window 0 to workspace 3");
+    assert_eq!(plan.next_selection, entity0);
+    assert!(plan.center);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(plan.ops),
+    });
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 2), [0]);
+}
+
+#[test]
+fn overview_rearrange_swaps_columns_and_stacks_and_unstacks_on_virtual_move() {
+    use crate::commands::Direction as Compass;
+    use crate::overview::VirtualMoveTarget;
+    use std::time::Duration;
+
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.advance(Duration::from_secs(1));
+    harness.world().insert_resource(OverviewPhase::Open);
+
+    let entity0 = entity_for_window(harness.world(), 0);
+    let entity2 = entity_for_window(harness.world(), 2);
+
+    // Swap(First) moves column 2 to slot 0 (preserving relative order of 0, 1).
+    let plan = plan_rearrange_in(harness.world(), OverviewCommand::Swap(Compass::First), 2)
+        .expect("swapping window 2 to first");
+    assert_eq!(plan.next_selection, entity2);
+    assert!(plan.center);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(plan.ops),
+    });
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(
+        strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 0),
+        [2, 0, 1]
+    );
+
+    // Stack window 1 onto window 0, then Swap(South) on window 0 inside the stack.
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Stack {
+            window: 1,
+            onto: 0,
+            tabs: false,
+        }]),
+    });
+    harness.app.update();
+    harness.app.update();
+
+    let plan = plan_rearrange_in(harness.world(), OverviewCommand::Swap(Compass::South), 0)
+        .expect("swapping window 0 south inside its split stack");
+    assert_eq!(plan.ops, vec![LayoutOp::Swap(0, 1)]);
+    assert_eq!(plan.next_selection, entity0);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(plan.ops),
+    });
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(
+        strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 0),
+        [2, 1, 0]
+    );
+
+    // Sending window 1 south from inside the split stack [1, 0] unstacks just
+    // window 1, leaves window 0 on row 0, and hands Stay selection to window 0.
+    let plan = plan_rearrange_in(
+        harness.world(),
+        OverviewCommand::VirtualMove {
+            target: VirtualMoveTarget::Direction(Compass::South),
+            follow: false,
+        },
+        1,
+    )
+    .expect("unstacking and sending window 1 south");
+    assert_eq!(
+        plan.ops,
+        vec![
+            LayoutOp::Unstack(1),
+            LayoutOp::Place {
+                window: 1,
+                space: TEST_WORKSPACE_ID,
+                workspace: 2,
+                index: None,
+                onto: None,
+            },
+        ]
+    );
+    assert_eq!(plan.next_selection, entity0);
+    assert!(!plan.center);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(plan.ops),
+    });
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(
+        strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 0),
+        [2, 0]
+    );
+    assert_eq!(strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 1), [1]);
+
+    // Floating windows are no-ops for overview rearrange commands.
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::SetFloating {
+            window: 2,
+            floating: true,
+        }]),
+    });
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(
+        plan_rearrange_in(harness.world(), OverviewCommand::Swap(Compass::East), 2),
+        None
+    );
+    assert_eq!(
+        plan_rearrange_in(
+            harness.world(),
+            OverviewCommand::VirtualMove {
+                target: VirtualMoveTarget::Direction(Compass::South),
+                follow: true,
+            },
+            2,
+        ),
+        None
+    );
+}
+
+#[test]
+fn overview_rearrange_moves_selected_window_across_displays() {
+    use crate::tests::TEST_DISPLAY_ID;
+    use std::time::Duration;
+
+    let mut harness = dual_display_row_harness();
+    harness.advance(Duration::from_secs(1));
+    harness.world().insert_resource(OverviewPhase::Open);
+
+    let entity101 = entity_for_window(harness.world(), 101);
+    let entity200 = entity_for_window(harness.world(), 200);
+
+    // ToNextDisplay(Follow) moves window 101 onto the external display's active row.
+    let plan = plan_rearrange_in(
+        harness.world(),
+        OverviewCommand::ToNextDisplay { follow: true },
+        101,
+    )
+    .expect("moving window 101 to external display");
+    assert_eq!(plan.next_selection, entity101);
+    assert!(plan.center);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(plan.ops),
+    });
+    harness.app.update();
+    harness.app.update();
+
+    assert_eq!(
+        strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 0),
+        [100]
+    );
+    assert_eq!(
+        strip_window_ids(harness.world(), EXT_WORKSPACE_ID, 0),
+        [200, 101]
+    );
+
+    // ToDisplay targeting the same display is a no-op.
+    assert_eq!(
+        plan_rearrange_in(
+            harness.world(),
+            OverviewCommand::ToDisplay {
+                display_id: EXT_DISPLAY_ID,
+                follow: true,
+            },
+            101,
+        ),
+        None
+    );
+
+    // ToDisplay(TEST_DISPLAY_ID, Stay) sends window 101 back to the laptop and
+    // leaves overview selection on window 200 on the external display.
+    let plan = plan_rearrange_in(
+        harness.world(),
+        OverviewCommand::ToDisplay {
+            display_id: TEST_DISPLAY_ID,
+            follow: false,
+        },
+        101,
+    )
+    .expect("sending window 101 back to laptop");
+    assert_eq!(plan.next_selection, entity200);
+    assert!(!plan.center);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(plan.ops),
+    });
+    harness.app.update();
+    harness.app.update();
+
+    assert_eq!(
+        strip_window_ids(harness.world(), TEST_WORKSPACE_ID, 0),
+        [100, 101]
+    );
+    assert_eq!(
+        strip_window_ids(harness.world(), EXT_WORKSPACE_ID, 0),
+        [200]
+    );
+}
+
+#[test]
+fn overview_rearrange_moving_focused_window_preserves_overview_key_focus_and_cursor() {
+    use crate::commands::Direction as Compass;
+    use crate::ecs::SpawnCommandsExt as _;
+    use crate::ecs::focus::PendingSameAppFocus;
+    use crate::overview::VirtualMoveTarget;
+    use crate::tests::MockFocusOp;
+    use bevy::math::IVec2;
+    use std::time::Duration;
+
+    let config = Config::try_from("[options]\nmouse_follows_focus = true\n").expect("config");
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(focused_ids(harness.world()), [0]);
+
+    // Move the cursor to a known spot and clear startup focus ops before opening.
+    let sentinel_cursor = IVec2::new(12, 34);
+    harness
+        .world()
+        .resource::<WindowManager>()
+        .warp_mouse(sentinel_cursor);
+    let _ = harness.mock_state.take_focus_ops();
+    harness.world().insert_resource(OverviewPhase::Open);
+
+    // Moving the currently focused window (0) to another workspace hands ECS
+    // `FocusedMarker` to the remaining window (1) on row 0 without invoking
+    // OS focus calls (which would steal key focus from the overview panel) or
+    // warping the cursor behind the overview.
+    let plan = plan_rearrange_in(
+        harness.world(),
+        OverviewCommand::VirtualMove {
+            target: VirtualMoveTarget::Direction(Compass::South),
+            follow: true,
+        },
+        0,
+    )
+    .expect("moving focused window 0 south");
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(plan.ops),
+    });
+    harness.app.update();
+    harness.app.update();
+
+    assert_eq!(focused_ids(harness.world()), [1]);
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        Vec::<MockFocusOp>::new(),
+        "rearranging while overview holds key focus must not send OS focus calls"
+    );
+    assert!(
+        harness
+            .world()
+            .get_resource::<PendingSameAppFocus>()
+            .is_none(),
+        "no delayed same-app activation should be armed while overview holds key focus"
+    );
+    assert_eq!(
+        harness.mock_state.cursor_position(),
+        sentinel_cursor,
+        "mouse_follows_focus must not warp the cursor while overview covers the screen"
+    );
+
+    // Once the overview transitions to `Closing`, restoring focus hits the OS normally.
+    let entity1 = entity_for_window(harness.world(), 1);
+    harness.world().insert_resource(OverviewPhase::Closing);
+    harness.world().commands().focus_entity(entity1, true);
+    harness.app.update();
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::FocusWithRaise(1)]
     );
 }

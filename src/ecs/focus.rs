@@ -29,6 +29,7 @@ use super::{
 use crate::commands::visible_floating_entities;
 use crate::config::Config;
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip};
+use crate::ecs::overview::OverviewKeyboard;
 use crate::ecs::params::{ActiveDisplay, GlobalState, Windows};
 use crate::ecs::scroll::{PageGestureState, PageInFlight};
 use crate::ecs::workspace::RestoreFocusMarker;
@@ -744,6 +745,7 @@ fn mouse_follows_focus(
     workspaces: MouseFocusStrips,
     restored: Query<&RestoreFocusMarker>,
     clicked: Query<(Entity, &ClickFocusMarker)>,
+    overview: OverviewKeyboard,
     mut commands: Commands,
 ) {
     let entity = *focused;
@@ -765,6 +767,7 @@ fn mouse_follows_focus(
     }
     if !config.mouse_follows_focus()
         || global_state.skip_reshuffle()
+        || overview.holds_key_focus()
         || global_state.ffm_flag().is_some_and(|id| id == window.id())
     {
         return;
@@ -925,6 +928,7 @@ fn handle_tab_indicator_click(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn focus_window_trigger(
     trigger: On<FocusWindow>,
     windows: Windows,
@@ -932,10 +936,20 @@ fn focus_window_trigger(
     verifying: Query<Entity, With<VerifyFocus>>,
     pending: Option<ResMut<PendingSameAppFocus>>,
     time: Res<Time>,
+    overview: OverviewKeyboard,
     mut commands: Commands,
 ) {
     let FocusWindow { entity, raise } = *trigger.event();
     cancel_other_verify_focus(entity, &verifying, &mut commands);
+    if overview.holds_key_focus() {
+        // Keep the overview panel as macOS key window while rearranging or
+        // running scripts behind the overview; ECS `FocusedMarker` still
+        // updates and closing the overview restores real key focus.
+        if pending.is_some() {
+            commands.remove_resource::<PendingSameAppFocus>();
+        }
+        return;
+    }
     let Some(window) = windows.get(entity) else {
         return;
     };
@@ -1026,12 +1040,16 @@ fn complete_pending_same_app_focus(
     pending: Res<PendingSameAppFocus>,
     time: Res<Time>,
     windows: Windows,
+    overview: OverviewKeyboard,
     mut commands: Commands,
 ) {
     if time.elapsed() < pending.due {
         return;
     }
     commands.remove_resource::<PendingSameAppFocus>();
+    if overview.holds_key_focus() {
+        return;
+    }
     if let Some((window, _, unmanaged)) = windows.get_managed(pending.entity)
         && !matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden))
     {

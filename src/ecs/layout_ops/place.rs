@@ -6,7 +6,7 @@ use bevy::ecs::entity::Entity;
 use crate::ecs::drag::ColumnInTransit;
 use crate::ecs::layout::{Column, LayoutStrip, PARKED_STRIP_SLIVER, compensate_left_removal};
 use crate::ecs::workspace::PreviousStripPosition;
-use crate::ecs::{RepositionMarker, Scrolling, SpawnCommandsExt, Unmanaged};
+use crate::ecs::{RepositionMarker, Scrolling, SpawnCommandsExt};
 use crate::platform::{WinID, WorkspaceId};
 
 use super::workspace_ops::{inspect_space, validate_space_move};
@@ -604,15 +604,7 @@ pub(super) fn apply_place(
     let Some(target_index) = request.workspace.checked_sub(1) else {
         return Err("workspaces are numbered from 1".into());
     };
-    let unmanaged = ctx
-        .windows
-        .get_managed(request.entity)
-        .and_then(|(_, _, unmanaged)| unmanaged);
-    match unmanaged {
-        Some(Unmanaged::Minimized) => return Err("the window is minimized".into()),
-        Some(Unmanaged::Hidden) => return Err("the window is hidden".into()),
-        Some(Unmanaged::Floating) | None => {}
-    }
+    let unmanaged = super::reject_minimized_or_hidden(ctx.windows, request.entity)?;
     if ctx.batch.floated.contains(&request.entity) {
         return Err("window was floated in this batch".into());
     }

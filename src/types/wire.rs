@@ -255,6 +255,7 @@ mod tests {
         round_trip(&Request::Command(Command::Window(Operation::Focus(
             Direction::East,
         ))));
+        round_trip(&Request::Command(Command::Layout(vec![LayoutOp::Focus(7)])));
         round_trip(&Request::Apply(vec![LayoutOp::Focus(7)]));
         round_trip(&Request::AwaitLayout);
         round_trip(&Response::LayoutWaitComplete);

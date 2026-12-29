@@ -48,7 +48,11 @@ pub fn parse_command(argv: &[&str]) -> Result<Command> {
         "window" => match argv[1..] {
             // `focus <number>` already means a column, hence the `id` keyword.
             ["focus", "id", id] => {
-                let id = id.parse().map_err(|_| ParseError::invalid(argv))?;
+                let id = id
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|&id| id > 0)
+                    .ok_or_else(|| ParseError::new(format!("invalid window id '{id}'")))?;
                 Command::Layout(vec![LayoutOp::Focus(id)])
             }
             _ => Command::Window(parse_operation(&argv[1..])?),
@@ -585,7 +589,24 @@ mod tests {
             Command::Window(Operation::Focus(Direction::Nth(2)))
         );
         assert!(parse_command(&["window", "focus", "id"]).is_err());
-        assert!(parse_command(&["window", "focus", "id", "kitty"]).is_err());
+        assert_eq!(
+            parse_command(&["window", "focus", "id", "kitty"])
+                .unwrap_err()
+                .to_string(),
+            "invalid window id 'kitty'"
+        );
+        assert_eq!(
+            parse_command(&["window", "focus", "id", "0"])
+                .unwrap_err()
+                .to_string(),
+            "invalid window id '0'"
+        );
+        assert_eq!(
+            parse_command(&["window", "focus", "id", "-1"])
+                .unwrap_err()
+                .to_string(),
+            "invalid window id '-1'"
+        );
         assert!(parse_command(&["window", "focus", "id", "1", "2"]).is_err());
     }
 

@@ -286,6 +286,16 @@ impl LayoutBatch {
         if let Some(change) = self.focus_change.take() {
             if let Some(window) = change.window {
                 commands.focus_entity(window, change.raise);
+                // Re-focusing an already-focused window will not re-fire
+                // `Added<FocusedMarker>`, so explicitly reshuffle to pull it
+                // back into view if the strip was panned away.
+                if change.raise
+                    && Some(window) == original_focus
+                    && self.ensure_visible != Some(window)
+                    && !self.floated.contains(&window)
+                {
+                    commands.reshuffle_around(window);
+                }
             } else if let Some(window) = original_focus
                 && let Ok(mut entity_commands) = commands.get_entity(window)
             {
@@ -536,6 +546,20 @@ pub(super) fn stack_onto_in_strip(
     Ok(at)
 }
 
+pub(super) fn reject_minimized_or_hidden<'a>(
+    windows: &'a Windows,
+    entity: Entity,
+) -> Result<Option<&'a Unmanaged>, String> {
+    let unmanaged = windows
+        .get_managed(entity)
+        .and_then(|(_, _, unmanaged)| unmanaged);
+    match unmanaged {
+        Some(Unmanaged::Minimized) => Err("the window is minimized".into()),
+        Some(Unmanaged::Hidden) => Err("the window is hidden".into()),
+        Some(Unmanaged::Floating) | None => Ok(unmanaged),
+    }
+}
+
 /// Applies one op, or explains why it could not be.
 fn apply(
     op: &LayoutOp,
@@ -554,6 +578,7 @@ fn apply(
     match *op {
         LayoutOp::Focus(_) => {
             let entity = entity.expect("Focus names a window");
+            reject_minimized_or_hidden(ctx.windows, entity)?;
             ctx.batch.set_focus(Some(entity), true);
         }
         LayoutOp::Swap(_, other) => apply_swap(entity.expect("Swap names a window"), other, ctx)?,

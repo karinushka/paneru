@@ -2613,3 +2613,120 @@ fn test_layout_batch_place_float_then_place_onto_keeps_onto_width_share() {
         "re-placing a just-tiled float onto a column must preserve the target's width share"
     );
 }
+
+#[test]
+fn test_window_focus_id_focuses_tiled_stacked_virtual_floating_and_refuses_hidden() {
+    use crate::ecs::{Position, Unmanaged};
+    use crate::tests::harness::{TestHarness, find_window_entity};
+    use crate::types::argv::parse_command;
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::OpOutcome;
+    use std::time::Duration;
+
+    let mut harness = TestHarness::new().with_windows(5);
+    harness.advance(Duration::from_millis(200));
+
+    // Stack window 2 onto window 1, place window 3 on inactive workspace 2,
+    // and float window 4.
+    apply_layout(
+        &mut harness,
+        vec![
+            LayoutOp::Stack {
+                window: 2,
+                onto: 1,
+                tabs: false,
+            },
+            place(3, 2, None, None),
+            LayoutOp::SetFloating {
+                window: 4,
+                floating: true,
+            },
+        ],
+    );
+    harness.advance(Duration::from_millis(500));
+
+    let send_focus_id = |harness: &mut TestHarness, id: WinID| {
+        let token = id.to_string();
+        let command =
+            parse_command(&["window", "focus", "id", &token]).expect("valid focus id command");
+        harness.world().write_message(Event::Command { command });
+        harness.advance(Duration::from_millis(600));
+    };
+
+    let focused_id = |harness: &mut TestHarness| {
+        extract_query_state(harness.world())
+            .expect("query state")
+            .active
+            .focused_window_id
+    };
+
+    // Focus a window inside a stack on the active workspace.
+    send_focus_id(&mut harness, 2);
+    assert_eq!(focused_id(&mut harness), Some(2));
+    assert_eq!(active_row(&mut harness), Some((TEST_WORKSPACE_ID, 1)));
+
+    // Focus a window on an inactive virtual workspace -> activates that workspace.
+    send_focus_id(&mut harness, 3);
+    assert_eq!(focused_id(&mut harness), Some(3));
+    assert_eq!(active_row(&mut harness), Some((TEST_WORKSPACE_ID, 2)));
+
+    // Focus a floating window.
+    send_focus_id(&mut harness, 4);
+    assert_eq!(focused_id(&mut harness), Some(4));
+
+    // Switch back to window 1 on workspace 1.
+    send_focus_id(&mut harness, 1);
+    assert_eq!(focused_id(&mut harness), Some(1));
+    assert_eq!(active_row(&mut harness), Some((TEST_WORKSPACE_ID, 1)));
+
+    // Re-focusing an already-focused tiled window that was panned off-screen
+    // pulls it back into view.
+    {
+        let world = harness.world();
+        let strip_entity = world
+            .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+            .single(world)
+            .expect("active strip");
+        world
+            .get_mut::<Position>(strip_entity)
+            .expect("strip position")
+            .0
+            .x = -2000;
+    }
+    harness.advance(Duration::from_millis(100));
+    send_focus_id(&mut harness, 1);
+    let e1 = find_window_entity(1, harness.world());
+    let frame = harness
+        .world()
+        .get::<crate::manager::Window>(e1)
+        .expect("window 1")
+        .frame();
+    assert!(
+        frame.min.x >= 0 && frame.max.x <= TEST_DISPLAY_WIDTH,
+        "re-focusing already-focused off-screen window must scroll it into view, got {frame:?}"
+    );
+
+    // Unknown ID is a no-op.
+    send_focus_id(&mut harness, 99999);
+    assert_eq!(focused_id(&mut harness), Some(1));
+
+    // Minimized and hidden windows are refused without stealing focus.
+    let e2 = find_window_entity(2, harness.world());
+    harness.world().entity_mut(e2).insert(Unmanaged::Minimized);
+    harness.app.update();
+    assert_eq!(
+        apply_answered(&mut harness, vec![LayoutOp::Focus(2)]),
+        vec![OpOutcome::Refused("the window is minimized".to_string())]
+    );
+    send_focus_id(&mut harness, 2);
+    assert_eq!(focused_id(&mut harness), Some(1));
+
+    harness.world().entity_mut(e2).insert(Unmanaged::Hidden);
+    harness.app.update();
+    assert_eq!(
+        apply_answered(&mut harness, vec![LayoutOp::Focus(2)]),
+        vec![OpOutcome::Refused("the window is hidden".to_string())]
+    );
+    send_focus_id(&mut harness, 2);
+    assert_eq!(focused_id(&mut harness), Some(1));
+}

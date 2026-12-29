@@ -1607,6 +1607,118 @@ fn test_terminating_app_with_floating_window_while_ax_still_reports_alive_leaves
         .run(commands);
 }
 
+/// Closing a focused floating window must hand focus back to the last focused
+/// tiled window recorded in `FocusHistory` rather than jumping to whichever
+/// tiled column happens to sit closest to the display center.
+#[test]
+fn test_closing_focused_floating_window_returns_focus_to_last_managed() {
+    let mut params = WindowParams::new("^Window 2$", None);
+    params.floating = Some(true);
+    let config: Config = (
+        MainOptions {
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![params],
+    )
+        .into();
+
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        }, // 0: settle initial tiling (0 at [0,500] dist=262, 1 at [500,1000] dist=238)
+        Event::Command {
+            command: Command::PrintState,
+        }, // 1: focus window 0 so FocusHistory::last_managed = 0
+        Event::Command {
+            command: Command::PrintState,
+        }, // 2: focus floating window 2
+        Event::Command {
+            command: Command::PrintState,
+        }, // 3: close floating window 2
+        Event::Command {
+            command: Command::PrintState,
+        }, // 4: verify focus returned to window 0, not closer-to-center window 1
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(3)
+        .on_iteration(0, |_world, state| {
+            state.focus_window(0);
+        })
+        .on_iteration(1, |world, state| {
+            assert_focused!(world, 0);
+            state.focus_window(2);
+        })
+        .on_iteration(2, |world, state| {
+            assert_focused!(world, 2);
+            state.os_close_window(2);
+        })
+        .on_iteration(4, |world, _state| {
+            assert!(
+                !window_exists(world, 2),
+                "floating window must be despawned"
+            );
+            assert_focused!(world, 0);
+        })
+        .run(commands);
+}
+
+/// Minimizing a focused floating window must also hand focus back to the last
+/// focused tiled window recorded in `FocusHistory` rather than jumping to the
+/// column closest to the display center.
+#[test]
+fn test_minimizing_focused_floating_window_returns_focus_to_last_managed() {
+    let mut params = WindowParams::new("^Window 2$", None);
+    params.floating = Some(true);
+    let config: Config = (
+        MainOptions {
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![params],
+    )
+        .into();
+
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        }, // 0: focus window 0
+        Event::Command {
+            command: Command::PrintState,
+        }, // 1: focus floating window 2
+        Event::Command {
+            command: Command::PrintState,
+        }, // 2: minimize floating window 2
+        Event::Command {
+            command: Command::PrintState,
+        }, // 3: settle
+        Event::Command {
+            command: Command::PrintState,
+        }, // 4: verify focus returned to window 0
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(3)
+        .on_iteration(0, |_world, state| {
+            state.focus_window(0);
+        })
+        .on_iteration(1, |world, state| {
+            assert_focused!(world, 0);
+            state.focus_window(2);
+        })
+        .on_iteration(2, |world, state| {
+            assert_focused!(world, 2);
+            state.os_minimize_window(2, true);
+        })
+        .on_iteration(4, |world, _state| {
+            assert_focused!(world, 0);
+        })
+        .run(commands);
+}
+
 /// Floats window `id` with the `float` event after a warm-up step, minimizes
 /// it, restores it, and checks that it floats outside the strip again.
 fn assert_floats_after_minimize_and_restore(harness: TestHarness, float: Event, id: i32) {

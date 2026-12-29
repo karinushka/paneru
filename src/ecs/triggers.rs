@@ -1007,12 +1007,14 @@ fn remember_managed_strip(
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn window_minimized_trigger(
     trigger: On<Insert<Unmanaged>>,
     mut workspaces: RemovableStrips,
     displays: DisplayViewports,
     active_display: Single<&Display, With<ActiveDisplayMarker>>,
     openers: Query<&OpenedFrom>,
+    focus_history: Option<Res<FocusHistory>>,
     mut global_state: GlobalState,
     mut ctx: WindowCtx,
 ) {
@@ -1040,6 +1042,7 @@ pub(super) fn window_minimized_trigger(
                     opener,
                     &ctx.windows,
                     &item.strip,
+                    focus_history.as_deref(),
                     &display_bounds,
                     &mut global_state,
                     &mut ctx.commands,
@@ -1330,6 +1333,7 @@ pub(super) fn window_destroyed_trigger(
     mut global_state: GlobalState,
     windows: Windows,
     openers: Query<&OpenedFrom>,
+    focus_history: Option<Res<FocusHistory>>,
     window_manager: Res<WindowManager>,
     mut commands: Commands,
 ) {
@@ -1391,6 +1395,7 @@ pub(super) fn window_destroyed_trigger(
             openers.get(entity).ok().map(|opened| opened.0),
             &windows,
             active_display.active_strip(),
+            focus_history.as_deref(),
             &active_display.bounds(),
             &mut global_state,
             &mut commands,
@@ -1420,11 +1425,13 @@ pub(super) fn invalidate_window_title(mut messages: MessageReader<Event>, window
 }
 
 /// Moves the focus away to a neighbour window.
+#[allow(clippy::too_many_arguments)]
 fn give_away_focus(
     entity: Entity,
     opener: Option<Entity>,
     windows: &Windows,
     active_strip: &LayoutStrip,
+    focus_history: Option<&FocusHistory>,
     viewport: &IRect,
     config: &mut GlobalState,
     commands: &mut Commands,
@@ -1462,6 +1469,18 @@ fn give_away_focus(
     let display_center = viewport.center().x;
     let closest = active_strip
         .heir(entity, opener)
+        .or_else(|| {
+            // When a focused floating window (not in `active_strip`) closes or
+            // minimizes, return focus to the last focused managed window on
+            // this workspace rather than jumping to whichever column happens
+            // to sit nearest the display center.
+            let candidate = focus_history
+                .and_then(|history| history.last_managed(active_strip.id()))
+                .filter(|&candidate| candidate != entity && active_strip.contains(candidate))?;
+            let resolved = active_strip.active_tab(candidate).unwrap_or(candidate);
+            (resolved != entity && matches!(windows.get_managed(resolved), Some((_, _, None))))
+                .then_some(resolved)
+        })
         .or_else(|| {
             active_strip
                 .all_columns()

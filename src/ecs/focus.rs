@@ -415,6 +415,7 @@ fn clear_pending_focus_layout(
 fn maintain_focus_singleton(
     trigger: On<Add<FocusedMarker>>,
     windows: Query<Entity, (With<Window>, With<FocusedMarker>)>,
+    restore_guards: Query<(Entity, &RestoreFocusMarker)>,
     mut config: GlobalState,
     mut commands: Commands,
 ) {
@@ -426,6 +427,14 @@ fn maintain_focus_singleton(
         {
             debug!("window {entity} lost focus.");
             entity_commands.try_remove::<FocusedMarker>();
+        }
+    }
+
+    for (guard_entity, guard) in &restore_guards {
+        if guard.entity != focused_entity
+            && let Ok(mut entity_commands) = commands.get_entity(guard_entity)
+        {
+            entity_commands.try_despawn();
         }
     }
 

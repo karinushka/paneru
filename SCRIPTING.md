@@ -285,6 +285,7 @@ A window record contains `id`, `app_name`, `bundle_id`, `title`, `role`, `subrol
 
 Each method returns a new window set:
 - `ws:focus(id)`
+- `ws:focus_in_place(id)` — focus without scrolling the strip
 - `ws:swap(a, b)`
 - `ws:shift(id, workspace[, follow])`
 - `ws:view(workspace[, opts])` — optional `opts = { space = <space_id>, snap = <bool> }`

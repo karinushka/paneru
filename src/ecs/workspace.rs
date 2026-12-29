@@ -248,8 +248,9 @@ pub(crate) struct PreviousStripPosition {
 /// strip was already placed at its saved origin, so without this guard
 /// `autocenter_window_on_focus` and `window_focused_trigger`'s reshuffle would
 /// slide the strip away again (a visible wiggle on every switch); both skip
-/// the named entity while this marker exists. It is despawned once focus
-/// moves elsewhere, or expires via `timeout_ticker`.
+/// the named entity while this marker exists. The `FocusInPlace` layout op
+/// uses it the same way, for a strip its client has placed. It is despawned
+/// once focus moves elsewhere, or expires via `timeout_ticker`.
 #[derive(Component, Debug)]
 pub(crate) struct RestoreFocusMarker {
     pub entity: Entity,
@@ -260,9 +261,22 @@ pub(crate) struct RestoreFocusMarker {
 /// normal expose-reshuffle back.
 const RESTORE_FOCUS_GUARD_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn spawn_restore_focus_guard(entity: Entity, commands: &mut Commands) {
+pub(super) fn spawn_restore_focus_guard(entity: Entity, commands: &mut Commands) {
     let timeout = Timeout::new(RESTORE_FOCUS_GUARD_TIMEOUT, None, commands);
     commands.spawn((timeout, RestoreFocusMarker { entity }));
+}
+
+/// Ends every guard, for a focus asked for since that is to expose its window.
+pub(super) fn clear_restore_focus_guards(commands: &mut Commands) {
+    commands.queue(|world: &mut World| {
+        let guards: Vec<Entity> = world
+            .query_filtered::<Entity, With<RestoreFocusMarker>>()
+            .iter(world)
+            .collect();
+        for guard in guards {
+            world.despawn(guard);
+        }
+    });
 }
 
 /// Guard spawned when `show_active_workspace` writes a restored strip's
@@ -2060,6 +2074,7 @@ fn park_inactive_strips(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(crate) fn show_active_workspace(
     activated: Single<(Entity, Has<SnapActivation>), Added<ActiveWorkspaceMarker>>,
@@ -2067,6 +2082,7 @@ pub(crate) fn show_active_workspace(
     mut workspaces: RestorableStrips,
     displays: Query<(&Display, Option<&DockPosition>)>,
     focus_markers: Query<Ref<FocusedMarker>>,
+    restored: Query<&RestoreFocusMarker>,
     config: Res<Config>,
     mut commands: Commands,
 ) {
@@ -2125,14 +2141,16 @@ pub(crate) fn show_active_workspace(
             .map(|(_, entity)| entity)
             .filter(|entity| strip.contains(*entity));
 
-        // Only a focus that arrived with this activation gets the strip moved
-        // for it. A window that held focus all along - switching back from an
-        // empty workspace, say - keeps the offset the user left behind, even
-        // if they had scrolled it out of sight.
+        // Only a focus that arrived with this activation (and was not placed
+        // in place) gets the strip moved for it. A window that held focus all
+        // along - switching back from an empty workspace, say - keeps the
+        // offset the user left behind, even if they had scrolled it out of
+        // sight.
         let arriving_focus = focused.filter(|entity| {
-            focus_markers
-                .get(*entity)
-                .is_ok_and(|marker| marker.is_added())
+            !restored.iter().any(|marker| marker.entity == *entity)
+                && focus_markers
+                    .get(*entity)
+                    .is_ok_and(|marker| marker.is_added())
         });
 
         // The saved origin describes where the strip sat when it was parked,

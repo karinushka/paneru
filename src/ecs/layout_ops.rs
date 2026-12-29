@@ -32,7 +32,10 @@ use crate::ecs::layout::{
     resize_column_width,
 };
 use crate::ecs::params::{LayoutMotion, Windows};
-use crate::ecs::workspace::{PreviousStripPosition, SnapActivation, VirtualMoveMarker};
+use crate::ecs::workspace::{
+    PreviousStripPosition, SnapActivation, VirtualMoveMarker, clear_restore_focus_guards,
+    spawn_restore_focus_guard,
+};
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, FocusedMarker, ReshuffleAroundMarker, ResizeAnchor,
     SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
@@ -130,6 +133,8 @@ pub(super) struct LayoutBatch {
 struct FocusChange {
     window: Option<Entity>,
     raise: bool,
+    /// The strip stays where it is, however little of the window shows.
+    in_place: bool,
 }
 
 pub(super) struct InitialColumnWidth {
@@ -140,7 +145,22 @@ pub(super) struct InitialColumnWidth {
 impl LayoutBatch {
     pub(super) fn set_focus(&mut self, window: Option<Entity>, raise: bool) {
         self.focused = window;
-        self.focus_change = Some(FocusChange { window, raise });
+        self.focus_change = Some(FocusChange {
+            window,
+            raise,
+            in_place: false,
+        });
+    }
+
+    fn set_focus_in_place(&mut self, window: Entity) {
+        self.focused = Some(window);
+        self.focus_change = Some(FocusChange {
+            window: Some(window),
+            raise: true,
+            in_place: true,
+        });
+        // An earlier op's wish to have the window exposed, which this overrides.
+        self.ensure_visible = None;
     }
 
     pub(super) fn width_ratio(&self, entity: Entity, windows: &Windows) -> Option<f64> {
@@ -284,12 +304,19 @@ impl LayoutBatch {
         }
 
         if let Some(change) = self.focus_change.take() {
+            // A guard left by an earlier focus would keep a later focus from
+            // exposing its window, even if focus was cleared in between.
+            clear_restore_focus_guards(commands);
             if let Some(window) = change.window {
+                if change.in_place {
+                    spawn_restore_focus_guard(window, commands);
+                }
                 commands.focus_entity(window, change.raise);
                 // Re-focusing an already-focused window will not re-fire
                 // `Added<FocusedMarker>`, so explicitly reshuffle to pull it
                 // back into view if the strip was panned away.
                 if change.raise
+                    && !change.in_place
                     && Some(window) == original_focus
                     && self.ensure_visible != Some(window)
                     && !self.floated.contains(&window)
@@ -580,6 +607,11 @@ fn apply(
             let entity = entity.expect("Focus names a window");
             reject_minimized_or_hidden(ctx.windows, entity)?;
             ctx.batch.set_focus(Some(entity), true);
+        }
+        LayoutOp::FocusInPlace(_) => {
+            let entity = entity.expect("FocusInPlace names a window");
+            reject_minimized_or_hidden(ctx.windows, entity)?;
+            ctx.batch.set_focus_in_place(entity);
         }
         LayoutOp::Swap(_, other) => apply_swap(entity.expect("Swap names a window"), other, ctx)?,
         LayoutOp::MoveToWorkspace {

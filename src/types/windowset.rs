@@ -29,6 +29,10 @@ pub type WinID = i32;
 pub enum LayoutOp {
     /// Give `window` the focus.
     Focus(WinID),
+    /// Focuses and raises a window with the strip left exactly where it is,
+    /// however little of the window that shows: for a client that has just
+    /// scrolled the strip there itself.
+    FocusInPlace(WinID),
     /// Exchange the two windows' positions in the layout.
     Swap(WinID, WinID),
     /// Send `window` to a virtual workspace, optionally following it there.
@@ -104,6 +108,7 @@ impl LayoutOp {
     pub fn target(&self) -> Option<WinID> {
         match self {
             LayoutOp::Focus(window)
+            | LayoutOp::FocusInPlace(window)
             | LayoutOp::Swap(window, _)
             | LayoutOp::Unstack(window)
             | LayoutOp::MoveToWorkspace { window, .. }
@@ -628,10 +633,8 @@ impl WindowSet {
         }
     }
 
-    /// Focuses `window`.
-    #[must_use]
-    pub fn focus(&self, window: WinID) -> Self {
-        let mut next = self.with(LayoutOp::Focus(window), |displays| {
+    fn focus_with(&self, window: WinID, op: LayoutOp) -> Self {
+        let mut next = self.with(op, |displays| {
             mutate_windows(
                 displays,
                 |record| record.focused != (record.id == window),
@@ -640,6 +643,18 @@ impl WindowSet {
         });
         next.focused = Some(window);
         next
+    }
+
+    /// Focuses `window`.
+    #[must_use]
+    pub fn focus(&self, window: WinID) -> Self {
+        self.focus_with(window, LayoutOp::Focus(window))
+    }
+
+    /// Focuses `window` without scrolling its strip.
+    #[must_use]
+    pub fn focus_in_place(&self, window: WinID) -> Self {
+        self.focus_with(window, LayoutOp::FocusInPlace(window))
     }
 
     /// Exchanges two windows' places in the layout. A no-op on the tree if
@@ -1262,6 +1277,12 @@ mod tests {
         assert_eq!(after.ops(), vec![LayoutOp::Focus(3)]);
         assert!(after.window(3).unwrap().focused);
         assert!(!after.window(1).unwrap().focused);
+
+        let in_place = before.focus_in_place(3);
+        assert_eq!(in_place.focused(), Some(3));
+        assert_eq!(in_place.ops(), vec![LayoutOp::FocusInPlace(3)]);
+        assert!(in_place.window(3).unwrap().focused);
+        assert!(!in_place.window(1).unwrap().focused);
     }
 
     #[test]
@@ -1523,6 +1544,7 @@ mod tests {
     #[test]
     fn ops_naming_a_window_expose_it_for_resolution() {
         assert_eq!(LayoutOp::Focus(4).target(), Some(4));
+        assert_eq!(LayoutOp::FocusInPlace(4).target(), Some(4));
         assert_eq!(
             LayoutOp::Stack {
                 window: 4,

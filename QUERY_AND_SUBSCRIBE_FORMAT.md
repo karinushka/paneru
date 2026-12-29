@@ -290,6 +290,31 @@ With `renumber_workspaces`, the virtual workspaces of a macOS Space are numbered
 move down a number. Naming the number after the last creates that workspace, and
 a higher number does nothing.
 
+## Focusing a window where it is
+
+The IPC requests `WindowSetApply` and `Apply` can focus a window by its ID.
+`focus` scrolls the strip to show it, as any focus does.
+`focus_in_place` focuses and raises the window while leaving its strip where it
+is, whatever `auto_center` and `window_hidden_ratio` say, for a client that has
+just scrolled it there. It doesn't stop a scroll already under way, so send it
+once the strip has come to rest.
+
+```json
+{"WindowSetApply":[{"focus":42}]}
+{"WindowSetApply":[{"focus_in_place":42}]}
+```
+
+If the window is on a hidden virtual workspace, `focus_in_place` switches to
+that workspace at its saved offset without scrolling to expose the window; on
+another display, it activates that display's workspace without scrolling its
+strip; in a tabbed column, it brings that tab to the front without scrolling.
+
+The strip is held only for that focus: a click on the window, moving focus
+elsewhere, or a later `focus` clears the hold and scrolls as usual. In a batch,
+or when several clients send focus operations in the same tick, the last
+accepted focus operation wins. Both `focus` and `focus_in_place` are refused if
+the window is gone, minimized, or hidden.
+
 ## Showing and moving workspaces
 
 The IPC requests `WindowSetApply` and `Apply` can show or move a whole virtual

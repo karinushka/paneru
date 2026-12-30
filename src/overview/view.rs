@@ -260,6 +260,8 @@ impl Rank {
 }
 
 struct RowLayers {
+    /// Virtual workspace index baked into `label` when this row was built.
+    virtual_index: u32,
     viewport: Animated,
     /// The menu bar inside the row's screen: there at the start so the
     /// overlay matches the real screen, gone once open.
@@ -700,20 +702,72 @@ fn cards_of<K>(
         )
 }
 
-/// Puts `cards` in the order of [`cards_of`], so a move that only changes the
-/// order can slide. Returns `false` and leaves them alone when they aren't the
-/// layout's windows.
-fn match_order<K>(cards: &mut [Card], layout: &DisplayLayout<K>) -> bool {
-    let places: HashMap<_, _> = cards_of(layout)
-        .enumerate()
-        .map(|(place, (window, row, ..))| ((window.window_id, row.is_none()), place))
-        .collect();
-    let place_of = |card: &Card| places.get(&(card.window_id, card.row.is_none())).copied();
-    if cards.len() != places.len() || cards.iter().any(|card| place_of(card).is_none()) {
-        return false;
+#[derive(Debug, PartialEq, Eq)]
+enum CardOrder {
+    /// `cards` already matches [`cards_of`] element-for-element.
+    Unchanged,
+    /// Destination index in [`cards_of`] for each current slot in `cards`.
+    Reorder(Vec<usize>),
+}
+
+/// Whether `rows` have the same workspace count and labels as `layout`.
+fn rows_match<K>(rows: &[RowLayers], layout: &DisplayLayout<K>) -> bool {
+    rows.iter()
+        .map(|row| row.virtual_index)
+        .eq(layout.strips.iter().map(|strip| strip.virtual_index))
+}
+
+/// Plans how to reorder `cards` to match [`cards_of`] without mutating `cards`.
+///
+/// Takes a zero-allocation fast path when the order is unchanged, and returns
+/// `None` if any window was added, removed, moved to another display, or
+/// toggled between tiled and floating.
+fn plan_card_order<K>(cards: &[Card], layout: &DisplayLayout<K>) -> Option<CardOrder> {
+    if cards
+        .iter()
+        .map(|c| (c.window_id, c.row.is_none()))
+        .eq(cards_of(layout).map(|(w, row, ..)| (w.window_id, row.is_none())))
+    {
+        return Some(CardOrder::Unchanged);
     }
-    cards.sort_by_key(place_of);
-    true
+    let mut places = HashMap::with_capacity(cards.len());
+    let mut layout_count = 0usize;
+    for (place, (window, row, ..)) in cards_of(layout).enumerate() {
+        layout_count += 1;
+        if places
+            .insert((window.window_id, row.is_none()), place)
+            .is_some()
+        {
+            return None;
+        }
+    }
+    if cards.len() != layout_count {
+        return None;
+    }
+    let mut targets = Vec::with_capacity(cards.len());
+    let mut seen = vec![false; layout_count];
+    for card in cards {
+        let &place = places.get(&(card.window_id, card.row.is_none()))?;
+        if std::mem::replace(&mut seen[place], true) {
+            return None;
+        }
+        targets.push(place);
+    }
+    Some(CardOrder::Reorder(targets))
+}
+
+/// Applies a permutation returned by [`plan_card_order`] in place.
+fn apply_card_order(cards: &mut [Card], order: CardOrder) {
+    let CardOrder::Reorder(mut targets) = order else {
+        return;
+    };
+    for i in 0..cards.len() {
+        while targets[i] != i {
+            let dest = targets[i];
+            cards.swap(i, dest);
+            targets.swap(i, dest);
+        }
+    }
 }
 
 impl OverviewManager {
@@ -1341,6 +1395,7 @@ impl OverviewManager {
             }
             let label = row_label(strip.virtual_index, &strip.label, scale);
             rows.push(RowLayers {
+                virtual_index: strip.virtual_index,
                 viewport,
                 bar,
                 pan,
@@ -1576,16 +1631,22 @@ impl OverviewManager {
         if self.panels.len() != layouts.len() {
             return false;
         }
-        for (panel, layout) in self.panels.iter_mut().zip(layouts) {
-            if panel.rows.len() != layout.strips.len() || !match_order(&mut panel.cards, layout) {
+        let mut orders = Vec::with_capacity(self.panels.len());
+        for (panel, layout) in self.panels.iter().zip(layouts) {
+            if !rows_match(&panel.rows, layout) {
                 return false;
             }
+            let Some(order) = plan_card_order(&panel.cards, layout) else {
+                return false;
+            };
+            orders.push(order);
         }
         let duration = spring.visible_duration();
         self.animations = AnimationState::Active;
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        for (panel, layout) in self.panels.iter_mut().zip(layouts) {
+        for ((panel, layout), order) in self.panels.iter_mut().zip(layouts).zip(orders) {
+            apply_card_order(&mut panel.cards, order);
             let (rest, open) = container_frames(layout);
             panel.container.morph(rest, open, spring, duration);
             let old_pans: Vec<f64> = panel.rows.iter().map(|row| row.pan.overview.x).collect();
@@ -1972,7 +2033,8 @@ mod tests {
             let layer = |frame: Rect| Animated::new(CALayer::new(), frame, frame, (1.0, 1.0));
             let unit = Rect::new(0.0, 0.0, 10.0, 10.0);
             let rows: Vec<_> = (0..3)
-                .map(|_| RowLayers {
+                .map(|virtual_index| RowLayers {
+                    virtual_index,
                     viewport: layer(unit),
                     bar: None,
                     pan: layer(unit),
@@ -2039,30 +2101,39 @@ mod tests {
     #[test]
     fn cards_are_reordered_to_slide_when_a_move_changes_their_order() {
         use crate::overview::layers::with_headless_ca;
-        use crate::overview::{Metrics, StripInput, WindowInput, layout_display};
+        use crate::overview::{FloatingInput, Metrics, StripInput, WindowInput, layout_display};
 
         with_headless_ca(|| {
-            let make_layout = |rows: [&[i32]; 2]| {
-                let strips: Vec<_> = (0..)
-                    .zip(rows)
-                    .map(|(row, windows)| StripInput {
-                        virtual_index: row,
-                        active: row == 0,
-                        windows: windows
-                            .iter()
-                            .map(|&window_id| WindowInput {
-                                key: window_id,
-                                window_id,
-                                layout_frame: Rect::new(0.0, 0.0, 1800.0, 1130.0),
-                                real_frame: None,
-                                focused: false,
-                            })
-                            .collect(),
+            let make_window = |window_id: i32| WindowInput {
+                key: window_id,
+                window_id,
+                layout_frame: Rect::new(0.0, 0.0, 1800.0, 1130.0),
+                real_frame: None,
+                focused: false,
+            };
+            let make_layout = |rows: [(u32, &[i32]); 2], floating: &[i32]| {
+                let strips: Vec<_> = rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (virtual_index, windows))| StripInput {
+                        virtual_index,
+                        active: idx == 0,
+                        windows: windows.iter().copied().map(make_window).collect(),
                     })
                     .collect();
-                layout_display((1800.0, 1169.0), &strips, &[], 1.0, &Metrics::default())
+                let floats: Vec<_> = floating
+                    .iter()
+                    .map(|&window_id| FloatingInput {
+                        key: window_id,
+                        window_id,
+                        frame: Rect::new(100.0, 100.0, 400.0, 300.0),
+                        focused: false,
+                    })
+                    .collect();
+                layout_display((1800.0, 1169.0), &strips, &floats, 1.0, &Metrics::default())
             };
-            let mut cards: Vec<_> = cards_of(&make_layout([&[1, 2], &[3]]))
+            let initial = make_layout([(0, &[1, 2]), (1, &[3])], &[]);
+            let mut cards: Vec<_> = cards_of(&initial)
                 .map(|(window, row, best, rank)| Card {
                     animated: Animated::new(
                         CALayer::new(),
@@ -2081,15 +2152,56 @@ mod tests {
                 .collect();
             let ids = |cards: &[Card]| -> Vec<_> { cards.iter().map(|c| c.window_id).collect() };
 
-            // Window 1 moves to the end of the second row, past 2 and 3.
-            assert!(match_order(&mut cards, &make_layout([&[2], &[3, 1]])));
+            // Same order takes the zero-allocation unchanged fast path.
+            assert_eq!(
+                plan_card_order(&cards, &initial),
+                Some(CardOrder::Unchanged)
+            );
+
+            // Same-row column swap reorders in place.
+            let swapped = make_layout([(0, &[2, 1]), (1, &[3])], &[]);
+            let order = plan_card_order(&cards, &swapped).expect("same-row swap reorders");
+            assert!(matches!(order, CardOrder::Reorder(_)));
+            apply_card_order(&mut cards, order);
+            assert_eq!(ids(&cards), [2, 1, 3]);
+
+            // Window 1 moves to the end of the second row, past 3.
+            let moved = make_layout([(0, &[2]), (1, &[3, 1])], &[]);
+            let order = plan_card_order(&cards, &moved).expect("cross-row move reorders");
+            apply_card_order(&mut cards, order);
+            assert_eq!(ids(&cards), [2, 3, 1]);
+
+            // Tiled <-> floating flip forces a rebuild and leaves cards untouched.
+            let floated = make_layout([(0, &[2]), (1, &[3])], &[1]);
+            assert_eq!(plan_card_order(&cards, &floated), None);
             assert_eq!(ids(&cards), [2, 3, 1]);
 
             // Other windows need a rebuild: one more, one less, one replaced.
-            for rows in [[&[2, 4][..], &[3, 1]], [&[2], &[3]], [&[2], &[3, 4]]] {
-                assert!(!match_order(&mut cards, &make_layout(rows)));
+            for rows in [
+                [(0, &[2, 4][..]), (1, &[3, 1])],
+                [(0, &[2]), (1, &[3])],
+                [(0, &[2]), (1, &[3, 4])],
+            ] {
+                assert_eq!(plan_card_order(&cards, &make_layout(rows, &[])), None);
                 assert_eq!(ids(&cards), [2, 3, 1]);
             }
+
+            // Renumbered / reaped row indices force a rebuild even when row count
+            // and cards stay the same, so workspace labels cannot go stale.
+            let unit = Rect::new(0.0, 0.0, 10.0, 10.0);
+            let make_row = |virtual_index| RowLayers {
+                virtual_index,
+                viewport: Animated::new(CALayer::new(), unit, unit, (1.0, 1.0)),
+                bar: None,
+                pan: Animated::new(CALayer::new(), unit, unit, (1.0, 1.0)),
+                label: Animated::new(CALayer::new(), unit, unit, (1.0, 1.0)),
+            };
+            let rows = [make_row(0), make_row(1)];
+            assert!(rows_match(&rows, &moved));
+            assert!(!rows_match(
+                &rows,
+                &make_layout([(0, &[2]), (2, &[3, 1])], &[])
+            ));
         });
     }
 }

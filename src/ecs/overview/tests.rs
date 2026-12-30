@@ -2693,3 +2693,105 @@ fn a_window_returning_to_a_row_in_the_overview_goes_back_to_its_place() {
         }
     }
 }
+#[test]
+fn return_to_place_ignores_stack_swaps_handles_batches_and_keeps_unfocused_scroll() {
+    let place = |window, workspace, index| LayoutOp::Place {
+        window,
+        space: TEST_WORKSPACE_ID,
+        workspace,
+        index,
+        onto: None,
+    };
+    let layout = |ops| Event::Command {
+        command: Command::Layout(ops),
+    };
+
+    // 1. Swapping members inside a vertical split stack and then unstacking the
+    //    former top must not misidentify it as having left and returned.
+    {
+        let commands = vec![
+            Event::MenuOpened { window_id: 0 },
+            layout(vec![LayoutOp::Stack {
+                window: 1,
+                onto: 0,
+                tabs: false,
+            }]), // 1: [Stack([0, 1])]
+            tick(),                             // 2: snapshot with overview open
+            layout(vec![LayoutOp::Swap(0, 1)]), // 3: [Stack([1, 0])]
+            layout(vec![LayoutOp::Unstack(0)]), // 4: [1, 0]
+        ];
+        let mut harness = TestHarness::new().with_windows(2);
+        register_overview(&mut harness.app);
+        harness
+            .on_iteration(1, |world, _| {
+                assert_eq!(strip_window_ids(world, TEST_WORKSPACE_ID, 0), [0, 1]);
+                world.insert_resource(OverviewPhase::Open);
+            })
+            .on_iteration(4, |world, _| {
+                assert_eq!(
+                    strip_window_ids(world, TEST_WORKSPACE_ID, 0),
+                    [1, 0],
+                    "unstacking a window swapped down in its stack must stay after its stackmate"
+                );
+            })
+            .run(commands);
+    }
+
+    // 2. Multi-window batch return restores both columns in original order, and
+    //    returning an unfocused window does not scroll the active strip off the
+    //    focused window.
+    {
+        let commands = vec![
+            Event::MenuOpened { window_id: 0 },
+            tick(), // 1: snapshot [0, 1, 2, 3, 4] (wide enough to overflow)
+            layout(vec![place(1, 2, None), place(2, 2, None)]), // 2: move 1 & 2 to row 2
+            layout(vec![place(1, 1, None), place(2, 1, None)]), // 3: return both in one batch
+            layout(vec![place(3, 2, None)]), // 4: move unfocused 3 off-screen
+            layout(vec![place(3, 1, None)]), // 5: return unfocused 3
+        ];
+        let mut harness = TestHarness::new().with_windows(5);
+        register_overview(&mut harness.app);
+        let initial_strip_x = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let record_x = initial_strip_x.clone();
+        let check_x = initial_strip_x;
+        harness
+            .on_iteration(0, |world, _| {
+                assert_eq!(focused_ids(world), [0]);
+                world.insert_resource(OverviewPhase::Open);
+            })
+            .on_iteration(1, move |world, _| {
+                let x = world
+                    .query_filtered::<&Position, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+                    .single(world)
+                    .expect("active strip")
+                    .0
+                    .x;
+                record_x.store(x, std::sync::atomic::Ordering::SeqCst);
+            })
+            .on_iteration(3, |world, _| {
+                assert_eq!(
+                    strip_window_ids(world, TEST_WORKSPACE_ID, 0),
+                    [0, 1, 2, 3, 4],
+                    "batch return of two windows must restore both slots in order"
+                );
+            })
+            .on_iteration(5, move |world, _| {
+                assert_eq!(
+                    strip_window_ids(world, TEST_WORKSPACE_ID, 0),
+                    [0, 1, 2, 3, 4]
+                );
+                let x = world
+                    .query_filtered::<&Position, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+                    .single(world)
+                    .expect("active strip")
+                    .0
+                    .x;
+                assert_eq!(
+                    x,
+                    check_x.load(std::sync::atomic::Ordering::SeqCst),
+                    "returning an unfocused off-screen window must not scroll the active strip"
+                );
+            })
+            .run(commands);
+    }
+}

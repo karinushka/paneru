@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use bevy::app::{App, Last, PreUpdate, Update};
 use bevy::ecs::change_detection::DetectChanges as _;
-use bevy::ecs::entity::Entity;
+use bevy::ecs::entity::{Entity, EntityHashMap};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::message::{MessageReader, MessageWriter};
@@ -539,7 +539,7 @@ fn configure_overview_follow<M>(
 #[derive(Default)]
 struct ColumnPlaces {
     /// Each row's columns, by their top window, as last seen.
-    rows: HashMap<Entity, Vec<Entity>>,
+    rows: EntityHashMap<Vec<Entity>>,
     /// What was to the left of a column in a row it left, by row and column.
     left_of: HashMap<(Entity, Entity), Vec<Entity>>,
 }
@@ -553,6 +553,7 @@ fn places_changed(phase: Res<OverviewPhase>, changed: Query<(), Changed<LayoutSt
 fn return_to_place(
     phase: Res<OverviewPhase>,
     mut strips: Query<(Entity, &mut LayoutStrip)>,
+    focused: Query<(), With<FocusedMarker>>,
     mut places: Local<ColumnPlaces>,
     mut commands: Commands,
 ) {
@@ -562,28 +563,49 @@ fn return_to_place(
     }
     let ColumnPlaces { rows, left_of } = &mut *places;
     for (row, mut strip) in &mut strips {
+        if !strip.is_changed() && rows.contains_key(&row) {
+            continue;
+        }
+        if strip.is_fullscreen() {
+            rows.remove(&row);
+            continue;
+        }
         let mut columns: Vec<Entity> = strip.columns().filter_map(Column::top).collect();
         if let Some(before) = rows.get(&row) {
-            for (at, column) in before.iter().enumerate() {
-                if !columns.contains(column) {
-                    left_of.insert((row, *column), before[..at].to_vec());
+            for (at, &column) in before.iter().enumerate() {
+                if !strip.contains(column) {
+                    left_of.insert((row, column), before[..at].to_vec());
                 }
             }
-            if let Some((&last, others)) = columns.split_last()
-                && !before.contains(&last)
-                && let Some(left) = left_of.remove(&(row, last))
-            {
-                let end = others.len();
-                let place = others
+            let mut tail_start = columns.len();
+            while tail_start > 0 && !before.contains(&columns[tail_start - 1]) {
+                tail_start -= 1;
+            }
+            // Explicit non-tail placements drop any stale anchor instead of
+            // overriding the caller's target slot.
+            for &column in &columns[..tail_start] {
+                if !before.contains(&column) {
+                    left_of.remove(&(row, column));
+                }
+            }
+            for idx in tail_start..columns.len() {
+                let column = columns[idx];
+                let Some(left) = left_of.remove(&(row, column)) else {
+                    continue;
+                };
+                let place = columns[..idx]
                     .iter()
-                    .rposition(|column| left.contains(column))
+                    .rposition(|candidate| left.contains(candidate))
                     .map_or(0, |at| at + 1);
-                if place < end {
-                    for at in (place..end).rev() {
-                        strip.swap(at, at + 1);
+                if place < idx {
+                    strip.move_column(idx, place);
+                    columns[place..=idx].rotate_right(1);
+                    if let Some(focused_member) = strip
+                        .column(place)
+                        .and_then(|col| col.window_iter().find(|&member| focused.contains(member)))
+                    {
+                        commands.reshuffle_around(focused_member);
                     }
-                    columns[place..].rotate_right(1);
-                    commands.reshuffle_around(last);
                 }
             }
         }

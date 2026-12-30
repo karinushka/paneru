@@ -2643,3 +2643,53 @@ fn overview_rearrange_moving_focused_window_preserves_overview_key_focus_and_cur
         vec![MockFocusOp::FocusWithRaise(1)]
     );
 }
+
+#[test]
+fn a_window_returning_to_a_row_in_the_overview_goes_back_to_its_place() {
+    let shift = |workspace| LayoutOp::MoveToWorkspace {
+        window: 1,
+        workspace,
+        follow: true,
+    };
+    let place = |workspace| LayoutOp::Place {
+        window: 1,
+        space: TEST_WORKSPACE_ID,
+        workspace,
+        index: None,
+        onto: None,
+    };
+    let moves = [[shift(2), shift(1)], [place(2), place(1)]];
+
+    // With the overview closed, the window goes to the end as before.
+    for (phase, expected) in [
+        (OverviewPhase::Open, [0, 1, 2]),
+        (OverviewPhase::Closed, [0, 2, 1]),
+    ] {
+        for [away, back] in moves {
+            let layout = |op| Event::Command {
+                command: Command::Layout(vec![op]),
+            };
+            let commands = vec![
+                Event::MenuOpened { window_id: 0 },
+                tick(),       // 1: with the overview in `phase`
+                layout(away), // 2
+                layout(back), // 3
+            ];
+            let mut harness = TestHarness::new().with_windows(3);
+            register_overview(&mut harness.app);
+            harness
+                .on_iteration(0, move |world, _state| {
+                    assert_eq!(strip_window_ids(world, TEST_WORKSPACE_ID, 0), [0, 1, 2]);
+                    world.insert_resource(phase);
+                })
+                .on_iteration(2, |world, _state| {
+                    assert_eq!(strip_window_ids(world, TEST_WORKSPACE_ID, 0), [0, 2]);
+                    assert_eq!(strip_window_ids(world, TEST_WORKSPACE_ID, 1), [1]);
+                })
+                .on_iteration(3, move |world, _state| {
+                    assert_eq!(strip_window_ids(world, TEST_WORKSPACE_ID, 0), expected);
+                })
+                .run(commands);
+        }
+    }
+}

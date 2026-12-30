@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bevy::app::{App, Last, PreUpdate, Update};
+use bevy::ecs::change_detection::DetectChanges as _;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
@@ -34,7 +35,7 @@ use crate::ecs::workspace::spawn_snap_strip_guard;
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, DockPosition, FocusedMarker, LayoutPosition, ManualStripOffset,
     MissionControlActive, Position, PreUpdateSet, RepositionMarker, Scrolling,
-    SelectedVirtualMarker, SpawnCommandsExt as _, Unmanaged,
+    SelectedVirtualMarker, SpawnCommandsExt as _, Unmanaged, UpdateSet,
 };
 use crate::events::{Event, KeyModifiers, OverviewEvent};
 use crate::manager::WindowManager;
@@ -506,7 +507,17 @@ pub fn register_overview(app: &mut App) {
                 .after(super::triggers::invalidate_window_title)
                 .run_if(on_message::<OverviewEvent>),
         )
-        .add_systems(Update, overview_tick.run_if(overview_tick_needed))
+        .add_systems(
+            Update,
+            (
+                overview_tick.run_if(overview_tick_needed),
+                // Before the layout, so a returning card slides straight there.
+                return_to_place
+                    .after(UpdateSet::Focus)
+                    .before(UpdateSet::Workspace)
+                    .run_if(places_changed),
+            ),
+        )
         // After every layout system has written this frame's targets.
         .add_systems(
             Last,
@@ -522,6 +533,62 @@ fn configure_overview_follow<M>(
     system: impl bevy::ecs::schedule::IntoScheduleConfigs<bevy::ecs::system::ScheduleSystem, M>,
 ) -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
     system.run_if(overview_follow_needed)
+}
+
+/// Where columns were in the rows they left while the overview is open.
+#[derive(Default)]
+struct ColumnPlaces {
+    /// Each row's columns, by their top window, as last seen.
+    rows: HashMap<Entity, Vec<Entity>>,
+    /// What was to the left of a column in a row it left, by row and column.
+    left_of: HashMap<(Entity, Entity), Vec<Entity>>,
+}
+
+fn places_changed(phase: Res<OverviewPhase>, changed: Query<(), Changed<LayoutStrip>>) -> bool {
+    phase.is_changed() || phase.is_active() && !changed.is_empty()
+}
+
+/// Puts a window that comes back to a row it left, with the overview still
+/// open, where it was there. A move between rows appends it to the end.
+fn return_to_place(
+    phase: Res<OverviewPhase>,
+    mut strips: Query<(Entity, &mut LayoutStrip)>,
+    mut places: Local<ColumnPlaces>,
+    mut commands: Commands,
+) {
+    if !phase.is_active() {
+        *places = ColumnPlaces::default();
+        return;
+    }
+    let ColumnPlaces { rows, left_of } = &mut *places;
+    for (row, mut strip) in &mut strips {
+        let mut columns: Vec<Entity> = strip.columns().filter_map(Column::top).collect();
+        if let Some(before) = rows.get(&row) {
+            for (at, column) in before.iter().enumerate() {
+                if !columns.contains(column) {
+                    left_of.insert((row, *column), before[..at].to_vec());
+                }
+            }
+            if let Some((&last, others)) = columns.split_last()
+                && !before.contains(&last)
+                && let Some(left) = left_of.remove(&(row, last))
+            {
+                let end = others.len();
+                let place = others
+                    .iter()
+                    .rposition(|column| left.contains(column))
+                    .map_or(0, |at| at + 1);
+                if place < end {
+                    for at in (place..end).rev() {
+                        strip.swap(at, at + 1);
+                    }
+                    columns[place..].rotate_right(1);
+                    commands.reshuffle_around(last);
+                }
+            }
+        }
+        rows.insert(row, columns);
+    }
 }
 
 fn overview_tick_needed(

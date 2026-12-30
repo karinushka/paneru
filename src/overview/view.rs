@@ -195,10 +195,9 @@ impl Card {
             .show_ring(selected.map_or(self.focused, |id| id == self.window_id));
     }
 
-    /// Moves the card to `row`'s `pan` layer when its window changed row
-    /// without changing the flat card order, shifting `overview` by the
-    /// difference between the old and new rows' settled pans so the subsequent
-    /// `morph` starts from the same screen `x`.
+    /// Moves the card to `row`'s `pan` layer when its window changed row,
+    /// shifting `overview` by the difference between the old and new rows'
+    /// settled pans so the subsequent `morph` starts from the same screen `x`.
     fn follow_row(&mut self, row: Option<usize>, rows: &[RowLayers], old_pans: &[f64]) {
         if self.row != row
             && let Some(new_row) = row
@@ -699,6 +698,22 @@ fn cards_of<K>(
                 .iter()
                 .map(|w| (w, None, true, Rank::of_card(true, w.focused, true, None))),
         )
+}
+
+/// Puts `cards` in the order of [`cards_of`], so a move that only changes the
+/// order can slide. Returns `false` and leaves them alone when they aren't the
+/// layout's windows.
+fn match_order<K>(cards: &mut [Card], layout: &DisplayLayout<K>) -> bool {
+    let places: HashMap<_, _> = cards_of(layout)
+        .enumerate()
+        .map(|(place, (window, row, ..))| ((window.window_id, row.is_none()), place))
+        .collect();
+    let place_of = |card: &Card| places.get(&(card.window_id, card.row.is_none())).copied();
+    if cards.len() != places.len() || cards.iter().any(|card| place_of(card).is_none()) {
+        return false;
+    }
+    cards.sort_by_key(place_of);
+    true
 }
 
 impl OverviewManager {
@@ -1561,13 +1576,8 @@ impl OverviewManager {
         if self.panels.len() != layouts.len() {
             return false;
         }
-        for (panel, layout) in self.panels.iter().zip(layouts) {
-            let same_cards = panel
-                .cards
-                .iter()
-                .map(|c| (c.window_id, c.row.is_none()))
-                .eq(cards_of(layout).map(|(w, row, ..)| (w.window_id, row.is_none())));
-            if panel.rows.len() != layout.strips.len() || !same_cards {
+        for (panel, layout) in self.panels.iter_mut().zip(layouts) {
+            if panel.rows.len() != layout.strips.len() || !match_order(&mut panel.cards, layout) {
                 return false;
             }
         }
@@ -2023,6 +2033,63 @@ mod tests {
             assert_eq!((sublayers(1), sublayers(2)), (0, 1));
             assert!((card.animated.overview.x - 700.0).abs() < f64::EPSILON);
             assert!((card.animated.layer.position().x - 800.0).abs() < f64::EPSILON);
+        });
+    }
+
+    #[test]
+    fn cards_are_reordered_to_slide_when_a_move_changes_their_order() {
+        use crate::overview::layers::with_headless_ca;
+        use crate::overview::{Metrics, StripInput, WindowInput, layout_display};
+
+        with_headless_ca(|| {
+            let make_layout = |rows: [&[i32]; 2]| {
+                let strips: Vec<_> = (0..)
+                    .zip(rows)
+                    .map(|(row, windows)| StripInput {
+                        virtual_index: row,
+                        active: row == 0,
+                        windows: windows
+                            .iter()
+                            .map(|&window_id| WindowInput {
+                                key: window_id,
+                                window_id,
+                                layout_frame: Rect::new(0.0, 0.0, 1800.0, 1130.0),
+                                real_frame: None,
+                                focused: false,
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                layout_display((1800.0, 1169.0), &strips, &[], 1.0, &Metrics::default())
+            };
+            let mut cards: Vec<_> = cards_of(&make_layout([&[1, 2], &[3]]))
+                .map(|(window, row, best, rank)| Card {
+                    animated: Animated::new(
+                        CALayer::new(),
+                        window.rest,
+                        window.overview,
+                        (1.0, 1.0),
+                    ),
+                    focused: false,
+                    search_label: None,
+                    content: CALayer::new(),
+                    window_id: window.window_id,
+                    row,
+                    best,
+                    rank,
+                })
+                .collect();
+            let ids = |cards: &[Card]| -> Vec<_> { cards.iter().map(|c| c.window_id).collect() };
+
+            // Window 1 moves to the end of the second row, past 2 and 3.
+            assert!(match_order(&mut cards, &make_layout([&[2], &[3, 1]])));
+            assert_eq!(ids(&cards), [2, 3, 1]);
+
+            // Other windows need a rebuild: one more, one less, one replaced.
+            for rows in [[&[2, 4][..], &[3, 1]], [&[2], &[3]], [&[2], &[3, 4]]] {
+                assert!(!match_order(&mut cards, &make_layout(rows)));
+                assert_eq!(ids(&cards), [2, 3, 1]);
+            }
         });
     }
 }

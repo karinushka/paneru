@@ -193,6 +193,10 @@ impl UserData for WindowSet {
 
         methods.add_method("focus", |_, this, id: WinID| Ok(this.focus(id)));
 
+        methods.add_method("focus_in_place", |_, this, id: WinID| {
+            Ok(this.focus_in_place(id))
+        });
+
         methods.add_method("swap", |_, this, (first, second): (WinID, WinID)| {
             Ok(this.swap(first, second))
         });
@@ -362,7 +366,7 @@ mod tests {
                  assert(ws:display_of(1).space_id == 10)
                  assert(displays[2].space_id == 20)
                  local next_ws = ws:move_workspace(src_space, src_ws, displays[2].space_id, 1)
-                 return next_ws:view(1, { space = displays[2].space_id, snap = true })",
+                 return next_ws:view(1, { space = displays[2].space_id, snap = true }):focus_in_place(1)",
             )
             .eval()
             .expect("run lua");
@@ -380,6 +384,7 @@ mod tests {
                     snap: true,
                     space: Some(20),
                 },
+                LayoutOp::FocusInPlace(1),
             ]
         );
     }

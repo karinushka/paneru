@@ -774,6 +774,7 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
         page_distance_cm: _,
         haptics: _,
         rubber_band: _,
+        follow_pointer: _,
         overview_fingers: _,
     } = GestureOptions::default();
     let gesture = lua.create_table()?;
@@ -788,6 +789,7 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
     gesture.set("page_distance_cm", config.swipe_gesture_page_distance_cm())?;
     gesture.set("haptics", config.swipe_gesture_haptics())?;
     gesture.set("rubber_band", config.swipe_gesture_rubber_band())?;
+    gesture.set("follow_pointer", config.swipe_gesture_follow_pointer())?;
     gesture.set("overview_fingers", config.overview_gesture_fingers())?;
     swipe.set("gesture", gesture)?;
 
@@ -991,6 +993,7 @@ mod tests {
             page_distance_cm = 3.0
             haptics = false
             rubber_band = false
+            follow_pointer = true
             overview_fingers = 4
 
             [swipe.scroll]
@@ -1040,6 +1043,7 @@ mod tests {
         assert_eq!(gesture_table.get::<f64>("page_distance_cm").unwrap(), 3.0);
         assert!(!gesture_table.get::<bool>("haptics").unwrap());
         assert!(!gesture_table.get::<bool>("rubber_band").unwrap());
+        assert!(gesture_table.get::<bool>("follow_pointer").unwrap());
 
         let scroll_table: Table = swipe_table.get("scroll").unwrap();
         assert_all_fields_present::<ScrollOptions>(&scroll_table, "paneru.config.swipe.scroll");
@@ -1066,5 +1070,6 @@ mod tests {
         assert_eq!(gesture.get::<f64>("page_distance_cm").unwrap(), 2.0);
         assert!(gesture.get::<bool>("haptics").unwrap());
         assert!(gesture.get::<bool>("rubber_band").unwrap());
+        assert!(!gesture.get::<bool>("follow_pointer").unwrap());
     }
 }

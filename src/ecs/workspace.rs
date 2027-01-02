@@ -356,7 +356,7 @@ pub(crate) struct MovedWindowGuards<'w, 's> {
     reconcile_state: Option<Res<'w, crate::ecs::display::DisplayReconcileState>>,
 }
 
-fn active_space_for_display(
+pub(crate) fn active_space_for_display(
     display_id: objc2_core_graphics::CGDirectDisplayID,
     census: Option<&crate::ecs::desktop::DesktopCensus>,
     window_manager: &WindowManager,

@@ -1400,3 +1400,242 @@ fn a_cross_display_titlebar_drag_uses_the_width_share() {
     );
     assert_eq!(width_share(2, h.world()), 0.3);
 }
+
+fn strip_x_of(h: &mut TestHarness, space: WorkspaceId) -> i32 {
+    let world = h.world();
+    let mut strips = world.query::<(&LayoutStrip, &Position, Has<SelectedVirtualMarker>)>();
+    strips
+        .iter(world)
+        .filter(|(strip, ..)| strip.id() == space)
+        .min_by_key(|(strip, _, selected)| strip.priority_key(*selected))
+        .expect("a strip")
+        .1
+        .0
+        .x
+}
+
+#[test]
+fn a_gliding_strip_chooses_the_slot_at_its_destination() {
+    let mut h = three_gliding();
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    // Its left edge at 100 is left of column 1's midpoint (200) while the strip sits at 0.
+    let at = drag(&mut h, 0, start, &[50, 50]);
+    h.advance(SETTLE);
+    assert_eq!(order(&mut h), [0, 1, 2]);
+    // Focusing the last window starts a glide to -176, where column 1's midpoint is 24.
+    // Even one frame into the glide (strip still near 0), the slot follows the destination.
+    send(
+        &mut h,
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        },
+    );
+    h.advance(Duration::from_millis(16));
+    assert!(strip_x(&mut h) > -100, "strip should still be mid-glide");
+    assert_eq!(order(&mut h), [1, 0, 2]);
+    release(&mut h, at);
+}
+
+fn one_beside_five() -> TestHarness {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(10.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut h = TestHarness::new()
+        .with_config(config)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(
+                TEST_DISPLAY_WIDTH,
+                0,
+                TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+                EXT_DISPLAY_HEIGHT,
+            ),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(1);
+    for id in 100..105 {
+        h = h.with_workspace_window(id, EXT_WORKSPACE_ID, |_| {});
+    }
+    h.advance(SETTLE);
+    h
+}
+
+#[test]
+fn a_strip_the_column_leaves_goes_back_where_it_was() {
+    let mut h = one_beside_five();
+    let before = strip_x_of(&mut h, EXT_WORKSPACE_ID);
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    // To the second display's right edge, which scrolls its strip.
+    let at = drag(&mut h, 0, start, &[300; 9]);
+    h.advance(SETTLE);
+    assert!(strip_x_of(&mut h, EXT_WORKSPACE_ID) < before);
+    // Back on the first display.
+    let at = drag(&mut h, 0, at, &[-300; 8]);
+    assert!(at.x < TEST_DISPLAY_WIDTH);
+    h.advance(SETTLE);
+    assert_eq!(
+        order_of(&mut h, EXT_WORKSPACE_ID),
+        [100, 101, 102, 103, 104]
+    );
+    assert_eq!(strip_x_of(&mut h, EXT_WORKSPACE_ID), before);
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert_eq!(strip_x_of(&mut h, EXT_WORKSPACE_ID), before);
+}
+
+fn three_right_of_two() -> TestHarness {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(10.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut h = TestHarness::new()
+        .with_config(config)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(-EXT_DISPLAY_WIDTH, 0, 0, EXT_DISPLAY_HEIGHT),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(3)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |_| {});
+    h.advance(SETTLE);
+    assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [0, 1, 2]);
+    h
+}
+
+fn scrolled_then_onto_the_left(h: &mut TestHarness) -> Origin {
+    let start = title_bar(h, 2);
+    press(h, start);
+    let at = drag(h, 2, start, &[10, 10]);
+    h.advance(SETTLE);
+    assert_eq!(strip_x_of(h, TEST_WORKSPACE_ID), -176);
+    let at = drag(h, 2, at, &[-300; 5]);
+    assert!(at.x < 0);
+    h.advance(SETTLE);
+    at
+}
+
+#[test]
+fn dropped_on_another_display_its_own_strip_goes_back_where_it_was() {
+    let mut h = three_right_of_two();
+    let at = scrolled_then_onto_the_left(&mut h);
+    assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [0, 1]);
+    assert_eq!(strip_x_of(&mut h, TEST_WORKSPACE_ID), 0);
+    release(&mut h, at);
+    h.advance(SETTLE);
+    assert!(order_of(&mut h, EXT_WORKSPACE_ID).contains(&2));
+    assert_eq!(strip_x_of(&mut h, TEST_WORKSPACE_ID), 0);
+}
+
+#[test]
+fn over_a_full_screen_space_its_own_strip_goes_back_where_it_was() {
+    let mut h = full_screen_on_the_second(three_right_of_two());
+    let at = scrolled_then_onto_the_left(&mut h);
+    assert_eq!(order_of(&mut h, TEST_WORKSPACE_ID), [0, 1, 2]);
+    assert_eq!(strip_x_of(&mut h, TEST_WORKSPACE_ID), 0);
+    release(&mut h, at);
+}
+
+#[test]
+fn a_parked_strip_stays_parked_and_restores_its_original_offset() {
+    use crate::ecs::workspace::PreviousStripPosition;
+    use crate::types::windowset::LayoutOp;
+
+    let mut h = one_beside_five();
+    let before = strip_x_of(&mut h, EXT_WORKSPACE_ID);
+    let ext_ws1 = {
+        let world = h.world();
+        world
+            .query::<(Entity, &LayoutStrip)>()
+            .iter(world)
+            .find_map(|(entity, strip)| {
+                (strip.id() == EXT_WORKSPACE_ID && strip.virtual_index == 0).then_some(entity)
+            })
+            .expect("second display ws1")
+    };
+
+    let start = title_bar(&mut h, 0);
+    press(&mut h, start);
+    let at = drag(&mut h, 0, start, &[300; 9]);
+    h.advance(SETTLE);
+    assert!(strip_x_of(&mut h, EXT_WORKSPACE_ID) < before);
+
+    // Switch the second display to a fresh virtual workspace while the drag is
+    // held: ws1 is parked offscreen and the column moves onto ws2.
+    send(
+        &mut h,
+        Event::Command {
+            command: Command::Layout(vec![LayoutOp::View {
+                workspace: 2,
+                snap: true,
+                space: Some(EXT_WORKSPACE_ID),
+            }]),
+        },
+    );
+    h.advance(SETTLE);
+
+    {
+        let world = h.world();
+        let saved = world
+            .get::<PreviousStripPosition>(ext_ws1)
+            .expect("ws1 should stay parked");
+        assert_eq!(
+            saved.origin.x, before,
+            "parked strip should remember its pre-drag offset"
+        );
+        let pos = world.get::<Position>(ext_ws1).expect("ws1 pos").0;
+        assert!(
+            pos.x > before && pos.y > EXT_DISPLAY_HEIGHT / 2,
+            "parked strip must remain offscreen, got {pos:?}"
+        );
+    }
+
+    release(&mut h, at);
+    // Switching back to ws1 restores it at its pre-drag offset.
+    send(
+        &mut h,
+        Event::Command {
+            command: Command::Layout(vec![LayoutOp::View {
+                workspace: 1,
+                snap: true,
+                space: Some(EXT_WORKSPACE_ID),
+            }]),
+        },
+    );
+    h.advance(SETTLE);
+    assert_eq!(strip_x_of(&mut h, EXT_WORKSPACE_ID), before);
+}
+
+#[test]
+fn closing_the_dragged_window_scrolls_its_strip_back() {
+    use crate::events::DestroySource;
+
+    let mut h = three_right_of_two();
+    let start = title_bar(&mut h, 2);
+    press(&mut h, start);
+    let _at = drag(&mut h, 2, start, &[10, 10]);
+    h.advance(SETTLE);
+    assert_eq!(strip_x_of(&mut h, TEST_WORKSPACE_ID), -176);
+
+    send(
+        &mut h,
+        Event::WindowDestroyed {
+            window_id: 2,
+            source: DestroySource::Accessibility,
+        },
+    );
+    h.advance(SETTLE);
+    assert!(!dragging(&mut h));
+    assert_eq!(strip_x_of(&mut h, TEST_WORKSPACE_ID), 0);
+}
